@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C06 设备行左侧 40dp 圆形底（§6.6） -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <solid android:color="@color/bg_elevated_2" />
+    <size android:width="@dimen/device_avatar" android:height="@dimen/device_avatar" />
+</shape>

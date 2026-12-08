@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C17 危险确认对话框背景：bg_elevated、圆角 20dp（§6.17） -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/bg_elevated" />
+    <corners android:radius="@dimen/radius_dialog" />
+</shape>

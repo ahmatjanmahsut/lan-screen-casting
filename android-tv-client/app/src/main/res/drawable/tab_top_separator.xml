@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 标签栏/侧栏顶部（侧栏为右侧）1dp separator 描边（§6.3/§6.4） -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <size android:height="@dimen/stroke_1" />
+    <solid android:color="@color/separator" />
+</shape>

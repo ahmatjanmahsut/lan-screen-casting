@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C09 开关轨道：选中 accent / 未选中 bg_elevated_2 + outline（§6.9，轨道 32x20dp） -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_checked="true">
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/radius_pill" />
+            <solid android:color="@color/accent" />
+            <stroke android:width="@dimen/stroke_1" android:color="@color/outline" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/radius_pill" />
+            <solid android:color="@color/bg_elevated_2" />
+            <stroke android:width="@dimen/stroke_1" android:color="@color/outline" />
+        </shape>
+    </item>
+</selector>

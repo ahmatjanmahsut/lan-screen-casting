@@ -1,0 +1,204 @@
+# LanScreen 局域网投屏 · 交接文档
+
+> 最后更新：2026-12-08 16:xx（工作流运行中的快照）
+> 目标：局域网内 Android TV / 手机 / 平板成为 Windows 笔记本的附属屏，功能对标并超越网易 UU 远程桌面。
+
+---
+
+## 1. 当前状态（一句话）
+
+**两端都能编译运行、UI 已改版为 Apple 风格、电视能装能开，但"配对 → 投屏"闭环尚未打通。**
+卡点已定位到 Android 端身份密钥初始化（详见 §6）。
+
+| 能力 | 状态 | 说明 |
+| --- | --- | --- |
+| Windows 客户端构建 | ✅ | CMake + MSVC Release，`lsc_selftest.exe` 105 项通过 / 0 失败 / 2 环境跳过 |
+| Windows 服务端运行 | ✅ | 监听 `0.0.0.0:47821`，mDNS `_lanscreen._tcp` 已广播，UDP 47820/47822/47823/47824 |
+| Android APK 构建 | ✅ | `gradlew assembleDebug`（必须 JDK 21） |
+| 手机端运行 | ✅ | 启动、扫描、UI 正常 |
+| 电视端安装 | ✅ | TCL 只能用当贝市场装，见 `docs/tv-install-guide.md` |
+| 电视端运行 | ✅ | Apple 风格 UI 正常显示 |
+| 发现（mDNS） | ✅ | 电视能列出 PC 设备（`PC-333061 / 192.168.100.104`） |
+| TCP 连接 | ✅ | 服务端日志出现 `接受控制连接 "192.168.100.178"` |
+| **配对握手** | ❌ | 服务端**无** `HELLO 接受`；电视端 `ControlClient` 无任何日志 → HELLO 未发出 |
+| 视频首帧 | ❌ | 依赖配对，未到达 |
+| 音频 | ❌ | 只收包不解码（无 `AudioTrack`），TV 设置页标着 Phase 2 |
+| 4K | ❌ | `EncoderManager.cpp:150-151` 容量探测写死 1920×1080@60 |
+| ABR 自适应码率 | ❌ | 只有 CBR/VBR 固定参数 |
+| 原生扩展桌面 | ⚠️ | `IVirtualDisplayProvider` 抽象默认返回"不可用"，当前是镜像/裁剪映射 |
+
+---
+
+## 2. 目录结构
+
+```
+lan-screen-casting/
+├─ windows-client/          # Qt 6 + C++ + CMake + vcpkg
+│   ├─ src/capture/         # DXGI Desktop Duplication 采集
+│   ├─ src/encode/          # MediaFoundation + FFmpeg(AMF/QSV/NVENC) 编码
+│   ├─ src/net/             # ControlServer(TCP 47821) / StreamSender(UDP) / FeedbackReceiver
+│   ├─ src/core/            # 会话编排、布局模型、屏幕目标管理
+│   ├─ src/ui/              # MainWindow / ConsentDialog / Theme（Apple 风格）
+│   ├─ src/security/        # ECDH P-256、AES-256-GCM、HKDF、TOFU 信任库
+│   ├─ tests/               # lsc_selftest 自测程序
+│   └─ installer/           # NSIS 打包脚本
+├─ android-tv-client/       # Kotlin + Gradle Wrapper
+│   └─ app/src/main/java/com/lanscreen/tv/
+│       ├─ control/         # ControlClient / ControlConnection / ControlCrypto
+│       ├─ discovery/       # NSD(mDNS) + 网段扫描
+│       ├─ media/           # StreamReceiver / JitterBuffer / FrameAssembler / VideoDecoder(MediaCodec)
+│       ├─ input/           # InputDispatcher（遥控器/手柄回传，已接线）
+│       ├─ pairing/         # PairingActivity
+│       ├─ security/        # KeystoreAeadStore / ServerPinStore
+│       └─ ui/ settings/    # Apple 风格 UI + 设置页
+├─ shared-protocol/         # 协议定义（C++ 头 + Kotlin data class）
+├─ docs/
+│   ├─ design-specification.md   # 完整设计方案（架构/流程/验收标准）
+│   ├─ ui-design-spec.md         # Apple 风格 UI 规范（配色/组件/三形态断点）
+│   └─ tv-install-guide.md       # TCL 电视安装流程（当贝通道）
+├─ test-screenshots/        # 真机测试证据（含真机日志 tv 端/手机端）
+├─ workflow.ts              # 主开发工作流脚本（ZCode dynamic workflow）
+└─ ui-workflow.ts           # UI 改版 + 配对修复工作流脚本
+```
+
+---
+
+## 3. 环境重建（另一台电脑）
+
+### 3.1 工具链（本机装在 `D:\本机项目\dev-tools`，**不在仓库里**）
+
+| 工具 | 版本 | 来源 |
+| --- | --- | --- |
+| Android SDK | cmdline-tools 12.0 + platform-tools 37.0.3 + build-tools 35.0.0 + platforms;android-35 | Google commandlinetools zip |
+| Android TV 镜像 | `system-images;android-34;android-tv;x86`、`android-36;android-tv;x86_64`（**没有 API 35 TV 镜像**） | sdkmanager |
+| JDK | 21.0.13（Temurin）| 必需，Gradle 8.10.2 不支持 JDK 25 |
+| VS Build Tools | MSVC 14.44.35207 + Win11 SDK | vs_BuildTools.exe 静默安装 |
+| CMake | 3.30 | 便携 zip |
+| NSIS | 3.10 | 静默安装 |
+| vcpkg | 最新 | git clone + bootstrap |
+| Qt | 6.7.2 **msvc2019_64**（6.7.2 无 msvc2022_64） | aqtinstall |
+
+重建命令要点（PowerShell）：
+```powershell
+# Android SDK
+curl -o cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-win-11076708_latest.zip
+# VS Build Tools（静默）
+vs_BuildTools.exe --quiet --wait --norestart --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.22621
+# Qt
+pip install aqtinstall; aqt install-qt windows desktop 6.7.2 win64_msvc2019_64 -O D:\dev-tools\Qt
+```
+
+### 3.2 构建命令
+
+```bat
+:: Windows（Release）
+set PATH=D:\本机项目\dev-tools\cmake\bin;%PATH%
+cmake --build D:\build-staging\win-build --config Release
+D:\build-staging\win-build\lsc_selftest.exe        :: 必须 0 失败
+
+:: Android（必须 JDK 21）
+set "JAVA_HOME=C:\Program Files\Eclipse Adoptium\jdk-21.0.13.9-hotspot"
+cd lan-screen-casting\android-tv-client
+gradlew.bat assembleDebug
+```
+
+首次配置 CMake 需要指定 Qt 与 vcpkg 路径（见 `windows-client/CMakeLists.txt` 的 `CMAKE_PREFIX_PATH` / `CMAKE_TOOLCHAIN_FILE`）。
+
+### 3.3 测试设备
+
+| 设备 | 标识 | 备注 |
+| --- | --- | --- |
+| TCL 75QI0G 电视 | `192.168.100.178:5555` | Android 11（tcl_mt5879_cn），`adb install` 被 OEM 拒，必须走当贝 |
+| OPPO 手机 | USB `KJCA5H456LN7F6NR` 或 `192.168.100.242:5556` | Android 15/16，ColorOS |
+| 本机 | `192.168.100.104` | Windows 11 25H2 |
+
+ADB 路径：`C:\Users\ahmatjan\android-platform-tools\adb.exe`（工作区内的 adb 被策略阻止）
+
+---
+
+## 4. 协议与端口速查
+
+| 用途 | 传输 | 端口 |
+| --- | --- | --- |
+| 控制通道 | TCP | 47821（**必须绑 0.0.0.0**） |
+| 发现 | UDP + mDNS | 47820 / `_lanscreen._tcp` |
+| 视频 | UDP | 47822（TV 在 HELLO 中通告实际端口） |
+| 音频 | UDP | 47823 |
+| 反馈（NACK/关键帧请求） | UDP | 47824 |
+
+- 加密：ECDH **P-256**（文档写 X25519，以实现为准）、AES-256-GCM、HKDF-SHA256
+- 媒体头：24B（sessionTag/frameId/payloadType/flags，flags 含 KEYFRAME/CONFIG/MARKER/RETRANSMIT/ENCRYPTED）
+- 配对策略：SAS（6 位码人工比对）为主，TOFU 固定 PC 指纹
+
+---
+
+## 5. 已修复的关键问题（避免重复踩坑）
+
+| 问题 | 根因 | 修复 |
+| --- | --- | --- |
+| Activity 启动崩溃 | `FormResolver` 在 `MainActivity` 构造期调 `getResources()`，Context 为 null | 依赖 Context 的字段初始化移到 `onCreate` 之后 |
+| TV 装不上 APK | TCL `OverseasAppConfig` 在 system_server 校验，拒绝所有 adb 安装 | 走当贝市场（`docs/tv-install-guide.md`） |
+| Gradle 构建报 `25.0.5` | JDK 25 与 Gradle 8.10.2 不兼容 | 固定 `JAVA_HOME` 为 JDK 21 |
+| Windows 只监听 127.0.0.1 | 残留实例/绑定地址错误 | 启动前 `taskkill /IM lanscreen.exe /F`，确认 `0.0.0.0:47821` |
+| AMF 编码器初始化失败 | `FfmpegEncoder.cpp:172` 把 NVENC 的 `preset=p1` 用在 AMF | 待修：改 AMF 合法值 `speed/balanced/quality` |
+
+---
+
+## 6. 当前卡点（下一步就从这里开始）
+
+**现象**：电视进入配对页后 Windows 无确认弹窗，配对码为占位符。
+
+**已核实的证据链**：
+
+1. 服务端日志有 `接受控制连接 "192.168.100.178" sessionId=6/7`，但**从未出现** `HELLO 接受` → HELLO 未发出。
+2. 电视 `logcat` 中**没有任何 `ControlClient` 标签的日志**，连 `HELLO 已发送` 都没有。
+3. 电视上 `run-as com.lanscreen.tv ls files/secure/` 为**空目录**：无 `store.bin`，也无 `software.key`。
+4. 推断：异常在 `ServerPinStore.identityKeyPair()` 内、`store.putString()` 之前抛出。
+5. `PairingActivity` 的 `catch (e: Exception)` 只改 UI 文案，**不打印堆栈**（这就是为什么日志里什么都没有）。
+
+**下一步（已写入工作流）**：先加 `Log.i/Log.e` 打点复现真实堆栈，再按堆栈根治；修复要求是"身份密钥初始化绝不阻断配对"——AndroidKeyStore 不可用→软件密钥；软件密钥也不可用→进程内临时密钥（当次有效）。
+
+**排查入口**：
+- `android-tv-client/.../control/ControlClient.kt:121` `pinStore.identityKeyPair()`
+- `android-tv-client/.../security/ServerPinStore.kt:33`
+- `android-tv-client/.../security/KeystoreAeadStore.kt:38`（降级分支）
+- `android-tv-client/.../pairing/PairingActivity.kt`（catch 处需补日志）
+
+---
+
+## 7. 工作流脚本说明
+
+仓库根目录有两个 ZCode dynamic workflow 脚本（在 ZCode 客户端里可直接运行）：
+
+| 脚本 | 作用 |
+| --- | --- |
+| `workflow.ts` | 主开发流水线：工具链安装 → 架构设计 → 双端并行开发 → 交叉复核 → 构建门禁 → 测试 |
+| `ui-workflow.ts` | UI 改版 + 配对修复：崩溃修复 → 两端重建 → 配对诊断 → 修复复测到首帧 → UI 复核 |
+
+模型分工：主控 kimi-k3-1；开发 deepseek-v4.1-flash / glm-5.3-flash；交叉复核互换模型。
+
+> 注意：脚本里写死了本机的绝对路径（`D:\build-staging`、`D:\本机项目\dev-tools`、ADB 路径、设备 IP）。换机器需先改这些常量。
+
+---
+
+## 8. 验收标准（来自 `docs/design-specification.md`）
+
+| 项 | 目标 |
+| --- | --- |
+| 端到端延迟 | 有线同网段 p50 < 30ms、P95 < 45ms |
+| 帧率 | 1080p60 稳定 ≥ 58fps（4K 待解除上限） |
+| 首帧上屏 | < 800ms |
+| 多屏 | ≥ 4 台 TV 协同无串扰 |
+| 稳定性 | 8 小时拷机无泄漏、无通道僵死 |
+| 安全 | 抓包不可还原、撤销即时生效、仿冒被拒 |
+
+---
+
+## 9. 变更记录
+
+| 时间 | 变更 |
+| --- | --- |
+| 2026-12-07 | 主开发工作流完成：双端源码 + 设计文档 + 构建产物（Windows 自测 105 项通过） |
+| 2026-12-08 上午 | 真机测试失败定位到 Android KeyStore；TV 因 OEM 校验无法 adb 安装 |
+| 2026-12-08 下午 | 打通当贝安装通道；UI 改版为 Apple 风格（深浅双色 + 三形态） |
+| 2026-12-08 晚 | 修复 Activity 构造期 Context NPE；配对仍失败，定位到 HELLO 未发出 → 加日志诊断中 |

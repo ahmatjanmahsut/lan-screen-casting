@@ -1,0 +1,1100 @@
+#include "ControlServer.h"
+
+#include <QDebug>
+#include <QHostAddress>
+#include <QLoggingCategory>
+#include <QTcpSocket>
+
+#include <algorithm>
+
+Q_LOGGING_CATEGORY(lcControl, "lsc.net.control")
+
+namespace lsc {
+namespace {
+
+constexpr int kMaxHandshakeBuffer = 64 * 1024;
+constexpr int kMaxReadBuffer = 2 * 1024 * 1024;
+
+QByteArray tlvWithoutTag(const QByteArray& body, quint16 tagToRemove) {
+    QVector<proto::TlvField> fields;
+    if (!proto::parseTlv(body, &fields)) return {};
+    proto::TlvWriter w;
+    for (const auto& f : fields) {
+        if (f.tag == tagToRemove) continue;
+        w.addRaw(proto::Tag(f.tag), f.value);
+    }
+    return w.take();
+}
+
+QByteArray computeProof(const QByteArray& psk, const char* prefix, const QByteArray& transcript,
+                        quint8 type, const QByteArray& bodyWithoutProof) {
+    QByteArray input(prefix);
+    if (!transcript.isEmpty()) input.append(transcript);
+    input.append(char(type));
+    input.append(char((bodyWithoutProof.size() >> 8) & 0xFF));
+    input.append(char(bodyWithoutProof.size() & 0xFF));
+    input.append(bodyWithoutProof);
+    return crypto::hmacSha256(psk, input);
+}
+
+bool isPrivateAddress(const QHostAddress& addr) {
+    if (addr.isLoopback()) return true;
+    if (addr.protocol() == QAbstractSocket::IPv4Protocol) {
+        return addr.isInSubnet(QHostAddress(QStringLiteral("10.0.0.0")), 8) ||
+               addr.isInSubnet(QHostAddress(QStringLiteral("172.16.0.0")), 12) ||
+               addr.isInSubnet(QHostAddress(QStringLiteral("192.168.0.0")), 16) ||
+               addr.isInSubnet(QHostAddress(QStringLiteral("169.254.0.0")), 16);
+    }
+    if (addr.protocol() == QAbstractSocket::IPv6Protocol) {
+        return addr.isInSubnet(QHostAddress(QStringLiteral("fe80::")), 10) ||
+               addr.isInSubnet(QHostAddress(QStringLiteral("fc00::")), 7);
+    }
+    return false;
+}
+
+}  // namespace
+
+// ============================================================================
+ControlSession::ControlSession(QTcpSocket* socket, ControlServer* server, QObject* parent)
+    : QObject(parent), m_server(server), m_socket(socket) {
+    m_createdAtMs = QDateTime::currentMSecsSinceEpoch();
+    m_lastPacketMs = m_createdAtMs;
+    m_sessionId = m_server->allocateSessionId();
+    m_serverId = m_server->serverId();
+    m_identity = m_server->identity();
+
+    m_socket->setParent(this);
+    m_socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
+    m_socket->setReadBufferSize(kMaxReadBuffer);
+    connect(m_socket, &QTcpSocket::readyRead, this, &ControlSession::onReadyRead);
+    connect(m_socket, &QTcpSocket::disconnected, this, &ControlSession::onDisconnected);
+}
+
+ControlSession::~ControlSession() = default;
+
+QHostAddress ControlSession::peerAddress() const {
+    return m_socket ? m_socket->peerAddress() : QHostAddress();
+}
+
+int ControlSession::secondsSinceLastPacket() const {
+    return int((QDateTime::currentMSecsSinceEpoch() - m_lastPacketMs) / 1000);
+}
+
+void ControlSession::onReadyRead() {
+    m_readBuffer.append(m_socket->readAll());
+    if (m_readBuffer.size() > kMaxReadBuffer) {
+        closeSession(proto::ErrMalformedMessage, QStringLiteral("控制消息过大"));
+        return;
+    }
+    processBuffer();
+}
+
+void ControlSession::onDisconnected() {
+    if (m_phase == Phase::Closed) return;
+    m_phase = Phase::Closed;
+    // 弹窗（嵌套事件循环）打开期间不能销毁本对象：等 runConsent 返回后补发 closed。
+    if (m_consentInFlight) return;
+    emit closed(this);
+}
+
+void ControlSession::processBuffer() {
+    while (m_phase != Phase::Closed) {
+        if (m_readBuffer.size() < proto::kControlHeaderSize) break;
+        proto::ControlFrame frame;
+        if (!proto::ControlFrame::parseHeader(m_readBuffer.left(proto::kControlHeaderSize), &frame)) {
+            sendError(proto::ErrMalformedMessage, QStringLiteral("控制帧头非法"));
+            m_socket->disconnectFromHost();
+            m_phase = Phase::Closing;
+            break;
+        }
+        // parseHeader 不暴露原始长度，这里直接读头部 bodyLen 字段
+        const quint32 declaredLen = quint32(quint8(m_readBuffer.at(4))) |
+                                    (quint32(quint8(m_readBuffer.at(5))) << 8) |
+                                    (quint32(quint8(m_readBuffer.at(6))) << 16) |
+                                    (quint32(quint8(m_readBuffer.at(7))) << 24);
+        if (declaredLen > proto::kMaxControlBody) {
+            sendError(proto::ErrMalformedMessage, QStringLiteral("body 超限"));
+            m_socket->disconnectFromHost();
+            m_phase = Phase::Closing;
+            break;
+        }
+        if (m_readBuffer.size() < proto::kControlHeaderSize + int(declaredLen)) break;
+
+        const QByteArray rawHeader = m_readBuffer.left(proto::kControlHeaderSize);
+        frame.body = m_readBuffer.mid(proto::kControlHeaderSize, int(declaredLen));
+        m_readBuffer.remove(0, proto::kControlHeaderSize + int(declaredLen));
+        m_lastPacketMs = QDateTime::currentMSecsSinceEpoch();
+
+        handleFrame(rawHeader, frame);
+    }
+}
+
+void ControlSession::handleFrame(const QByteArray& rawHeader, proto::ControlFrame& frame) {
+    Q_UNUSED(rawHeader)
+    if (frame.encrypted()) {
+        handleEncryptedMessage(frame);
+    } else {
+        handlePlainMessage(frame);
+    }
+}
+
+void ControlSession::handlePlainMessage(proto::ControlFrame& frame) {
+    switch (frame.msgType()) {
+        case proto::MsgType::Hello:
+            handleHello(frame.body);
+            break;
+        case proto::MsgType::ResumeReq:
+            handleResumeReq(frame.body);
+            break;
+        case proto::MsgType::Ping:
+            sendPong(0, 0);
+            break;
+        case proto::MsgType::Disconnect:
+            closeSession(0, QStringLiteral("对端主动断开"));
+            break;
+        case proto::MsgType::PairConfirm:
+        case proto::MsgType::AuthReq:
+            sendError(proto::ErrMalformedMessage, QStringLiteral("配对/认证消息必须加密"));
+            break;
+        default:
+            sendError(proto::ErrInvalidState, QStringLiteral("认证前不接受该消息"));
+            break;
+    }
+}
+
+void ControlSession::handleEncryptedMessage(proto::ControlFrame& frame) {
+    QByteArray plain;
+    bool ok = false;
+    if (m_phase == Phase::Authenticated || m_phase == Phase::Streaming ||
+        m_phase == Phase::Closing) {
+        if (!m_aesC2S) {
+            sendError(proto::ErrInvalidState, QString());
+            return;
+        }
+        const QByteArray nonce = crypto::makeNonce(m_sessionKeys.ctrlSaltC2S, frame.seq);
+        if (!acceptSequence(frame.seq)) {
+            qCWarning(lcControl) << "控制帧序号重放/越界" << frame.seq;
+            return;
+        }
+        ok = m_aesC2S->open(nonce, frame.encodeHeader(), frame.body, &plain);
+    } else if (m_pskEstablished && (m_phase == Phase::ConsentPending || m_phase == Phase::Pairing ||
+                                    m_phase == Phase::AuthPending)) {
+        // 配对相位：PSK 只依赖 HELLO 阶段的 ECDH，与人工确认无关，因此确认弹窗
+        // 打开期间到达的 PAIR_CONFIRM/AUTH_REQ 也能用配对密钥解开。
+        const QByteArray nonce = crypto::makeNonce(m_pairKeys.saltC2S, frame.seq);
+        if (!m_aesC2S) m_aesC2S = std::make_shared<crypto::AesGcm>(m_pairKeys.keyC2S);
+        ok = m_aesC2S->open(nonce, frame.encodeHeader(), frame.body, &plain);
+    }
+    if (!ok) {
+        qCWarning(lcControl) << "控制帧解密/校验失败 type=" << int(frame.type);
+        sendError(proto::ErrAuthFailed, QStringLiteral("消息解密失败"));
+        m_server->noteAuthFailure(peerAddress().toString());
+        closeSession(proto::ErrAuthFailed, QStringLiteral("消息解密失败"));
+        return;
+    }
+
+    switch (frame.msgType()) {
+        case proto::MsgType::PairConfirm:
+            if (m_phase == Phase::ConsentPending) {
+                // 人工确认尚未返回：先缓存，确认通过后再校验 proof 并回 PAIR_RESULT。
+                m_pendingPairBody = plain;
+                break;
+            }
+            handlePairConfirm(plain);
+            break;
+        case proto::MsgType::AuthReq:
+            if (m_phase == Phase::ConsentPending) {
+                m_pendingAuthBody = plain;
+                break;
+            }
+            handleAuthReq(plain);
+            break;
+        case proto::MsgType::StreamConfig: {
+            if (m_phase != Phase::Authenticated && m_phase != Phase::Streaming) {
+                sendError(proto::ErrInvalidState, QString());
+                break;
+            }
+            StreamConfig requested;
+            if (!proto::decodeStreamConfig(plain, &requested)) {
+                sendError(proto::ErrMalformedMessage, QString());
+                break;
+            }
+            quint16 err = 0;
+            QString text;
+            StreamConfig actual = m_server->host()->applyStreamConfig(this, requested, &err, &text);
+            sendControl(proto::MsgType::StreamConfigAck,
+                        proto::encodeStreamConfigAck(actual, err, text));
+            if (err == 0) {
+                quint16 startErr = 0;
+                if (m_server->host()->startStream(this, &startErr, &text)) {
+                    enterStreaming(actual);
+                } else {
+                    sendError(startErr ? startErr : proto::ErrEncoderFailed, text);
+                }
+            }
+            break;
+        }
+        case proto::MsgType::StreamStop:
+            if (m_server->host()) m_server->host()->stopStream(this, 0);
+            setStreaming(false);
+            break;
+        case proto::MsgType::KeyframeReq:
+            if (m_server->host()) {
+                QVector<proto::TlvField> f;
+                proto::parseTlv(plain, &f);
+                m_server->host()->onKeyframeRequest(this, proto::tlvU8(f, proto::Tag::Reason, 1));
+            }
+            break;
+        case proto::MsgType::Nack: {
+            QVector<proto::TlvField> f;
+            if (!proto::parseTlv(plain, &f)) break;
+            const quint32 frameId = proto::tlvU32(f, proto::Tag::FrameId, 0);
+            const QByteArray bitmap = proto::tlvBytes(f, proto::Tag::FragBitmap);
+            if (m_server->host()) m_server->host()->onNack(this, frameId, bitmap);
+            break;
+        }
+        case proto::MsgType::StatsReport: {
+            SessionStats stats;
+            if (proto::decodeStatsReport(plain, &stats) && m_server->host()) {
+                m_server->host()->onStats(this, stats);
+            }
+            break;
+        }
+        case proto::MsgType::InputEvent: {
+            proto::InputEventMsg ev;
+            if (!proto::decodeInputEvent(plain, &ev)) break;
+            quint32 dropped = 0;
+            if (m_phase != Phase::Streaming || m_inputPaused ||
+                m_inputGrant == InputGrant::None) {
+                ++m_inputDropped;
+                dropped = m_inputDropped;
+            } else if (m_server->host()) {
+                m_server->host()->onInputEvent(this, ev, &m_inputDropped);
+                dropped = m_inputDropped;
+            }
+            proto::TlvWriter w;
+            w.addU32(proto::Tag::InputSeq, ev.inputSeq);
+            w.addU32(proto::Tag::LostPackets, dropped);
+            sendControl(proto::MsgType::InputAck, w.take());
+            break;
+        }
+        case proto::MsgType::Clipboard: {
+            QVector<proto::TlvField> f;
+            if (!proto::parseTlv(plain, &f)) break;
+            const QString mime = proto::tlvStr(f, proto::Tag::Mime);
+            const QByteArray data = proto::tlvBytes(f, proto::Tag::Data);
+            const quint8 mode = proto::tlvU8(f, proto::Tag::ClipboardMode, 0);
+            if (m_server->host()) m_server->host()->onClipboard(this, mime, data, mode);
+            break;
+        }
+        case proto::MsgType::Ping:
+            sendPong(0, 0);
+            break;
+        case proto::MsgType::Disconnect:
+            closeSession(0, QStringLiteral("对端主动断开"));
+            break;
+        case proto::MsgType::LayoutAck:
+            break;
+        case proto::MsgType::Hello:
+        case proto::MsgType::AuthOk:
+            sendError(proto::ErrInvalidState, QString());
+            break;
+        default:
+            break;
+    }
+}
+
+bool ControlSession::handleHello(const QByteArray& body) {
+    if (m_phase != Phase::Handshaking) {
+        sendError(proto::ErrInvalidState, QString());
+        return false;
+    }
+    proto::HelloInfo hello;
+    if (!proto::decodeHello(body, &hello)) {
+        sendError(proto::ErrMalformedMessage, QStringLiteral("HELLO 字段非法"));
+        return false;
+    }
+    if (hello.protoMin > proto::kProtocolVersion || hello.protoMax < 1) {
+        sendError(proto::ErrUnsupportedVersion, QString());
+        return false;
+    }
+    if (m_server->isBanned(peerAddress().toString())) {
+        sendControl(proto::MsgType::Error,
+                    proto::encodeError(proto::ErrRateLimited,
+                                       QStringLiteral("请求过于频繁，请稍后再试"), 30000),
+                    0, proto::ErrRateLimited);
+        return false;
+    }
+
+    m_deviceId = hello.deviceId;
+    m_clientIdentityPub = hello.identityPub;
+    m_nonceC = hello.nonce;
+    m_mediaPort = hello.mediaPort;
+
+    m_eph = crypto::EcdhKey::generate();
+    if (!m_eph.isValid()) {
+        sendError(proto::ErrAuthFailed, QStringLiteral("密钥生成失败"));
+        return false;
+    }
+    m_nonceS = crypto::randomBytes(16);
+    const crypto::EcdhKey clientEph = crypto::EcdhKey::fromPublicKey(hello.ephPub);
+    if (!clientEph.isValid()) {
+        sendError(proto::ErrMalformedMessage, QStringLiteral("客户端临时公钥非法"));
+        return false;
+    }
+    const QByteArray shared = m_eph.deriveShared(clientEph);
+    if (shared.size() != 32) {
+        sendError(proto::ErrAuthFailed, QStringLiteral("ECDH 失败"));
+        return false;
+    }
+
+    proto::TranscriptInput ti;
+    ti.proto = 1;
+    ti.serverId = m_serverId;
+    ti.deviceId = m_deviceId;
+    ti.identityPubS = m_identity.publicKey();
+    ti.identityPubC = m_clientIdentityPub;
+    ti.ephPubS = m_eph.publicKey();
+    ti.ephPubC = hello.ephPub;
+    ti.nonceS = m_nonceS;
+    ti.nonceC = m_nonceC;
+    ti.pairingPolicy = 1;
+    m_transcript = proto::transcriptHash(ti);
+    if (m_transcript.size() != 32) {
+        sendError(proto::ErrAuthFailed, QStringLiteral("transcript 计算失败"));
+        return false;
+    }
+
+    // 首次配对：psk = HKDF(shared, transcript, LanScreen-PSK-v1, 32)
+    m_pairingSecret = crypto::hkdfSha256(shared, m_transcript, QByteArrayLiteral("LanScreen-PSK-v1"), 32);
+    if (m_pairingSecret.size() != 32) {
+        sendError(proto::ErrAuthFailed, QStringLiteral("PSK 派生失败"));
+        return false;
+    }
+
+    const QString code = proto::pairingCode(m_transcript);
+    const QString fingerprint = proto::fingerprintHex(m_identity.publicKey());
+
+    // 设备记录与信任
+    bool blocked = false, autoAllow = false;
+    QString storedName;
+    QByteArray storedIdentity;
+    const bool known = m_server->host()->lookupDevice(m_deviceId, &blocked, &autoAllow, &storedName,
+                                                      &storedIdentity);
+    if (blocked) {
+        sendError(proto::ErrDeviceBlocked, QString());
+        m_phase = Phase::Closing;
+        return false;
+    }
+    if (known && !storedIdentity.isEmpty() &&
+        !crypto::constantTimeEquals(storedIdentity, m_clientIdentityPub)) {
+        sendError(proto::ErrIdentityMismatch, QStringLiteral("设备身份公钥变化，请重新配对"));
+        m_phase = Phase::Closing;
+        return false;
+    }
+
+    m_deviceName = known && !storedName.isEmpty() ? storedName
+                                                  : QStringLiteral("TV-%1").arg(QString::fromLatin1(m_deviceId.left(4).toHex()));
+    DeviceInfo device;
+    device.id = QString::fromLatin1(m_deviceId.toHex());
+    device.name = m_deviceName;
+    device.ip = peerAddress().toString();
+    device.identityPub = m_clientIdentityPub;
+
+    // PSK / 配对密钥只依赖 HELLO 阶段的 ECDH 与 transcript，与人工确认无关。
+    // 必须在弹窗之前派生完毕：确认对话框打开期间 TV 会立即发来用配对密钥加密的
+    // PAIR_CONFIRM；若此时还没有密钥，只能按“解密失败”丢弃整条会话。
+    Phase nextPhase = Phase::Pairing;
+    if (known) {
+        const QByteArray storedPsk = m_server->host()->storedPsk(m_deviceId);
+        if (storedPsk.size() == 32) {
+            QByteArray ikm = storedPsk;
+            ikm.append(m_pairingSecret);
+            m_psk = crypto::hkdfSha256(ikm, m_transcript,
+                                       QByteArrayLiteral("LanScreen-PSK-Combine-v1"), 32);
+            nextPhase = Phase::AuthPending;
+        } else {
+            m_psk = m_pairingSecret;
+        }
+    } else {
+        m_psk = m_pairingSecret;
+    }
+    m_pairKeys = crypto::PairKeyMaterial::derive(m_psk, m_transcript);
+    m_pskEstablished = m_pairKeys.keyC2S.size() == 32;
+    if (!m_pskEstablished) {
+        sendError(proto::ErrAuthFailed, QStringLiteral("配对密钥派生失败"));
+        return false;
+    }
+
+    // HELLO_ACK（明文）：TV 此时还没有配对密钥，必须显式按明文发送，
+    // 不能让它走 sealControl 的相位判断（否则已配对设备会被加密成不可解）。
+    {
+        proto::TlvWriter w;
+        w.addU16(proto::Tag::ProtoMin, 1);
+        w.addU16(proto::Tag::ProtoMax, 1);
+        w.addBytes(proto::Tag::DeviceId, m_serverId);
+        w.addBytes(proto::Tag::EphPub, m_eph.publicKey());
+        w.addBytes(proto::Tag::Nonce, m_nonceS);
+        w.addU8(proto::Tag::PairingPolicy, 1);
+        w.addBytes(proto::Tag::IdentityPub, m_identity.publicKey());
+        w.addBytes(proto::Tag::IdentitySig, m_identity.sign(m_transcript));
+        w.addBytes(proto::Tag::Fingerprint, crypto::sha256(m_identity.publicKey()));
+        w.addU16(proto::Tag::FeedbackPort, m_server->host()->feedbackPort());
+        sendPlainControl(proto::MsgType::HelloAck, w.take());
+    }
+
+    // 人工确认：未知设备必弹窗；已知设备仅在 autoAllow 且指纹一致时跳过
+    if (!known || !autoAllow) {
+        m_consentDevice = device;
+        m_consentFingerprint = fingerprint;
+        m_consentCode = code;
+        m_nextPhase = nextPhase;
+        m_phase = Phase::ConsentPending;
+        // 关键：不能在 readyRead 调用栈里 exec() 模态框。否则嵌套事件循环期间
+        // 本 socket 的 readyRead 不会被派发，TV 发来的 PAIR_CONFIRM 会一直滞留
+        // （表现为电脑端弹窗后配对永远不完成）。排队到下一轮事件循环再弹窗。
+        QTimer::singleShot(0, this, [this]() { runConsent(); });
+        qCInfo(lcControl) << "HELLO 接受，等待人工确认，设备" << m_deviceName << "指纹:" << fingerprint;
+        return true;
+    }
+
+    m_consent.allow = true;
+    m_consent.always = true;
+    m_inputGrant = InputGrant::Remote;
+    m_phase = nextPhase;
+    qCInfo(lcControl) << "HELLO 接受，设备" << m_deviceName << "已配对:" << known
+                      << "指纹:" << fingerprint;
+    return true;
+}
+
+// 人工确认弹窗（异步）：此时 readyRead 已返回，事件循环正常运行，
+// 确认期间到达的 PAIR_CONFIRM/AUTH_REQ 会被解密并按相位缓存。
+void ControlSession::runConsent() {
+    if (m_phase != Phase::ConsentPending) return;
+    m_consentInFlight = true;
+    ConsentDecision decision;
+    if (m_server && m_server->host()) {
+        decision = m_server->host()->requestConsent(m_consentDevice, m_consentFingerprint,
+                                                    m_consentCode,
+                                                    m_server->options().consentTimeoutMs);
+    }
+    m_consentInFlight = false;
+
+    if (m_phase == Phase::Closed) {
+        // 弹窗期间对端断开：onDisconnected 已把 closed 延迟到这里补发。
+        emit closed(this);
+        return;
+    }
+    if (!decision.allow) {
+        qCInfo(lcControl) << "人工确认被拒绝或超时，关闭会话";
+        closeSession(proto::ErrConsentDenied, QStringLiteral("电脑端拒绝或确认超时"));
+        return;
+    }
+
+    m_consent = decision;
+    m_inputGrant = decision.allowInput ? InputGrant::Remote : InputGrant::None;
+    m_clipboard = decision.clipboard;
+    m_phase = m_nextPhase;
+    qCInfo(lcControl) << "人工确认通过，设备" << m_deviceName << "进入相位" << int(m_phase);
+
+    // 确认期间排队的配对消息：按到达顺序补处理
+    if (!m_pendingPairBody.isEmpty()) {
+        const QByteArray body = m_pendingPairBody;
+        m_pendingPairBody.clear();
+        if (!handlePairConfirm(body)) return;
+    }
+    if (!m_pendingAuthBody.isEmpty()) {
+        const QByteArray body = m_pendingAuthBody;
+        m_pendingAuthBody.clear();
+        if (!handleAuthReq(body)) return;
+    }
+}
+
+bool ControlSession::handlePairConfirm(const QByteArray& body) {
+    if (m_phase != Phase::Pairing) {
+        sendError(proto::ErrInvalidState, QString());
+        return false;
+    }
+    QVector<proto::TlvField> fields;
+    if (!proto::parseTlv(body, &fields)) {
+        sendError(proto::ErrMalformedMessage, QString());
+        return false;
+    }
+    const QByteArray proof = proto::tlvBytes(fields, proto::Tag::Proof);
+    const QByteArray bodyWithoutProof = tlvWithoutTag(body, quint16(proto::Tag::Proof));
+    const QByteArray expected =
+        computeProof(m_psk, "LSPAIR1/client", m_transcript, 0x03, bodyWithoutProof);
+    if (proof.size() != 32 || !crypto::constantTimeEquals(proof, expected)) {
+        m_server->noteAuthFailure(peerAddress().toString());
+        sendError(proto::ErrAuthFailed, QStringLiteral("配对校验收不到有效证明"));
+        closeSession(proto::ErrAuthFailed, QStringLiteral("配对失败"));
+        return false;
+    }
+
+    const QString name = proto::tlvStr(fields, proto::Tag::DeviceName, m_deviceName);
+    const QString model = proto::tlvStr(fields, proto::Tag::Model);
+    const quint64 caps = proto::tlvU64(fields, proto::Tag::Caps, 0);
+    m_deviceName = name;
+    m_model = model;
+    m_clientCaps = caps;
+
+    DeviceInfo device;
+    device.id = QString::fromLatin1(m_deviceId.toHex());
+    device.name = name;
+    device.model = model;
+    device.ip = peerAddress().toString();
+    device.identityPub = m_clientIdentityPub;
+    device.caps = caps;
+    device.trusted = true;
+    if (!m_server->host()->storePairing(device, m_psk, m_consent)) {
+        sendError(proto::ErrAuthFailed, QStringLiteral("保存配对信息失败"));
+        return false;
+    }
+
+    // PAIR_RESULT（配对密钥 S2C）
+    QByteArray serverBody;
+    {
+        proto::TlvWriter w;
+        w.addBytes(proto::Tag::DeviceId, m_serverId);
+        w.addStr(proto::Tag::DeviceName, m_server->options().alias);
+        w.addStr(proto::Tag::Model, QStringLiteral("Windows"));
+        w.addU64(proto::Tag::Caps, 0);
+        w.addU8(proto::Tag::Trusted, 1);
+        serverBody = w.take();
+    }
+    const QByteArray serverProof =
+        computeProof(m_psk, "LSPAIR1/server", m_transcript, 0x04, serverBody);
+    {
+        proto::TlvWriter w;
+        w.addBytes(proto::Tag::Proof, serverProof);
+        serverBody.append(w.take());
+    }
+
+    // 加密（pairKeyS2C, seq=1）
+    proto::ControlFrame f;
+    f.type = quint8(proto::MsgType::PairResult);
+    f.seq = 1;
+    f.flags = proto::kFlagEncrypted;
+    f.status = 0;
+    f.body = QByteArray(serverBody.size() + 16, '\0');
+    const QByteArray header = f.encodeHeader();
+    const QByteArray nonce = crypto::makeNonce(m_pairKeys.saltS2C, 1);
+    crypto::AesGcm aes(m_pairKeys.keyS2C);
+    bool sealed = false;
+    const QByteArray cipher = aes.seal(nonce, header, serverBody, &sealed);
+    if (!sealed) {
+        sendError(proto::ErrAuthFailed, QStringLiteral("PAIR_RESULT 加密失败"));
+        return false;
+    }
+    f.body = cipher;
+    m_socket->write(f.encodeHeader() + cipher);
+
+    m_phase = Phase::AuthPending;
+    return true;
+}
+
+bool ControlSession::handleAuthReq(const QByteArray& body) {
+    if (m_phase != Phase::AuthPending && m_phase != Phase::Pairing) {
+        sendError(proto::ErrInvalidState, QString());
+        return false;
+    }
+    QVector<proto::TlvField> fields;
+    if (!proto::parseTlv(body, &fields)) {
+        sendError(proto::ErrMalformedMessage, QString());
+        return false;
+    }
+    const QByteArray deviceId = proto::tlvBytes(fields, proto::Tag::DeviceId);
+    const QByteArray nonceC2 = proto::tlvBytes(fields, proto::Tag::Nonce);
+    const QByteArray proof = proto::tlvBytes(fields, proto::Tag::Proof);
+    if (deviceId.size() != 16 || nonceC2.size() != 16 || proof.size() != 32 ||
+        !crypto::constantTimeEquals(deviceId, m_deviceId)) {
+        sendError(proto::ErrMalformedMessage, QString());
+        return false;
+    }
+    QByteArray input("LSAUTH1");
+    input.append(deviceId);
+    input.append(nonceC2);
+    input.append(m_nonceS);
+    const QByteArray expected = crypto::hmacSha256(m_psk, input);
+    if (!crypto::constantTimeEquals(proof, expected)) {
+        m_server->noteAuthFailure(peerAddress().toString());
+        sendError(proto::ErrAuthFailed, QStringLiteral("AUTH 证明无效"));
+        closeSession(proto::ErrAuthFailed, QStringLiteral("认证失败"));
+        return false;
+    }
+
+    m_nonceC2 = nonceC2;
+    m_sessionKeys = crypto::SessionKeyMaterial::derive(m_psk, m_nonceC2, m_nonceS);
+    if (m_sessionKeys.ctrlKeyS2C.size() != 32) {
+        sendError(proto::ErrAuthFailed, QStringLiteral("会话密钥派生失败"));
+        return false;
+    }
+    m_aesC2S = std::make_shared<crypto::AesGcm>(m_sessionKeys.ctrlKeyC2S);
+    m_aesS2C = std::make_shared<crypto::AesGcm>(m_sessionKeys.ctrlKeyS2C);
+    m_outSeq = 0;
+    m_sessionTag = m_server->allocateSessionTag();
+    m_resumeToken = crypto::randomBytes(16);
+
+    // 登记 resume token（30s）
+    {
+        ControlServer::ResumeEntry entry;
+        entry.deviceId = m_deviceId;
+        entry.psk = m_psk;
+        entry.sessionId = m_sessionId;
+        entry.expiresMs = QDateTime::currentMSecsSinceEpoch() + 30000;
+        m_server->m_resumeTokens.insert(m_resumeToken, entry);
+    }
+
+    proto::TlvWriter w;
+    w.addU32(proto::Tag::SessionId, m_sessionId);
+    w.addU32(proto::Tag::SessionTag, m_sessionTag);
+    w.addU64(proto::Tag::CapsGranted, 1ULL << 13);  // MULTI_TARGET
+    w.addBytes(proto::Tag::ResumeToken, m_resumeToken);
+    w.addU16(proto::Tag::HeartbeatMs, 2000);
+    w.addU64(proto::Tag::ServerTimeMs, quint64(QDateTime::currentMSecsSinceEpoch()));
+    w.addU32(proto::Tag::MaxBitrateKbps, m_server->host()->maxBitrateKbps());
+    w.addU16(proto::Tag::FeedbackPort, m_server->host()->feedbackPort());
+
+    m_phase = Phase::Authenticated;
+    sendControl(proto::MsgType::AuthOk, w.take());  // 用 ctrlKeyS2C seq=1
+    qCInfo(lcControl) << "会话认证成功 sessionId=" << m_sessionId << "tag=" << m_sessionTag;
+    emit m_server->sessionAuthenticated(this);
+    return true;
+}
+
+bool ControlSession::handleResumeReq(const QByteArray& body) {
+    QVector<proto::TlvField> fields;
+    if (!proto::parseTlv(body, &fields)) return false;
+    const QByteArray token = proto::tlvBytes(fields, proto::Tag::ResumeToken);
+    const QByteArray nonceC3 = proto::tlvBytes(fields, proto::Tag::Nonce);
+    if (token.size() != 16 || nonceC3.size() != 16) {
+        sendError(proto::ErrMalformedMessage, QString());
+        return false;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    auto it = m_server->m_resumeTokens.find(token);
+    if (it == m_server->m_resumeTokens.end() || it.value().expiresMs < now) {
+        sendError(proto::ErrResumeExpired, QString());
+        return false;
+    }
+    const QByteArray cacheKey = token + nonceC3;
+    // 规范 §10：同一 token 使用不同 nonce 视为二次消费 → 0x100B
+    for (auto cit = m_server->m_resumeCache.constBegin(); cit != m_server->m_resumeCache.constEnd(); ++cit) {
+        if (cit.key().startsWith(token) && cit.key() != cacheKey && cit.value().expiresMs > now) {
+            sendError(proto::ErrResumeExpired, QString());
+            return false;
+        }
+    }
+    auto cacheIt = m_server->m_resumeCache.find(cacheKey);
+    quint32 tag = 0;
+    QByteArray nonceS2;
+    if (cacheIt != m_server->m_resumeCache.end() && cacheIt.value().expiresMs > now) {
+        tag = cacheIt.value().sessionTag;
+        nonceS2 = cacheIt.value().nonceS2;
+    } else {
+        tag = m_server->allocateSessionTag();
+        nonceS2 = crypto::randomBytes(16);
+        ControlServer::ResumeCacheEntry ce;
+        ce.sessionId = it.value().sessionId;
+        ce.sessionTag = tag;
+        ce.nonceS2 = nonceS2;
+        ce.expiresMs = now + 5000;
+        m_server->m_resumeCache.insert(cacheKey, ce);
+    }
+
+    m_psk = it.value().psk;
+    m_sessionTag = tag;
+
+    // RESUME_OK 必须在派生新 epoch 密钥之前以明文发送：客户端还不知道 nonceS2，
+    // 无法用新会话密钥解密；它需要用明文里的 nonceS2 派生密钥后，后续消息才加密。
+    {
+        proto::TlvWriter w;
+        w.addU32(proto::Tag::SessionId, m_sessionId);
+        w.addU32(proto::Tag::SessionTag, tag);
+        w.addBytes(proto::Tag::Nonce, nonceS2);
+        w.addU8(proto::Tag::IdrPending, 1);
+        w.addU16(proto::Tag::FeedbackPort, m_server->host()->feedbackPort());
+        w.addU32(proto::Tag::MaxBitrateKbps, m_server->host()->maxBitrateKbps());
+        sendControl(proto::MsgType::ResumeOk, w.take());
+    }
+
+    // 发出后立即启用新 epoch：旧 tag/旧密钥作废
+    m_sessionKeys = crypto::SessionKeyMaterial::derive(m_psk, nonceC3, nonceS2);
+    m_aesC2S = std::make_shared<crypto::AesGcm>(m_sessionKeys.ctrlKeyC2S);
+    m_aesS2C = std::make_shared<crypto::AesGcm>(m_sessionKeys.ctrlKeyS2C);
+    m_outSeq = 0;
+    m_phase = Phase::Authenticated;
+
+    // 旧会话立即作废（同 deviceId）
+    for (ControlSession* s : m_server->m_sessions) {
+        if (s != this && s->deviceId() == it.value().deviceId) {
+            s->closeSession(0, QStringLiteral("已被新会话恢复取代"));
+        }
+    }
+
+    emit m_server->sessionAuthenticated(this);
+    return true;
+}
+
+void ControlSession::enterStreaming(const StreamConfig& config) {
+    m_config = config;
+    m_phase = Phase::Streaming;
+    QByteArray merged;
+    {
+        proto::TlvWriter w;
+        w.addU32(proto::Tag::SessionTag, m_sessionTag);
+        merged = w.take();
+    }
+    merged.append(proto::encodeStreamConfig(config));
+    sendControl(proto::MsgType::StreamStart, merged);
+}
+
+void ControlSession::setStreaming(bool on) {
+    if (!on) {
+        m_phase = Phase::Authenticated;
+        return;
+    }
+    m_phase = Phase::Streaming;
+}
+
+bool ControlSession::acceptSequence(quint32 seq) {
+    if (seq == 0) return false;
+    if (m_highestInSeq == 0) {
+        m_highestInSeq = seq;
+        m_seenSeqs.insert(seq);
+        return true;
+    }
+    if (seq > m_highestInSeq) {
+        m_highestInSeq = seq;
+        m_seenSeqs.insert(seq);
+        // 清理窗口外
+        QSet<quint32> kept;
+        for (quint32 s : m_seenSeqs) {
+            if (m_highestInSeq - s < 64) kept.insert(s);
+        }
+        m_seenSeqs = kept;
+        return true;
+    }
+    if (m_highestInSeq - seq >= 64) return false;
+    if (m_seenSeqs.contains(seq)) return false;
+    m_seenSeqs.insert(seq);
+    return true;
+}
+
+// 显式明文控制帧：只用于 HELLO/HELLO_ACK 与配对前必需的错误通知。
+// 不受当前相位/密钥状态影响，避免“已配对设备在 HELLO_ACK 阶段被加密”。
+void ControlSession::sendPlainControl(proto::MsgType type, const QByteArray& body, quint16 status) {
+    if (!m_socket || m_socket->state() != QAbstractSocket::ConnectedState) return;
+    proto::ControlFrame f;
+    f.type = quint8(type);
+    f.flags = 0;
+    f.seq = 0;
+    f.status = status;
+    f.body = body;
+    m_socket->write(f.encodeHeader() + body);
+}
+
+QByteArray ControlSession::sealControl(proto::MsgType type, const QByteArray& body, quint8 flags,
+                                       quint16 status) {
+    proto::ControlFrame f;
+    f.type = quint8(type);
+    f.status = status;
+    f.flags = flags;
+
+    const bool useSession = m_aesS2C && m_aesS2C->isValid() &&
+                            (m_phase == Phase::Authenticated || m_phase == Phase::Streaming ||
+                             m_phase == Phase::Closing);
+    const bool usePair = !useSession && m_pskEstablished &&
+                         (m_phase == Phase::Pairing || m_phase == Phase::AuthPending);
+
+    if (!useSession && !usePair) {
+        f.flags = flags;
+        f.seq = ++m_outSeq;
+        f.body = body;
+        return f.encodeHeader() + body;
+    }
+
+    f.flags = quint8(flags | proto::kFlagEncrypted);
+    f.seq = useSession ? ++m_outSeq : 1;
+    // bodyLen 必须包含 16B tag，且 AAD 使用的头与实际发送的头逐字节一致
+    f.body = QByteArray(body.size() + 16, '\0');
+    const QByteArray header = f.encodeHeader();
+    crypto::AesGcm* aes = useSession ? m_aesS2C.get() : nullptr;
+    std::shared_ptr<crypto::AesGcm> pairAes;
+    if (!useSession) pairAes = std::make_shared<crypto::AesGcm>(m_pairKeys.keyS2C);
+    const QByteArray nonce = crypto::makeNonce(useSession ? m_sessionKeys.ctrlSaltS2C
+                                                         : m_pairKeys.saltS2C,
+                                              f.seq);
+    bool ok = false;
+    const QByteArray cipher = (useSession ? aes : pairAes.get())->seal(nonce, header, body, &ok);
+    if (!ok) return {};
+    f.body = cipher;
+    return f.encodeHeader() + cipher;
+}
+
+void ControlSession::sendControl(proto::MsgType type, const QByteArray& body, quint8 flags,
+                                 quint16 status) {
+    if (!m_socket || m_socket->state() != QAbstractSocket::ConnectedState) return;
+    const QByteArray datagram = sealControl(type, body, flags, status);
+    if (datagram.isEmpty()) return;
+    m_socket->write(datagram);
+}
+
+void ControlSession::sendError(quint16 code, const QString& text) {
+    sendControl(proto::MsgType::Error, proto::encodeError(code, text), 0, code);
+}
+
+void ControlSession::sendLayoutUpdate(const ScreenTarget& target) {
+    sendControl(proto::MsgType::LayoutUpdate, proto::encodeLayoutUpdate(target));
+}
+
+void ControlSession::sendPong(quint32 t0us, quint32 t1us) {
+    proto::TlvWriter w;
+    w.addU64(proto::Tag::T0Us, quint64(t0us));
+    w.addU64(proto::Tag::T1Us, quint64(t1us));
+    w.addU64(proto::Tag::T2Us, quint64(QDateTime::currentMSecsSinceEpoch()));
+    sendControl(proto::MsgType::Pong, w.take());
+}
+
+void ControlSession::closeSession(quint16 code, const QString& text) {
+    if (m_phase == Phase::Closed) return;
+    if (m_socket && m_socket->state() == QAbstractSocket::ConnectedState) {
+        if (code != 0) sendError(code, text);
+        proto::TlvWriter w;
+        w.addU16(proto::Tag::ErrorCode, code);
+        w.addStr(proto::Tag::ErrorText, text);
+        sendControl(proto::MsgType::Disconnect, w.take());
+        m_socket->flush();
+        m_socket->disconnectFromHost();
+    }
+    m_phase = Phase::Closed;
+    // 弹窗（嵌套事件循环）仍在栈上时不能销毁本对象，closed 由 runConsent 补发。
+    if (m_consentInFlight) return;
+    emit closed(this);
+}
+
+// ============================================================================
+ControlServer::ControlServer(QObject* parent) : QObject(parent) {}
+
+ControlServer::~ControlServer() { stop(); }
+
+void ControlServer::setIdentity(const QByteArray& serverId, const crypto::EcdsaKey& identity) {
+    m_serverId = serverId;
+    m_identity = identity;
+    m_options.serverId = serverId;
+}
+
+bool ControlServer::start(const ControlServerOptions& options, QString* error) {
+    stop();
+    m_options = options;
+    if (!m_options.serverId.isEmpty()) m_serverId = m_options.serverId;
+    if (m_serverId.isEmpty() || m_serverId.size() != 16) {
+        m_serverId = crypto::randomBytes(16);
+    }
+    if (!m_identity.isValid()) {
+        m_identity = crypto::EcdsaKey::generate();
+    }
+
+    m_tcpServer = new QTcpServer(this);
+    connect(m_tcpServer, &QTcpServer::newConnection, this, &ControlServer::onNewConnection);
+
+    QVector<quint16> candidates;
+    candidates.append(m_options.preferredPort);
+    if (m_options.allowFallback) {
+        for (quint16 p = m_options.fallbackFirst; p <= m_options.fallbackLast; ++p) {
+            if (p != m_options.preferredPort) candidates.append(p);
+        }
+    }
+    bool bound = false;
+    for (quint16 p : candidates) {
+        if (m_tcpServer->listen(QHostAddress::AnyIPv4, p)) {
+            m_port = m_tcpServer->serverPort();  // p==0 时取内核分配的临时端口
+            bound = true;
+            break;
+        }
+    }
+    if (!bound) {
+        if (error) *error = QStringLiteral("控制端口 47821 及回退端口均被占用");
+        delete m_tcpServer;
+        m_tcpServer = nullptr;
+        m_port = 0;
+        return false;
+    }
+    qCInfo(lcControl) << "控制服务器监听 TCP" << m_port;
+
+    m_heartbeatTimer = new QTimer(this);
+    m_heartbeatTimer->setInterval(1000);
+    connect(m_heartbeatTimer, &QTimer::timeout, this, &ControlServer::onHeartbeatTick);
+    m_heartbeatTimer->start();
+    emit portChanged(m_port);
+    return true;
+}
+
+void ControlServer::stop() {
+    if (m_heartbeatTimer) {
+        m_heartbeatTimer->stop();
+        m_heartbeatTimer->deleteLater();
+        m_heartbeatTimer = nullptr;
+    }
+    const auto sessionsCopy = m_sessions;
+    for (ControlSession* s : sessionsCopy) {
+        if (s) s->closeSession(0, QStringLiteral("服务器停止"));
+    }
+    m_sessions.clear();
+    if (m_tcpServer) {
+        m_tcpServer->close();
+        m_tcpServer->deleteLater();
+        m_tcpServer = nullptr;
+    }
+    m_port = 0;
+}
+
+void ControlServer::onNewConnection() {
+    while (m_tcpServer && m_tcpServer->hasPendingConnections()) {
+        QTcpSocket* socket = m_tcpServer->nextPendingConnection();
+        if (!socket) break;
+        const QString ip = socket->peerAddress().toString();
+        if (!isPrivateAddress(socket->peerAddress())) {
+            qCWarning(lcControl) << "拒绝非内网来源" << ip;
+            socket->disconnectFromHost();
+            socket->deleteLater();
+            continue;
+        }
+        if (isBanned(ip)) {
+            socket->disconnectFromHost();
+            socket->deleteLater();
+            continue;
+        }
+        if (!m_host) {
+            socket->disconnectFromHost();
+            socket->deleteLater();
+            emit logMessage(QStringLiteral("控制服务器未配置宿主，丢弃连接"));
+            continue;
+        }
+        if (m_sessions.size() >= m_options.maxSessions) {
+            socket->disconnectFromHost();
+            socket->deleteLater();
+            emit logMessage(QStringLiteral("会话数已达上限，拒绝 %1").arg(ip));
+            continue;
+        }
+        auto* session = new ControlSession(socket, this, this);
+        m_sessions.append(session);
+        connect(session, &ControlSession::closed, this, [this, session]() {
+            emit sessionClosed(session->sessionId());
+            removeSession(session);
+        });
+        emit sessionAccepted(session);
+        qCInfo(lcControl) << "接受控制连接" << ip << "sessionId=" << session->sessionId();
+
+        // 每 IP HELLO 限流
+        PeerState& peer = m_peers[ip];
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (now - peer.windowStartMs > 60000) {
+            peer.windowStartMs = now;
+            peer.hellos = 0;
+        }
+        ++peer.hellos;
+        if (peer.hellos > 10) {
+            socket->disconnectFromHost();
+        }
+    }
+}
+
+void ControlServer::removeSession(ControlSession* session) {
+    m_sessions.removeAll(session);
+    if (session) session->deleteLater();
+}
+
+void ControlServer::onHeartbeatTick() {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const auto sessionsCopy = m_sessions;
+    for (ControlSession* s : sessionsCopy) {
+        if (!s) continue;
+        if (s->phase() <= ControlSession::Phase::AuthPending) {
+            // 人工确认弹窗有自己的超时（consentTimeoutMs），期间不计入握手超时，
+            // 否则 10s 就会把仍在等待用户点击的会话掐断。
+            if (s->phase() == ControlSession::Phase::ConsentPending) continue;
+            if (now - s->createdAtMs() > m_options.handshakeTimeoutMs) {
+                s->closeSession(proto::ErrPairingTimeout, QStringLiteral("握手超时"));
+            }
+            continue;
+        }
+        const int idle = s->secondsSinceLastPacket();
+        if (idle >= 10 && m_host) {
+            m_host->onSessionHeartbeat(s, 2);
+        } else if (idle >= 6 && m_host) {
+            m_host->onSessionHeartbeat(s, 1);
+        }
+        if (idle >= 30) {
+            s->closeSession(0, QStringLiteral("心跳超时"));
+        }
+    }
+    // 清理过期 resume token / cache
+    for (auto it = m_resumeTokens.begin(); it != m_resumeTokens.end();) {
+        if (it.value().expiresMs < now) it = m_resumeTokens.erase(it);
+        else ++it;
+    }
+    for (auto it = m_resumeCache.begin(); it != m_resumeCache.end();) {
+        if (it.value().expiresMs < now) it = m_resumeCache.erase(it);
+        else ++it;
+    }
+    // 清理封禁记录
+    for (auto it = m_peers.begin(); it != m_peers.end();) {
+        if (it.value().banUntilMs > 0 && it.value().banUntilMs < now &&
+            now - it.value().windowStartMs > 120000) {
+            it = m_peers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+quint32 ControlServer::allocateSessionId() { return ++m_sessionIdCounter; }
+
+quint32 ControlServer::allocateSessionTag() {
+    // sessionTag 在进程生命周期内单调递增（架构 §15）；从 1 开始
+    return ++m_sessionTagCounter;
+}
+
+void ControlServer::noteAuthFailure(const QString& ip) {
+    PeerState& peer = m_peers[ip];
+    ++peer.failures;
+    if (peer.failures >= 5) {
+        peer.banUntilMs = QDateTime::currentMSecsSinceEpoch() + 30000;
+        peer.failures = 0;
+        emit peerBanned(ip, 30);
+        emit logMessage(QStringLiteral("认证失败 5 次，封禁 %1 30 秒").arg(ip));
+    }
+}
+
+bool ControlServer::isBanned(const QString& ip) const {
+    auto it = m_peers.constFind(ip);
+    if (it == m_peers.constEnd()) return false;
+    return it.value().banUntilMs > QDateTime::currentMSecsSinceEpoch();
+}
+
+QVector<ControlSession*> ControlServer::sessions() const { return m_sessions; }
+
+int ControlServer::concurrentHandshakes() const {
+    int n = 0;
+    for (ControlSession* s : m_sessions) {
+        if (s && s->phase() < ControlSession::Phase::Authenticated) ++n;
+    }
+    return n;
+}
+
+void ControlServer::broadcastLayoutUpdate(const ScreenTarget& target) {
+    for (ControlSession* s : m_sessions) {
+        if (s && s->isStreaming() && s->layoutTarget() == target.id) {
+            s->sendLayoutUpdate(target);
+        }
+    }
+}
+
+void ControlServer::broadcastInputState(bool active, const QString& deviceName) {
+    for (ControlSession* s : m_sessions) {
+        if (s) s->setInputPaused(!active && s->deviceName() == deviceName);
+    }
+}
+
+}  // namespace lsc

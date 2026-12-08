@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C05 卡片按下态：只变色不缩放（G15）：bg_elevated → bg_elevated_2（§4.3） -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true" android:color="@color/bg_elevated_2" />
+    <item android:color="@color/bg_elevated" />
+</selector>

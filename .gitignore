@@ -1,0 +1,43 @@
+# ---- 构建产物 ----
+android-tv-client/app/build/
+android-tv-client/build/
+android-tv-client/.gradle/
+android-tv-client/.kotlin/
+android-tv-client/local.properties
+windows-client/build/
+windows-client/installer/payload/
+build/
+CMakeFiles/
+CMakeCache.txt
+vcpkg_installed/
+
+# ---- 二进制 ----
+*.apk
+*.aab
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+*.o
+*.so
+
+# ---- 日志与临时 ----
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# ---- IDE ----
+.idea/
+*.iml
+.vscode/
+*.user
+
+# ---- 保留证据 ----
+!test-screenshots/**/*.png
+!test-screenshots/**/*.jpg
+!test-screenshots/**/*.md
+!test-screenshots/**/*.txt
+!test-screenshots/**/*.xml
+!test-screenshots/**/*.ps1

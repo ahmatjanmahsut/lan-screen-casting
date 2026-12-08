@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C09 组内行间 1dp separator（§6.9）：底部分割线，末行也保留（简单一致） -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/bg_elevated" />
+        </shape>
+    </item>
+    <item android:gravity="bottom">
+        <shape android:shape="rectangle">
+            <size android:height="@dimen/stroke_1" />
+            <solid android:color="@color/separator" />
+        </shape>
+    </item>
+</layer-list>

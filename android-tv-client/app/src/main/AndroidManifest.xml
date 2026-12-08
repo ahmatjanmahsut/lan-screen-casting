@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LanScreen Android TV 客户端清单
+     §5.6：仅 PlaybackActivity 声明旋转/尺寸重建自处理（G7 恰好 1 处）；其余 4 页 ViewModel 承接重建。
+     手机/平板竖屏可用（leanback required=false）；方向 sensor。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- 局域网网络访问 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- UDP 广播/组播发现 + NsdManager 需要多播锁 -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- 保持屏幕常亮（副屏语义） -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- leanback 非必需：支持手机/平板安装（TV 检测走 UI mode + hasSystemFeature） -->
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+    <application
+        android:name=".LanApp"
+        android:allowBackup="false"
+        android:banner="@drawable/app_banner"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:largeHeap="false"
+        android:theme="@style/Theme.LanScreen"
+        tools:targetApi="34">
+
+        <!-- TV 启动器 + 手机桌面入口（跟随系统深浅色；TV 由入口 Activity 强制深色） -->
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 配对界面：跟随系统方向（§5.6 禁 configChanges） -->
+        <activity
+            android:name=".pairing.PairingActivity"
+            android:exported="false"
+            android:screenOrientation="sensor" />
+
+        <!-- 播放页（SurfaceView 全屏，keep-screen-on）：唯一保留旋转/尺寸自处理声明（G7） -->
+        <activity
+            android:name=".ui.PlaybackActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:screenOrientation="sensor"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <!-- 画质设置页 -->
+        <activity
+            android:name=".settings.QualityActivity"
+            android:exported="false"
+            android:screenOrientation="sensor" />
+
+        <!-- 设置页 -->
+        <activity
+            android:name=".settings.SettingsActivity"
+            android:exported="false"
+            android:screenOrientation="sensor" />
+    </application>
+</manifest>

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TV 焦点态容器背景：整行 bg_elevated_2（§1.3/§6.6 TV）；
+     焦点外扩 3dp focus_ring 描边由 tv_focus_glow.xml 的外层 layer 承担 -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_focused="true">
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/radius_card" />
+            <solid android:color="@color/bg_elevated_2" />
+            <stroke android:width="@dimen/stroke_1" android:color="@color/outline" />
+        </shape>
+    </item>
+    <item android:state_pressed="true">
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/radius_card" />
+            <solid android:color="@color/bg_elevated_2" />
+            <stroke android:width="@dimen/stroke_1" android:color="@color/outline" />
+        </shape>
+    </item>
+    <item>
+        <layer-list>
+            <item>
+                <shape android:shape="rectangle">
+                    <corners android:radius="@dimen/radius_card" />
+                    <solid android:color="@color/bg_elevated" />
+                </shape>
+            </item>
+            <item android:gravity="bottom">
+                <shape android:shape="rectangle">
+                    <size android:height="@dimen/stroke_1" />
+                    <solid android:color="@color/separator" />
+                </shape>
+            </item>
+        </layer-list>
+    </item>
+</selector>

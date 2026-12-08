@@ -1,0 +1,887 @@
+#include "MfEncoder.h"
+#include "encode/AnnexB.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <d3d11.h>
+#include <d3d11_4.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfobjects.h>
+#include <mftransform.h>
+#include <strmif.h>
+#include <codecapi.h>
+
+#include <QDebug>
+#include <QLoggingCategory>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QQueue>
+#include <QStringList>
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+Q_LOGGING_CATEGORY(lcMf, "lsc.encode.mf")
+
+namespace lsc {
+namespace {
+
+template <typename T>
+void safeRelease(T*& p) {
+    if (p) {
+        p->Release();
+        p = nullptr;
+    }
+}
+
+bool ensureMfStarted() {
+    static std::once_flag once;
+    static bool ok = false;
+    std::call_once(once, []() {
+        const HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+        ok = SUCCEEDED(hr);
+        if (!ok) qCWarning(lcMf) << "MFStartup 失败" << Qt::hex << quint32(hr);
+    });
+    return ok;
+}
+
+// GPU 厂商运行库（如 AMD AMF 的 amfrt64）在特定会话状态下可能在 MFT 激活路径上
+// 直接抛出访问冲突（0xC0000005），而非返回失败的 HRESULT——这会绕过 open() 的
+// 逐候选回退机制并终止整个进程。这里用 SEH 把访问冲突降级为失败返回值，
+// 使既有的"激活失败自动跳过下一个候选"逻辑（见 open() 注释）得以接管。
+// 注意：__try 函数体内不得有需要展开的 C++ 对象，故包装为纯 C 形参的独立函数。
+HRESULT safeActivateObject(IMFActivate* activate, REFIID iid, void** out) {
+    __try {
+        return activate->ActivateObject(iid, out);
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        return E_FAIL;
+    }
+}
+
+HRESULT safeSetUINT32(IMFActivate* activate, REFIID guidKey, UINT32 value) {
+    __try {
+        return activate->SetUINT32(guidKey, value);
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        return E_FAIL;
+    }
+}
+
+// MFT ProcessMessage（含 MFT_MESSAGE_SET_D3D_MANAGER）的 SEH 包装。
+HRESULT safeProcessMessage(IMFTransform* mft, MFT_MESSAGE_TYPE msg, ULONG_PTR param) {
+    __try {
+        mft->ProcessMessage(msg, param);
+        return S_OK;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        return E_FAIL;
+    }
+}
+
+QString friendlyName(IMFActivate* activate) {
+    WCHAR buf[256] = {0};
+    UINT32 len = 0;
+    if (SUCCEEDED(activate->GetString(MFT_FRIENDLY_NAME_Attribute, buf, 256, &len))) {
+        return QString::fromWCharArray(buf);
+    }
+    return QStringLiteral("(未命名编码器)");
+}
+
+QString classifyBackend(const QString& name, bool hardware) {
+    if (hardware) {
+        if (name.contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive)) return QStringLiteral("NVENC");
+        if (name.contains(QStringLiteral("AMD"), Qt::CaseInsensitive) ||
+            name.contains(QStringLiteral("AMF"), Qt::CaseInsensitive))
+            return QStringLiteral("AMF");
+        if (name.contains(QStringLiteral("Intel"), Qt::CaseInsensitive) ||
+            name.contains(QStringLiteral("oneVPL"), Qt::CaseInsensitive) ||
+            name.contains(QStringLiteral("QSV"), Qt::CaseInsensitive))
+            return QStringLiteral("QSV");
+        return QStringLiteral("HW");
+    }
+    if (name.contains(QStringLiteral("openh264"), Qt::CaseInsensitive)) return QStringLiteral("OpenH264");
+    return QStringLiteral("SW");
+}
+
+bool matchesVendor(const QString& name, const QString& vendorHint) {
+    if (vendorHint.isEmpty()) return true;
+    const QString v = vendorHint.toUpper();
+    if (v == QLatin1String("NVIDIA")) return name.contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
+    if (v == QLatin1String("AMD"))
+        return name.contains(QStringLiteral("AMD"), Qt::CaseInsensitive) ||
+               name.contains(QStringLiteral("AMF"), Qt::CaseInsensitive);
+    if (v == QLatin1String("INTEL"))
+        return name.contains(QStringLiteral("Intel"), Qt::CaseInsensitive) ||
+               name.contains(QStringLiteral("oneVPL"), Qt::CaseInsensitive) ||
+               name.contains(QStringLiteral("QSV"), Qt::CaseInsensitive);
+    return true;
+}
+
+// 从候选名提取厂商键，用于崩溃-poison 匹配：同一厂商运行库的候选共享一个键，
+// 非标准命名的候选退化为精确名（只跳过它自己）。
+QString vendorKeyOf(const QString& name) {
+    if (name.contains(QStringLiteral("AMD"), Qt::CaseInsensitive) ||
+        name.contains(QStringLiteral("AMF"), Qt::CaseInsensitive))
+        return QStringLiteral("AMD");
+    if (name.contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive))
+        return QStringLiteral("NVIDIA");
+    if (name.contains(QStringLiteral("Intel"), Qt::CaseInsensitive) ||
+        name.contains(QStringLiteral("oneVPL"), Qt::CaseInsensitive) ||
+        name.contains(QStringLiteral("QSV"), Qt::CaseInsensitive))
+        return QStringLiteral("INTEL");
+    return name;
+}
+
+void collectCandidates(Codec codec, bool hardwareOnly, QVector<MfEncoderCandidate>* out) {
+    MFT_REGISTER_TYPE_INFO outInfo{};
+    outInfo.guidMajorType = MFMediaType_Video;
+    outInfo.guidSubtype = codec == Codec::H265 ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+
+    QVector<UINT32> flagSets;
+    if (hardwareOnly) {
+        flagSets.append(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
+        flagSets.append(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
+    } else {
+        flagSets.append(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
+    }
+
+    QStringList seen;
+    for (UINT32 flags : flagSets) {
+        IMFActivate** activates = nullptr;
+        UINT32 count = 0;
+        const HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &outInfo,
+                                     &activates, &count);
+        if (FAILED(hr) || !activates) continue;
+        for (UINT32 i = 0; i < count; ++i) {
+            IMFActivate* act = activates[i];
+            if (!act) continue;
+            const QString name = friendlyName(act);
+            if (seen.contains(name)) {
+                act->Release();
+                continue;
+            }
+            seen.append(name);
+            MfEncoderCandidate c;
+            c.name = name;
+            UINT32 v = 0;
+            c.async = SUCCEEDED(act->GetUINT32(MF_TRANSFORM_ASYNC, &v)) && v != 0;
+            c.d3d11Aware = SUCCEEDED(act->GetUINT32(MF_SA_D3D11_AWARE, &v)) && v != 0;
+            c.hardware = hardwareOnly;
+            c.backend = classifyBackend(name, hardwareOnly);
+            out->append(c);
+            act->Release();
+        }
+        CoTaskMemFree(activates);
+    }
+}
+
+// 带 IMFActivate 的候选（open() 按顺序真正尝试激活/配置，失败则回退下一个）
+struct ActivateCandidate {
+    IMFActivate* activate = nullptr;
+    QString name;
+    QString backend;
+    bool hardware = false;
+    bool async = false;
+    bool d3d11Aware = false;
+
+    ActivateCandidate() = default;
+    ActivateCandidate(const ActivateCandidate&) = delete;
+    ActivateCandidate& operator=(const ActivateCandidate&) = delete;
+    ActivateCandidate(ActivateCandidate&& other) noexcept
+        : activate(other.activate),
+          name(std::move(other.name)),
+          backend(std::move(other.backend)),
+          hardware(other.hardware),
+          async(other.async),
+          d3d11Aware(other.d3d11Aware) {
+        other.activate = nullptr;
+    }
+    ActivateCandidate& operator=(ActivateCandidate&& other) noexcept {
+        if (this != &other) {
+            if (activate) activate->Release();
+            activate = other.activate;
+            name = std::move(other.name);
+            backend = std::move(other.backend);
+            hardware = other.hardware;
+            async = other.async;
+            d3d11Aware = other.d3d11Aware;
+            other.activate = nullptr;
+        }
+        return *this;
+    }
+    ~ActivateCandidate() {
+        if (activate) activate->Release();
+    }
+};
+
+void collectActivateCandidates(Codec codec, bool hardwareOnly, std::vector<ActivateCandidate>* out) {
+    MFT_REGISTER_TYPE_INFO outInfo{};
+    outInfo.guidMajorType = MFMediaType_Video;
+    outInfo.guidSubtype = codec == Codec::H265 ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+
+    QVector<UINT32> flagSets;
+    if (hardwareOnly) {
+        flagSets.append(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
+        flagSets.append(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
+    } else {
+        flagSets.append(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
+    }
+    for (UINT32 flags : flagSets) {
+        IMFActivate** activates = nullptr;
+        UINT32 count = 0;
+        if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &outInfo, &activates,
+                             &count)) ||
+            !activates) {
+            continue;
+        }
+        for (UINT32 i = 0; i < count; ++i) {
+            if (!activates[i]) continue;
+            ActivateCandidate c;
+            c.activate = activates[i];
+            c.name = friendlyName(activates[i]);
+            UINT32 v = 0;
+            c.async = SUCCEEDED(activates[i]->GetUINT32(MF_TRANSFORM_ASYNC, &v)) && v != 0;
+            c.d3d11Aware = SUCCEEDED(activates[i]->GetUINT32(MF_SA_D3D11_AWARE, &v)) && v != 0;
+            c.hardware = hardwareOnly;
+            c.backend = classifyBackend(c.name, hardwareOnly);
+            out->push_back(std::move(c));
+        }
+        CoTaskMemFree(activates);
+    }
+}
+
+}  // namespace
+
+QVector<MfEncoderCandidate> MfEncoder::enumerate(Codec codec, bool hardwareOnly) {
+    QVector<MfEncoderCandidate> out;
+    if (!ensureMfStarted()) return out;
+    collectCandidates(codec, hardwareOnly, &out);
+    return out;
+}
+
+QVector<MfEncoderCandidate> MfEncoder::enumerateForVendor(Codec codec, const QString& vendorHint,
+                                                          bool hardwareOnly) {
+    QVector<MfEncoderCandidate> all = enumerate(codec, hardwareOnly);
+    if (vendorHint.isEmpty()) return all;
+    QVector<MfEncoderCandidate> filtered;
+    for (const auto& c : all) {
+        if (matchesVendor(c.name, vendorHint)) filtered.append(c);
+    }
+    return filtered;
+}
+
+MfEncoder::MfEncoder() = default;
+
+MfEncoder::~MfEncoder() { close(); }
+
+bool MfEncoder::open(const EncoderConfig& config, ID3D11Device* device) {
+    close();
+    m_config = config;
+    m_error.clear();
+    m_configSent = false;
+    m_configData.clear();
+    m_frameIndex = 0;
+    m_needKeyframe = true;
+
+    if (!ensureMfStarted()) {
+        m_error = QStringLiteral("Media Foundation 初始化失败");
+        return false;
+    }
+    if (!device) {
+        m_error = QStringLiteral("缺少 D3D11 设备");
+        return false;
+    }
+
+    const Codec wanted = config.codec == Codec::Auto ? Codec::H264 : config.codec;
+    std::vector<ActivateCandidate> hardware;
+    std::vector<ActivateCandidate> software;
+    collectActivateCandidates(wanted, true, &hardware);
+    collectActivateCandidates(wanted, false, &software);
+
+    // 顺序：匹配厂商的硬件 → 其他硬件 → 软件；逐个尝试激活并配置，
+    // 失败的候选（例如本机 AMD AMF MFT 在无桌面会话下返回 E_INVALIDARG）自动跳过。
+    std::vector<ActivateCandidate> ordered;
+    if (!m_vendorHint.isEmpty()) {
+        for (auto& c : hardware) {
+            if (matchesVendor(c.name, m_vendorHint)) ordered.push_back(std::move(c));
+        }
+    }
+    for (auto& c : hardware) {
+        if (c.activate) ordered.push_back(std::move(c));
+    }
+    for (auto& c : software) {
+        if (c.activate) ordered.push_back(std::move(c));
+    }
+    if (ordered.empty()) {
+        m_error = QStringLiteral("本机没有可用的 %1 编码器").arg(toString(wanted));
+        return false;
+    }
+    qCInfo(lcMf) << "编码器候选" << ordered.size() << "个:"
+                 << [&]() {
+                        QStringList names;
+                        for (const auto& c : ordered) names << c.name;
+                        return names.join(QStringLiteral(", "));
+                    }();
+
+    QString lastActivateError;
+    bool vendorCrashed = false;
+    QString crashedVendorKey;
+    for (size_t index = 0; index < ordered.size(); ++index) {
+        if (m_candidateIndex >= 0 && int(index) != m_candidateIndex) continue;
+        ActivateCandidate& cand = ordered[index];
+        if (!cand.activate) continue;
+        // 发生过 AV 的厂商候选整体跳过（无法通过错误码区分的驱动库崩溃）
+        if (vendorCrashed && vendorKeyOf(cand.name) == crashedVendorKey) {
+            qCWarning(lcMf) << "跳过已崩溃厂商候选" << cand.name;
+            continue;
+        }
+
+        // 异步 MFT 必须在 ActivateObject 之前解锁；同步 MFT 会忽略该属性。
+        if (cand.async) safeSetUINT32(cand.activate, MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+        safeSetUINT32(cand.activate, MF_LOW_LATENCY, TRUE);
+
+        IMFTransform* transform = nullptr;
+        const HRESULT activateHr =
+            safeActivateObject(cand.activate, __uuidof(IMFTransform),
+                               reinterpret_cast<void**>(&transform));
+        if (FAILED(activateHr) || !transform) {
+            lastActivateError =
+                QStringLiteral("%1: 0x%2").arg(cand.name).arg(quint32(activateHr), 8, 16);
+            qCWarning(lcMf) << "ActivateObject 失败" << cand.name << Qt::hex << quint32(activateHr);
+            continue;
+        }
+
+        m_mft = transform;
+        m_async = cand.async;
+        m_useD3DSurface = cand.d3d11Aware;
+        m_cpuFallback = false;
+        // 始终保留设备/上下文：非 D3D-aware 或 D3D surface 被拒时回退 CPU NV12 上传
+        m_device = device;
+        device->AddRef();
+        device->GetImmediateContext(&m_context);
+        m_info.backend = QStringLiteral("MF/") + cand.backend;
+        m_info.name = cand.name;
+        m_info.hardware = cand.hardware;
+        m_info.codec = wanted;
+
+        if (m_async) {
+            m_mft->QueryInterface(__uuidof(IMFMediaEventGenerator),
+                                  reinterpret_cast<void**>(&m_events));
+        }
+
+        IMFAttributes* attrs = nullptr;
+        if (SUCCEEDED(m_mft->GetAttributes(&attrs)) && attrs) {
+            if (m_async) attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+            attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+            attrs->Release();
+        }
+
+        if (cand.d3d11Aware) {
+            IMFDXGIDeviceManager* manager = nullptr;
+            UINT32 token = 0;
+            if (SUCCEEDED(MFCreateDXGIDeviceManager(&token, &manager)) && manager) {
+                const HRESULT resetHr = manager->ResetDevice(device, token);
+                if (SUCCEEDED(resetHr)) {
+                    m_mftToken = token;
+                    // 部分厂商运行库（AMD AMF）在特定进程状态下对 SET_D3D_MANAGER
+                    // 直接抛访问冲突而非返回错误码；SEH 兜底转为失败后跳过该候选，
+                    // 避免进程终止，回退到下一个编码器。
+                    const HRESULT d3dHr =
+                        safeProcessMessage(m_mft, MFT_MESSAGE_SET_D3D_MANAGER, token);
+                    if (FAILED(d3dHr)) {
+                        qCWarning(lcMf) << "SET_D3D_MANAGER 访问冲突，跳过候选" << cand.name;
+                        vendorCrashed = true;
+                        crashedVendorKey = vendorKeyOf(cand.name);
+                        close();
+                        continue;
+                    }
+                } else {
+                    qCWarning(lcMf) << "ResetDevice 失败" << Qt::hex << quint32(resetHr);
+                }
+                manager->Release();
+            }
+        }
+
+        if (!configureTransform() || !applyCodecApi()) {
+            qCWarning(lcMf) << "编码器配置失败，尝试下一个:" << cand.name << m_error;
+            close();
+            continue;
+        }
+
+        m_mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        m_started = true;
+
+        m_capacity.backend = m_info.backend;
+        m_capacity.hardware = m_info.hardware;
+        m_capacity.maxWidth = config.width;
+        m_capacity.maxHeight = config.height;
+        m_capacity.maxFps = config.fps;
+        m_capacity.maxSessions = m_info.hardware ? 2 : 1;
+        m_capacity.hevc = wanted == Codec::H265;
+
+        qCInfo(lcMf) << "打开编码器" << m_info.name << m_info.backend << config.width << "x"
+                     << config.height << "@" << config.fps << "bitrate" << config.bitrateKbps
+                     << "kbps";
+        return true;
+    }
+
+    m_error = QStringLiteral("没有可用的 %1 编码器（最后激活错误：%2）")
+                  .arg(toString(wanted), lastActivateError);
+    close();
+    return false;
+}
+
+bool MfEncoder::configureTransform() {
+    const Codec codec = m_config.codec == Codec::Auto ? Codec::H264 : m_config.codec;
+    m_actualCodec = codec;
+
+    auto makeInputType = [this]() -> IMFMediaType* {
+        IMFMediaType* t = nullptr;
+        if (FAILED(MFCreateMediaType(&t)) || !t) return nullptr;
+        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        MFSetAttributeSize(t, MF_MT_FRAME_SIZE, UINT32(m_config.width), UINT32(m_config.height));
+        MFSetAttributeRatio(t, MF_MT_FRAME_RATE, UINT32(m_config.fps), 1);
+        MFSetAttributeRatio(t, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        return t;
+    };
+    auto makeOutputType = [this, codec]() -> IMFMediaType* {
+        // 注意：不能拿 GetOutputAvailableType 返回的类型再改尺寸/码率，
+        // 某些 MFT 会判为 MF_E_INVALIDMEDIATYPE（实测 Microsoft H.264 MFT）。
+        IMFMediaType* t = nullptr;
+        if (FAILED(MFCreateMediaType(&t)) || !t) return nullptr;
+        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        t->SetGUID(MF_MT_SUBTYPE, codec == Codec::H265 ? MFVideoFormat_HEVC : MFVideoFormat_H264);
+        t->SetUINT32(MF_MT_AVG_BITRATE, m_config.bitrateKbps * 1000u);
+        MFSetAttributeSize(t, MF_MT_FRAME_SIZE, UINT32(m_config.width), UINT32(m_config.height));
+        MFSetAttributeRatio(t, MF_MT_FRAME_RATE, UINT32(m_config.fps), 1);
+        MFSetAttributeRatio(t, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        return t;
+    };
+
+    HRESULT last = E_FAIL;
+    // 顺序 A：先输出后输入（Microsoft H.264 MFT 与部分硬件 MFT 要求）
+    {
+        IMFMediaType* out = makeOutputType();
+        HRESULT hr = out ? m_mft->SetOutputType(0, out, 0) : E_OUTOFMEMORY;
+        if (out) out->Release();
+        if (SUCCEEDED(hr)) {
+            IMFMediaType* in = makeInputType();
+            hr = in ? m_mft->SetInputType(0, in, 0) : E_OUTOFMEMORY;
+            if (in) in->Release();
+            if (SUCCEEDED(hr)) return true;
+            last = hr;
+        } else {
+            last = hr;
+        }
+    }
+    // 顺序 B：先输入后输出（多数硬件编码 MFT）
+    {
+        IMFMediaType* in = makeInputType();
+        HRESULT hr = in ? m_mft->SetInputType(0, in, 0) : E_OUTOFMEMORY;
+        if (in) in->Release();
+        if (SUCCEEDED(hr)) {
+            IMFMediaType* out = makeOutputType();
+            hr = out ? m_mft->SetOutputType(0, out, 0) : E_OUTOFMEMORY;
+            if (out) out->Release();
+            if (SUCCEEDED(hr)) return true;
+            last = hr;
+        } else {
+            last = hr;
+        }
+    }
+
+    m_error = QStringLiteral("设置编码器媒体类型失败 0x%1").arg(quint32(last), 8, 16);
+    return false;
+}
+
+bool MfEncoder::applyCodecApi() {
+    ICodecAPI* api = nullptr;
+    if (FAILED(m_mft->QueryInterface(__uuidof(ICodecAPI), reinterpret_cast<void**>(&api))) || !api) {
+        // 软件 MFT 可能不实现 ICodecAPI，退化为仅设置输出类型里的码率
+        return true;
+    }
+    auto setU32 = [api](const GUID& guid, UINT32 value) {
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_UI4;
+        v.ulVal = value;
+        api->SetValue(&guid, &v);
+        VariantClear(&v);
+    };
+    auto setBool = [api](const GUID& guid, bool value) {
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_BOOL;
+        v.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
+        api->SetValue(&guid, &v);
+        VariantClear(&v);
+    };
+
+    setU32(CODECAPI_AVEncCommonRateControlMode,
+           m_config.rc == RateControl::CBR ? eAVEncCommonRateControlMode_CBR
+                                           : eAVEncCommonRateControlMode_UnconstrainedVBR);
+    setU32(CODECAPI_AVEncCommonMeanBitRate, m_config.bitrateKbps * 1000u);
+    setU32(CODECAPI_AVEncCommonMaxBitRate, m_config.bitrateKbps * 1000u);
+    setU32(CODECAPI_AVEncMPVGOPSize, UINT32(m_config.gopFrames()));
+    setU32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+    setBool(CODECAPI_AVLowLatencyMode, m_config.lowLatency);
+    setBool(CODECAPI_AVEncCommonRealTime, true);
+    api->Release();
+    return true;
+}
+
+bool MfEncoder::submit(const CapturedFrame& frame, bool forceKeyframe) {
+    if (!m_mft || !frame.texture) return false;
+    if (!m_started) return false;
+
+    if (forceKeyframe) m_needKeyframe = true;
+
+    if (!ensureInputSample(frame.texture.get(), frame.ptsUs, frame.frameId)) return false;
+
+    m_pendingFrames.enqueue(frame.frameId);
+    m_pendingPts.enqueue(frame.ptsUs);
+
+    // 强制关键帧（ICodecAPI）
+    if (m_needKeyframe) {
+        ICodecAPI* api = nullptr;
+        if (SUCCEEDED(m_mft->QueryInterface(__uuidof(ICodecAPI), reinterpret_cast<void**>(&api))) && api) {
+            VARIANT v;
+            VariantInit(&v);
+            v.vt = VT_UI4;
+            v.ulVal = 1;
+            api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+            VariantClear(&v);
+            api->Release();
+        }
+        m_needKeyframe = false;
+    }
+
+    // 清空事件队列，避免异步 MFT 因事件积压停摆
+    int haveOutput = 0;
+    if (m_async && m_events) {
+        for (int i = 0; i < 32; ++i) {
+            IMFMediaEvent* ev = nullptr;
+            const HRESULT ehr = m_events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+            if (FAILED(ehr) || !ev) break;
+            MediaEventType type = MEUnknown;
+            ev->GetType(&type);
+            if (type == METransformHaveOutput) ++haveOutput;
+            ev->Release();
+        }
+    }
+
+    HRESULT hr = m_mft->ProcessInput(0, m_inputSample, 0);
+    if (FAILED(hr) && m_useD3DSurface && !m_cpuFallback) {
+        // 某些“D3D-aware”MFT 实际不接受 DXGI surface buffer（实测 MF_E_INVALIDTYPE），
+        // 改为 CPU 上传 NV12 重试一次。
+        m_cpuFallback = true;
+        if (ensureInputSample(frame.texture.get(), frame.ptsUs, frame.frameId)) {
+            hr = m_mft->ProcessInput(0, m_inputSample, 0);
+        }
+    }
+    if (hr == MF_E_NOTACCEPTING) {
+        pumpOnce(8);
+        hr = m_mft->ProcessInput(0, m_inputSample, 0);
+    }
+    if (FAILED(hr)) {
+        m_pendingFrames.dequeue();
+        m_pendingPts.dequeue();
+        m_error = QStringLiteral("ProcessInput 失败 0x%1").arg(quint32(hr), 8, 16);
+        qCWarning(lcMf) << m_error;
+        return false;
+    }
+
+    // 收集输出（有事件时多取几次）
+    for (int i = 0; i < std::max(1, haveOutput + 1); ++i) {
+        if (!pumpOnce(4)) break;
+    }
+    return true;
+}
+
+void MfEncoder::pump() { pumpOnce(2); }
+
+bool MfEncoder::pumpOnce(int waitMs) {
+    Q_UNUSED(waitMs)
+    if (!m_mft) return false;
+
+    MFT_OUTPUT_STREAM_INFO streamInfo{};
+    if (FAILED(m_mft->GetOutputStreamInfo(0, &streamInfo))) {
+        streamInfo = {};
+        streamInfo.cbSize = 4u << 20;
+    }
+    const bool mftProvidesSamples =
+        (streamInfo.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
+
+    MFT_OUTPUT_DATA_BUFFER out{};
+    out.dwStreamID = 0;
+    IMFSample* ownSample = nullptr;
+    if (!mftProvidesSamples) {
+        // 编码 MFT 通常需要调用方提供输出 sample；传 nullptr 会得到 E_INVALIDARG
+        if (FAILED(MFCreateSample(&ownSample))) return false;
+        IMFMediaBuffer* buffer = nullptr;
+        const DWORD size = std::max<DWORD>(streamInfo.cbSize, 4u << 20);
+        if (FAILED(MFCreateMemoryBuffer(size, &buffer)) || !buffer) {
+            ownSample->Release();
+            return false;
+        }
+        ownSample->AddBuffer(buffer);
+        buffer->Release();
+        out.pSample = ownSample;
+    }
+
+    DWORD status = 0;
+    const HRESULT hr = m_mft->ProcessOutput(0, 1, &out, &status);
+    if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+        if (ownSample) ownSample->Release();
+        if (out.pEvents) out.pEvents->Release();
+        return false;
+    }
+    if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+        handleStreamChange();
+        if (ownSample) ownSample->Release();
+        if (out.pEvents) out.pEvents->Release();
+        return true;
+    }
+    if (FAILED(hr)) {
+        m_error = QStringLiteral("ProcessOutput 失败 0x%1").arg(quint32(hr), 8, 16);
+        qCWarning(lcMf) << m_error;
+        if (ownSample) ownSample->Release();
+        if (out.pSample && out.pSample != ownSample) out.pSample->Release();
+        if (out.pEvents) out.pEvents->Release();
+        return false;
+    }
+    if (out.pSample) {
+        deliverSample(out.pSample);
+        if (out.pSample != ownSample) out.pSample->Release();
+    }
+    if (ownSample) ownSample->Release();
+    if (out.pEvents) out.pEvents->Release();
+    return true;
+}
+
+void MfEncoder::handleStreamChange() {
+    IMFMediaType* type = nullptr;
+    if (SUCCEEDED(m_mft->GetOutputAvailableType(0, 0, &type)) && type) {
+        m_mft->SetOutputType(0, type, 0);
+        type->Release();
+    }
+}
+
+bool MfEncoder::ensureInputSample(ID3D11Texture2D* texture, qint64 ptsUs, quint64 frameId) {
+    Q_UNUSED(frameId)
+    IMFMediaBuffer* buffer = nullptr;
+    HRESULT hr = S_OK;
+    if (m_useD3DSurface && !m_cpuFallback) {
+        hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), texture, 0, FALSE, &buffer);
+        if (FAILED(hr) || !buffer) {
+            m_error = QStringLiteral("MFCreateDXGISurfaceBuffer 失败 0x%1").arg(quint32(hr), 8, 16);
+            return false;
+        }
+    } else {
+        // CPU 上传路径：NV12 staging 纹理 → 内存 buffer
+        if (!m_device || !m_context) {
+            m_error = QStringLiteral("缺少 D3D11 上下文");
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (!m_staging || m_stagingW != desc.Width || m_stagingH != desc.Height) {
+            if (m_staging) {
+                m_staging->Release();
+                m_staging = nullptr;
+            }
+            D3D11_TEXTURE2D_DESC stagingDesc = desc;
+            stagingDesc.Usage = D3D11_USAGE_STAGING;
+            stagingDesc.BindFlags = 0;
+            stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            stagingDesc.MiscFlags = 0;
+            if (FAILED(m_device->CreateTexture2D(&stagingDesc, nullptr, &m_staging))) {
+                m_error = QStringLiteral("创建 staging 纹理失败");
+                return false;
+            }
+            m_stagingW = desc.Width;
+            m_stagingH = desc.Height;
+        }
+        m_context->CopyResource(m_staging, texture);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(m_context->Map(m_staging, 0, D3D11_MAP_READ, 0, &mapped))) {
+            m_error = QStringLiteral("映射 staging 纹理失败");
+            return false;
+        }
+        const int w = int(desc.Width);
+        const int h = int(desc.Height);
+        const DWORD nv12Size = DWORD(w * h * 3 / 2);
+        hr = MFCreateMemoryBuffer(nv12Size, &buffer);
+        if (SUCCEEDED(hr) && buffer) {
+            BYTE* dst = nullptr;
+            DWORD maxLen = 0, curLen = 0;
+            buffer->Lock(&dst, &maxLen, &curLen);
+            const BYTE* src = static_cast<const BYTE*>(mapped.pData);
+            for (int y = 0; y < h; ++y) {
+                std::memcpy(dst + size_t(y) * w, src + size_t(y) * mapped.RowPitch, size_t(w));
+            }
+            const BYTE* uvSrc = src + size_t(mapped.RowPitch) * h;
+            BYTE* uvDst = dst + size_t(w) * h;
+            for (int y = 0; y < h / 2; ++y) {
+                std::memcpy(uvDst + size_t(y) * w, uvSrc + size_t(y) * mapped.RowPitch, size_t(w));
+            }
+            buffer->SetCurrentLength(nv12Size);
+            buffer->Unlock();
+        }
+        m_context->Unmap(m_staging, 0);
+        if (FAILED(hr) || !buffer) {
+            m_error = QStringLiteral("创建内存输入 buffer 失败");
+            return false;
+        }
+    }
+    if (m_inputSample) {
+        m_inputSample->Release();
+        m_inputSample = nullptr;
+    }
+    hr = MFCreateSample(&m_inputSample);
+    if (FAILED(hr)) {
+        buffer->Release();
+        return false;
+    }
+    m_inputSample->AddBuffer(buffer);
+    buffer->Release();
+
+    UINT64 duration = 0;
+    if (FAILED(MFFrameRateToAverageTimePerFrame(UINT32(m_config.fps), 1, &duration))) {
+        duration = 10000000ULL / UINT64(std::max(1, m_config.fps));
+    }
+    const LONGLONG time = ptsUs * 10LL / 1000000LL;
+    m_inputSample->SetSampleTime(time);
+    m_inputSample->SetSampleDuration(LONGLONG(duration));
+    return true;
+}
+
+bool MfEncoder::deliverSample(void* samplePtr) {
+    IMFSample* sample = static_cast<IMFSample*>(samplePtr);
+    IMFMediaBuffer* buffer = nullptr;
+    if (FAILED(sample->ConvertToContiguousBuffer(&buffer)) || !buffer) return false;
+
+    BYTE* data = nullptr;
+    DWORD maxLen = 0;
+    DWORD curLen = 0;
+    if (FAILED(buffer->Lock(&data, &maxLen, &curLen))) {
+        buffer->Release();
+        return false;
+    }
+    QByteArray bitstream(reinterpret_cast<const char*>(data), int(curLen));
+    buffer->Unlock();
+    buffer->Release();
+
+    const QVector<QByteArray> nals = codec::splitNalUnits(bitstream);
+    if (nals.isEmpty()) return false;
+
+    const QByteArray cfg = codec::extractConfig(m_actualCodec, nals);
+    const bool isKey = codec::accessUnitIsKeyframe(m_actualCodec, nals);
+
+    if (!cfg.isEmpty() && (cfg != m_configData || !m_configSent)) {
+        m_configData = cfg;
+        m_configSent = true;
+        if (m_output) {
+            EncodedPacket p;
+            p.config = cfg;
+            p.configPacket = true;
+            p.keyframe = true;
+            p.codec = m_actualCodec;
+            p.width = m_config.width;
+            p.height = m_config.height;
+            p.frameId = 0;
+            p.ptsUs = 0;
+            m_output(p);
+        }
+    }
+
+    EncodedPacket p;
+    p.data = codec::joinAnnexB(nals);
+    p.keyframe = isKey;
+    p.codec = m_actualCodec;
+    p.width = m_config.width;
+    p.height = m_config.height;
+    p.frameId = m_pendingFrames.isEmpty() ? 0 : m_pendingFrames.dequeue();
+    p.ptsUs = m_pendingPts.isEmpty() ? 0 : m_pendingPts.dequeue();
+    ++m_frameIndex;
+    if (m_output) m_output(p);
+    return true;
+}
+
+bool MfEncoder::setBitrate(quint32 kbps) {
+    if (!m_mft) return false;
+    m_config.bitrateKbps = kbps;
+    ICodecAPI* api = nullptr;
+    if (FAILED(m_mft->QueryInterface(__uuidof(ICodecAPI), reinterpret_cast<void**>(&api))) || !api) {
+        return false;
+    }
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_UI4;
+    v.ulVal = kbps * 1000u;
+    api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+    api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
+    VariantClear(&v);
+    api->Release();
+    return true;
+}
+
+void MfEncoder::requestKeyframe() { m_needKeyframe = true; }
+
+void MfEncoder::close() {
+    if (m_mft) {
+        if (m_started) {
+            m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            m_mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+        IMFShutdown* shutdown = nullptr;
+        if (SUCCEEDED(m_mft->QueryInterface(__uuidof(IMFShutdown),
+                                            reinterpret_cast<void**>(&shutdown))) &&
+            shutdown) {
+            shutdown->Shutdown();
+            shutdown->Release();
+        }
+        m_mft->Release();
+        m_mft = nullptr;
+    }
+    m_events = nullptr;
+    if (m_inputSample) {
+        m_inputSample->Release();
+        m_inputSample = nullptr;
+    }
+    if (m_staging) {
+        m_staging->Release();
+        m_staging = nullptr;
+    }
+    m_stagingW = m_stagingH = 0;
+    m_useD3DSurface = true;
+    if (m_context) {
+        m_context->Release();
+        m_context = nullptr;
+    }
+    if (m_device) {
+        m_device->Release();
+        m_device = nullptr;
+    }
+    m_started = false;
+    m_pendingFrames.clear();
+    m_pendingPts.clear();
+}
+
+}  // namespace lsc

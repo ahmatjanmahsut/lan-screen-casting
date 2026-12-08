@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- P-A3 播放 TV（§7.1）：全部 tv_ 键（X5）。OK 切换 C14/C15；返回结束会话；C14 距顶 32dp 高 64dp、C15 距底 48dp（§6.14/§6.15）。 -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/transparent"
+    android:keepScreenOn="true">
+
+    <SurfaceView
+        android:id="@+id/video_surface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <LinearLayout
+        android:id="@+id/overlay"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:orientation="vertical"
+        android:gravity="center"
+        android:background="@drawable/bg_block"
+        android:padding="@dimen/tv_section_gap">
+
+        <TextView
+            android:id="@+id/overlay_text"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:text="@string/playback_connecting_short"
+            android:textSize="@dimen/tv_font_body"
+            android:textColor="@color/text_primary" />
+
+        <Button
+            android:id="@+id/btn_retry"
+            android:layout_width="wrap_content"
+            android:layout_height="@dimen/tv_button_h"
+            android:minWidth="@dimen/tv_touch_target"
+            android:paddingStart="@dimen/tv_inline_gap"
+            android:paddingEnd="@dimen/tv_inline_gap"
+            android:layout_marginTop="@dimen/tv_inline_gap"
+            android:background="@drawable/bg_button"
+            android:text="@string/playback_retry_now"
+            android:textColor="@color/text_primary"
+            android:textSize="@dimen/tv_font_button"
+            android:textStyle="bold"
+            android:focusable="true"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- C14 统计条 TV：距顶 32dp（tv_stats_top）、高 64dp（tv_stats_h）、bg_glass_solid（TV 禁实时模糊 §1.1） -->
+    <LinearLayout
+        android:id="@+id/stats_bar"
+        android:layout_width="wrap_content"
+        android:layout_height="@dimen/tv_stats_h"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="@dimen/tv_stats_top"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:background="@drawable/bg_osd"
+        android:paddingStart="@dimen/tv_stats_bar_padding_h"
+        android:paddingEnd="@dimen/tv_stats_bar_padding_h"
+        android:visibility="gone"
+        android:importantForAccessibility="no"
+        android:focusable="false">
+
+        <TextView
+            android:id="@+id/stat_latency"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textSize="@dimen/tv_font_stat"
+            android:textColor="@color/text_secondary" />
+
+        <TextView
+            android:id="@+id/stat_fps"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="@dimen/tv_inline_gap"
+            android:textSize="@dimen/tv_font_stat"
+            android:textColor="@color/text_secondary" />
+
+        <TextView
+            android:id="@+id/stat_bitrate"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="@dimen/tv_inline_gap"
+            android:textSize="@dimen/tv_font_stat"
+            android:textColor="@color/text_secondary" />
+    </LinearLayout>
+
+    <!-- C15 OSD TV：距底 48dp（tv_osd_margin_bottom） -->
+    <TextView
+        android:id="@+id/osd_prompt"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginBottom="@dimen/tv_osd_margin_bottom"
+        android:background="@drawable/bg_osd"
+        android:paddingStart="@dimen/tv_pill_padding_h"
+        android:paddingEnd="@dimen/tv_pill_padding_h"
+        android:paddingTop="@dimen/tv_pill_padding_v"
+        android:paddingBottom="@dimen/tv_pill_padding_v"
+        android:text="@string/osd_hint_playback"
+        android:textSize="@dimen/tv_font_caption"
+        android:textColor="@color/text_secondary"
+        android:visibility="gone"
+        android:focusable="false"
+        android:importantForAccessibility="no" />
+
+    <TextView
+        android:id="@+id/control_indicator"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_margin="@dimen/tv_inline_gap"
+        android:background="@drawable/bg_osd"
+        android:paddingStart="@dimen/tv_inline_gap"
+        android:paddingEnd="@dimen/tv_inline_gap"
+        android:paddingTop="@dimen/tv_pill_padding_v"
+        android:paddingBottom="@dimen/tv_pill_padding_v"
+        android:text="@string/playback_controlling"
+        android:textSize="@dimen/tv_font_caption"
+        android:textColor="@color/warn"
+        android:visibility="gone"
+        android:focusable="false" />
+</FrameLayout>

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C03 底部标签栏背景：bg_glass（TV/低版本退化 bg_glass_solid 由代码选择，§6.3） -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/bg_glass" />
+</shape>

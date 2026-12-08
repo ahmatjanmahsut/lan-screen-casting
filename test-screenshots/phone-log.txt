@@ -1,0 +1,71 @@
+--------- beginning of main
+12-08 04:09:36.847 14917 14917 D Activity: dispatchKeyEvent to com.lanscreen.tv.pairing.PairingActivity@2018ba5 will call onBackPressed
+12-08 04:09:36.848 14917 14917 D Activity: com.lanscreen.tv.pairing.PairingActivity@2018ba5onBackPressed!
+12-08 04:09:36.855 14917 14917 D ActivityClient: activity finished by caller: android.app.Activity.finish:7649 android.app.Activity.finish:7666 android.app.Activity.finishAfterTransition:7725 android.app.Activity$RequestFinishCallback$$ExternalSyntheticLambda0.run:0 android.os.Handler.handleCallback:1027 android.os.Handler.dispatchMessage:108 android.os.Looper.loopOnce:302 android.os.Looper.loop:412 android.app.ActivityThread.main:9992 java.lang.reflect.Method.invoke:-2 
+12-08 04:09:36.893 14917 16795 D VRI[MainActivity]: dispatchAppVisibility visible:true mUpcomingWindowFocus:false
+12-08 04:09:36.929 14917 14917 D VRI[MainActivity]: setWindowStopped stopped:false
+12-08 04:09:36.941 14917 14917 D ViewRootImplExtImpl: wrapConfigInfoIntoFlags rotation=1, smallestScreenWidthDp=354, residentWS=false, scenario=0, bounds=Rect(0, 0 - 2772, 1240), relayoutAsync=false, flags=0, newFlags=1453337672, title=com.lanscreen.tv/com.lanscreen.tv.ui.MainActivity
+12-08 04:09:36.962 14917 14917 D BufferQueueConsumer: [](id:3a4500000012,api:0,p:-1,c:14917) connect: controlledByApp=false
+12-08 04:09:36.962 14917 14917 D BufferQueueConsumer: [VRI[MainActivity]#18(BLAST Consumer)18](id:3a4500000012,api:0,p:-1,c:14917) setMaxAcquiredBufferCount: 3
+12-08 04:09:36.964 14917 14956 D HWUI    : createSurface new attribs array
+12-08 04:09:36.965 14917 14956 D libEGL  : this is from skia gles
+12-08 04:09:36.966 14917 14917 I SurfaceControl:  setExtendedRangeBrightness sc=Surface(name=com.lanscreen.tv/com.lanscreen.tv.ui.MainActivity)/@0xb638970,currentBufferRatio=1.0,desiredRatio=1.0
+12-08 04:09:36.973 14917 14956 D BLASTBufferQueue: [VRI[MainActivity]#18](f:0,a:1) acquireNextBufferLocked size=2772x1240 mFrameNumber=1 applyTransaction=true mTimestamp=127254589103815(auto) mPendingTransactions.size=0 graphicBufferId=64068027154587 transform=7
+12-08 04:09:36.973 14917 14956 D VRI[MainActivity]: Received frameCommittedCallback lastAttemptedDrawFrameNum=1 didProduceBuffer=true syncBuffer=false
+12-08 04:09:36.973 14917 14917 D VRI[MainActivity]: draw finished. seqId=0
+12-08 04:09:36.974 14917 14917 D VRI[PairingActivity]: onFocusEvent false
+12-08 04:09:37.023 14917 14917 D VRI[MainActivity]: onFocusEvent true
+12-08 04:09:37.030 14917 14917 D InsetsController: hide(ime(), fromIme=false)
+12-08 04:09:37.030 14917 14917 I ImeTracker: com.lanscreen.tv:dde4ff72: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+12-08 04:09:37.387 14917 16795 D VRI[PairingActivity]: dispatchAppVisibility visible:false mUpcomingWindowFocus:false
+12-08 04:09:37.389 14917 14917 D VRI[PairingActivity]: visibilityChanged oldVisibility=true newVisibility=false
+12-08 04:09:37.393 14917 14917 D HWUI    : RenderProxy::destroy: this=0xb400007d94a60800, mContext=0xb400007d95946400
+12-08 04:09:37.393 14917 14956 D HWUI    : SkiaOpenGLPipeline::setSurface: this=0xb400007cd7adc3c0, surface=NULL
+12-08 04:09:37.396 14917 14917 D ViewRootImplExtImpl: wrapConfigInfoIntoFlags rotation=1, smallestScreenWidthDp=354, residentWS=false, scenario=0, bounds=Rect(0, 0 - 2772, 1240), relayoutAsync=false, flags=0, newFlags=1453337672, title=com.lanscreen.tv/com.lanscreen.tv.pairing.PairingActivity
+12-08 04:09:37.411 14917 14917 D BLASTBufferQueue: [VRI[PairingActivity]#17](f:0,a:2) destructor()
+12-08 04:09:37.411 14917 14917 D BufferQueueConsumer: [VRI[PairingActivity]#17(BLAST Consumer)17](id:3a4500000011,api:0,p:-1,c:14917) disconnect
+12-08 04:09:37.413 14917 14917 D VRI[PairingActivity]: setWindowStopped stopped:true
+12-08 04:09:37.419 14917 14917 D OplusScrollToTopManager: com.lanscreen.tv/com.lanscreen.tv.pairing.PairingActivity,window dying
+12-08 04:09:37.419 14917 14917 D OplusScrollToTopManager: com.lanscreen.tv/com.lanscreen.tv.pairing.PairingActivity,unregisterSystemUIBroadcastReceiver 
+12-08 04:09:37.419 14917 14917 D OplusScrollToTopManager: com.lanscreen.tv/com.lanscreen.tv.pairing.PairingActivity, unregisterSystemUIBroadcastReceiver failed java.lang.IllegalArgumentException: Receiver not registered: android.view.OplusScrollToTopManager$2@5f0d590
+12-08 04:09:37.420 14917 14917 W WindowOnBackDispatcher: sendCancelIfRunning: isInProgress=false callback=android.view.ViewRootImpl$$ExternalSyntheticLambda13@11b3f32
+12-08 04:09:37.421 14917 14917 D HWUI    : RenderProxy::destroy: this=0xb400007d94a60800, mContext=0xb400007d95946400
+12-08 04:09:37.421 14917 14956 D HWUI    : SkiaOpenGLPipeline::setSurface: this=0xb400007cd7adc3c0, surface=NULL
+12-08 04:09:37.422 14917 14917 D ViewRootImpl: Skipping stats log for color mode
+12-08 04:09:38.025 14917 14936 D OplusScrollToTopManager: com.lanscreen.tv/com.lanscreen.tv.ui.MainActivity,This com.android.internal.policy.DecorView{78bf43b V.E...... R....... 0,0-2772,1240 aid=2 alpha=1.0 viewInfo = }[MainActivity] change focus to true
+12-08 04:09:38.108 14917 14917 D OplusViewDragTouchViewHelper: dispatchTouchView action = 1
+12-08 04:09:38.108 14917 14917 D ViewRootImplExtImpl: the up motion event handled by client, just return
+12-08 04:09:40.278 14917 14917 D OplusViewDragTouchViewHelper: dispatchTouchView action = 1
+12-08 04:09:40.278 14917 14917 D ViewRootImplExtImpl: the up motion event handled by client, just return
+12-08 04:09:40.336 14917 14917 E OplusPredictiveBackController:  NoSuchMethodException 
+12-08 04:09:40.336 14917 14917 E OplusPredictiveBackController:  NoSuchMethodException 
+12-08 04:09:40.337 14917 14917 E OplusPredictiveBackController:  NoSuchMethodException 
+12-08 04:09:40.337 14917 14917 D OplusPredictiveBackController: initPredictiveBackConfig for com.lanscreen.tv.pairing.PairingActivity@d2ed99f initPredictiveBackConfig mShouldInterceptKeyEvent false
+12-08 04:09:40.349 14917 14917 D WindowManager: Add to mViews: com.android.internal.policy.DecorView{95d7438 I.E...... R.....ID 0,0-0,0 alpha=1.0 viewInfo = }[PairingActivity],pkg= com.lanscreen.tv
+12-08 04:09:40.349 14917 14956 D skia    : setRusSupported enable 0
+12-08 04:09:40.352 14917 14917 D ViewRootImplExtImpl: onDisplayChanged -1 for VRI android.view.ViewRootImpl@6c87377
+12-08 04:09:40.353 14917 14917 D VRI[MainActivity]: onFocusEvent false
+12-08 04:09:40.353 14917 14917 E OplusBracketLog: [OplusViewMirrorManager] updateHostViewRootIfNeeded, not support android.view.ViewRootImpl@6c87377
+12-08 04:09:40.355 14917 14917 D ViewRootImplExtImpl: wrapConfigInfoIntoFlags rotation=1, smallestScreenWidthDp=0, residentWS=false, scenario=0, bounds=Rect(0, 0 - 2772, 1240), relayoutAsync=false, flags=0, newFlags=1453326344, title=com.lanscreen.tv/com.lanscreen.tv.pairing.PairingActivity
+12-08 04:09:40.361 14917 14917 D BufferQueueConsumer: [](id:3a4500000013,api:0,p:-1,c:14917) connect: controlledByApp=false
+12-08 04:09:40.361 14917 14917 D BufferQueueConsumer: [VRI[PairingActivity]#19(BLAST Consumer)19](id:3a4500000013,api:0,p:-1,c:14917) setMaxAcquiredBufferCount: 3
+12-08 04:09:40.363 14917 14956 D HWUI    : createSurface new attribs array
+12-08 04:09:40.363 14917 14956 D libEGL  : this is from skia gles
+12-08 04:09:40.363 14917 14917 I SurfaceControl:  setExtendedRangeBrightness sc=Surface(name=com.lanscreen.tv/com.lanscreen.tv.pairing.PairingActivity)/@0x6be9250,currentBufferRatio=1.0,desiredRatio=1.0
+12-08 04:09:40.366 14917 14956 D BLASTBufferQueue: [VRI[PairingActivity]#19](f:0,a:1) acquireNextBufferLocked size=2772x1240 mFrameNumber=1 applyTransaction=true mTimestamp=127257982653584(auto) mPendingTransactions.size=0 graphicBufferId=64068027154597 transform=7
+12-08 04:09:40.366 14917 14956 D VRI[PairingActivity]: Received frameCommittedCallback lastAttemptedDrawFrameNum=1 didProduceBuffer=true syncBuffer=false
+12-08 04:09:40.366 14917 14917 D VRI[PairingActivity]: draw finished. seqId=0
+12-08 04:09:40.389 14917 14917 D VRI[PairingActivity]: onFocusEvent true
+12-08 04:09:40.394 14917 14917 D InsetsController: hide(ime(), fromIme=false)
+12-08 04:09:40.394 14917 14917 I ImeTracker: com.lanscreen.tv:ad83c725: onCancelled at PHASE_CLIENT_ALREADY_HIDDEN
+12-08 04:09:40.741 14917 16796 D VRI[MainActivity]: dispatchAppVisibility visible:false mUpcomingWindowFocus:false
+12-08 04:09:40.741 14917 14917 D VRI[MainActivity]: visibilityChanged oldVisibility=true newVisibility=false
+12-08 04:09:40.746 14917 14917 D HWUI    : RenderProxy::destroy: this=0xb400007cd7a49d00, mContext=0xb400007d46d7ae00
+12-08 04:09:40.746 14917 14956 D HWUI    : SkiaOpenGLPipeline::setSurface: this=0xb400007d27bd4300, surface=NULL
+12-08 04:09:40.747 14917 14917 D ViewRootImplExtImpl: wrapConfigInfoIntoFlags rotation=1, smallestScreenWidthDp=354, residentWS=false, scenario=0, bounds=Rect(0, 0 - 2772, 1240), relayoutAsync=false, flags=0, newFlags=1453337672, title=com.lanscreen.tv/com.lanscreen.tv.ui.MainActivity
+12-08 04:09:40.751 14917 14917 D VRI[MainActivity]: setWindowStopped stopped:true
+12-08 04:09:40.754 14917 14917 D ViewRootImplExtImpl: wrapConfigInfoIntoFlags rotation=1, smallestScreenWidthDp=354, residentWS=false, scenario=0, bounds=Rect(0, 0 - 2772, 1240), relayoutAsync=false, flags=0, newFlags=1453337672, title=com.lanscreen.tv/com.lanscreen.tv.ui.MainActivity
+12-08 04:09:40.759 14917 16796 D BLASTBufferQueue: [VRI[MainActivity]#18](f:0,a:2) destructor()
+12-08 04:09:40.759 14917 16796 D BufferQueueConsumer: [VRI[MainActivity]#18(BLAST Consumer)18](id:3a4500000012,api:0,p:-1,c:14917) disconnect
+12-08 04:09:41.368 14917 14936 D OplusScrollToTopManager: com.lanscreen.tv/com.lanscreen.tv.ui.MainActivity,This com.android.internal.policy.DecorView{78bf43b I.E...... R.....ID 0,0-2772,1240 aid=2 alpha=1.0 viewInfo = }[MainActivity] change focus to false
+12-08 04:09:41.390 14917 14936 D OplusScrollToTopManager: com.lanscreen.tv/com.lanscreen.tv.pairing.PairingActivity,This com.android.internal.policy.DecorView{95d7438 V.E...... R.....I. 0,0-2772,1240 aid=11 alpha=1.0 viewInfo = }[PairingActivity] change focus to true

@@ -1,0 +1,143 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LanScreen 主题：Material 3 DayNight（手机/平板跟随系统，TV 由入口强制深色，门禁 G14）。
+     全部取值来自语义令牌，禁止硬编码色值（门禁 G1）。 -->
+<resources xmlns:tools="http://schemas.android.com/tools">
+
+    <style name="Theme.LanScreen" parent="Theme.Material3.DayNight.NoActionBar">
+        <!-- 页面底色 -->
+        <item name="android:colorBackground">@color/bg_base</item>
+        <item name="android:windowBackground">@color/bg_base</item>
+        <!-- M3 槽位映射到语义令牌，禁止 Material 2 紫与动态取色（门禁 G3） -->
+        <item name="colorPrimary">@color/accent</item>
+        <!-- accent 上的文字 = 纯白（规范 §2.2 实测行 `#FFFFFF` / `accent`：4.70 / 4.57）。
+             它不属于 §2.1 的 19 个语义令牌，因此用框架白，避免新增第 20 个颜色键（§2.4 / 门禁 G6）。 -->
+        <item name="colorOnPrimary">@android:color/white</item>
+        <item name="colorPrimaryContainer">@color/bg_elevated_2</item>
+        <item name="colorOnPrimaryContainer">@color/accent_text</item>
+        <item name="colorSecondary">@color/accent</item>
+        <item name="colorOnSecondary">@android:color/white</item>
+        <item name="colorSurface">@color/bg_elevated</item>
+        <item name="colorOnSurface">@color/text_primary</item>
+        <item name="colorSurfaceVariant">@color/bg_elevated_2</item>
+        <item name="colorOnSurfaceVariant">@color/text_secondary</item>
+        <item name="colorOutline">@color/outline</item>
+        <item name="colorError">@color/error</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_secondary</item>
+        <item name="android:textColorTertiary">@color/text_tertiary</item>
+        <!-- edge-to-edge：状态栏/导航栏透明（v1.0 要求保持） -->
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar" tools:targetApi="m">true</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">true</item>
+        <!-- 页面进出转场：250ms（动效硬上限，门禁 G9） -->
+        <item name="android:windowAnimationStyle">@style/WindowAnimLanScreen</item>
+    </style>
+
+    <style name="WindowAnimLanScreen">
+        <item name="android:activityOpenEnterAnimation">@anim/fade_in</item>
+        <item name="android:activityOpenExitAnimation">@anim/fade_out</item>
+        <item name="android:activityCloseEnterAnimation">@anim/fade_in</item>
+        <item name="android:activityCloseExitAnimation">@anim/fade_out</item>
+    </style>
+
+    <!-- C09 设置行（§6.9）：minHeight 56dp、左右内边距 16dp、组内行间由分割线 drawable 承担 -->
+    <style name="SettingRow">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:minHeight">@dimen/setting_row_h</item>
+        <item name="android:orientation">horizontal</item>
+        <item name="android:gravity">center_vertical</item>
+        <item name="android:paddingStart">@dimen/card_padding</item>
+        <item name="android:paddingEnd">@dimen/card_padding</item>
+        <item name="android:paddingTop">@dimen/space_2</item>
+        <item name="android:paddingBottom">@dimen/space_2</item>
+        <item name="android:background">@drawable/setting_row_separator</item>
+    </style>
+
+    <style name="SettingRowTitle">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">@dimen/font_body</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:ellipsize">end</item>
+    </style>
+
+    <style name="SettingRowSubtitle">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginTop">@dimen/space_1</item>
+        <item name="android:textSize">@dimen/font_caption</item>
+        <item name="android:textColor">@color/text_secondary</item>
+        <item name="android:maxLines">2</item>
+        <item name="android:ellipsize">end</item>
+    </style>
+
+    <style name="SettingRowValue">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">@dimen/font_body</item>
+        <item name="android:textColor">@color/text_secondary</item>
+        <item name="android:maxLines">1</item>
+    </style>
+
+    <!-- C09 开关：轨道 32x20、滑块 16（§6.9，SwitchCompat 自定义 track/thumb） -->
+    <style name="SettingSwitch">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:focusable">true</item>
+        <item name="android:track">@drawable/switch_track</item>
+        <item name="android:thumb">@drawable/switch_thumb</item>
+        <item name="android:switchMinWidth">@dimen/switch_track_w</item>
+    </style>
+
+    <!-- C09 TV 变体：行高 64dp（§6.9）、字号走 tv_font_*（全部由 tv_* 键驱动） -->
+    <style name="SettingRowTv">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:minHeight">@dimen/tv_setting_row_h</item>
+        <item name="android:orientation">horizontal</item>
+        <item name="android:gravity">center_vertical</item>
+        <item name="android:paddingStart">@dimen/tv_card_gap</item>
+        <item name="android:paddingEnd">@dimen/tv_card_gap</item>
+        <item name="android:background">@drawable/setting_row_separator</item>
+    </style>
+
+    <style name="SettingRowTitleTv">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">@dimen/tv_font_body</item>
+        <item name="android:textColor">@color/text_primary</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:ellipsize">end</item>
+    </style>
+
+    <style name="SettingRowSubtitleTv">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginTop">@dimen/tv_header_after</item>
+        <item name="android:textSize">@dimen/tv_font_caption</item>
+        <item name="android:textColor">@color/text_secondary</item>
+        <item name="android:maxLines">2</item>
+    </style>
+
+    <style name="SettingRowValueTv">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">@dimen/tv_font_body</item>
+        <item name="android:textColor">@color/text_secondary</item>
+        <item name="android:maxLines">1</item>
+    </style>
+
+    <style name="SettingSwitchTv">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:focusable">true</item>
+        <item name="android:track">@drawable/switch_track</item>
+        <item name="android:thumb">@drawable/switch_thumb</item>
+        <item name="android:switchMinWidth">@dimen/switch_track_w</item>
+    </style>
+</resources>

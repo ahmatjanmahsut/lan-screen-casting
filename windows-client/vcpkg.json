@@ -1,0 +1,20 @@
+{
+  "name": "lanscreen-windows-client",
+  "version": "1.1.0",
+  "description": "LanScreen Windows client (distribution: LGPL features + OpenH264)",
+  "dependencies": [
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [
+        "avcodec",
+        "swscale",
+        "avformat",
+        "nvcodec",
+        "amf",
+        "qsv",
+        "openh264"
+      ]
+    }
+  ]
+}

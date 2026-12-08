@@ -1,0 +1,154 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- P-A1 设备列表 TV（§7.1/§5.4）：侧栏 176 + 单列；全部 @dimen 走 tv_ 键（X5）。
+     焦点顺序（§7.1）：C04 设备 → C08 扫描 → C06 首项 → … → C04 设置（nextFocus 由容器顺序决定）。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="horizontal"
+    android:background="@color/bg_base"
+    android:clipChildren="false">
+
+    <com.lanscreen.tv.ui.SideRail
+        android:id="@+id/side_rail"
+        android:layout_width="@dimen/tv_rail_width"
+        android:layout_height="match_parent"
+        android:layout_marginEnd="@dimen/tv_card_gap" />
+
+    <ScrollView
+        android:id="@+id/content_scroll"
+        android:layout_width="0dp"
+        android:layout_weight="1"
+        android:layout_height="match_parent"
+        android:fillViewport="true"
+        android:scrollbars="none"
+        android:clipToPadding="false"
+        android:paddingBottom="@dimen/space_2">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingStart="@dimen/tv_page_margin_h"
+            android:paddingEnd="@dimen/tv_page_margin_h"
+            android:paddingTop="@dimen/tv_page_margin_v"
+            android:paddingBottom="@dimen/tv_page_margin_v"
+            android:clipChildren="false">
+
+            <TextView
+                android:id="@+id/page_title"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/title_devices"
+                android:textSize="@dimen/tv_font_page_title"
+                android:textStyle="bold"
+                android:textColor="@color/text_primary" />
+
+            <TextView
+                android:id="@+id/status_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_header_after"
+                android:text="@string/status_idle"
+                android:textSize="@dimen/tv_font_caption"
+                android:textColor="@color/text_secondary" />
+
+            <LinearLayout
+                android:id="@+id/scanning_row"
+                android:layout_width="match_parent"
+                android:layout_height="@dimen/tv_touch_target"
+                android:layout_marginTop="@dimen/tv_content_top"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:visibility="gone">
+
+                <ImageView
+                    android:id="@+id/scanning_loader"
+                    android:layout_width="@dimen/tv_loader_size"
+                    android:layout_height="@dimen/tv_loader_size"
+                    android:padding="@dimen/tv_pill_padding_h"
+                    android:src="@drawable/ic_scan_ring"
+                    android:importantForAccessibility="no" />
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="@dimen/tv_inline_gap"
+                    android:text="@string/status_scanning"
+                    android:textSize="@dimen/tv_font_body"
+                    android:textColor="@color/text_primary" />
+
+                <Button
+                    android:id="@+id/btn_stop_scan"
+                    android:layout_width="wrap_content"
+                    android:layout_height="@dimen/tv_button_h"
+                    android:minWidth="@dimen/tv_touch_target"
+                    android:paddingStart="@dimen/tv_inline_gap"
+                    android:paddingEnd="@dimen/tv_inline_gap"
+                    android:background="@android:color/transparent"
+                    android:text="@string/action_stop_scan"
+                    android:textColor="@color/accent_text"
+                    android:textSize="@dimen/tv_font_button"
+                    android:textStyle="bold"
+                    android:focusable="true" />
+            </LinearLayout>
+
+            <Button
+                android:id="@+id/btn_scan"
+                android:layout_width="wrap_content"
+                android:layout_height="@dimen/tv_button_h"
+                android:minWidth="@dimen/tv_touch_target"
+                android:paddingStart="@dimen/tv_inline_gap"
+                android:paddingEnd="@dimen/tv_inline_gap"
+                android:layout_marginTop="@dimen/tv_content_top"
+                android:background="@drawable/bg_button"
+                android:text="@string/action_scan"
+                android:textColor="@color/text_primary"
+                android:textSize="@dimen/tv_font_button"
+                android:textStyle="bold"
+                android:focusable="true" />
+
+            <LinearLayout
+                android:id="@+id/empty_state"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_section_gap"
+                android:orientation="vertical"
+                android:gravity="center_horizontal"
+                android:visibility="gone">
+
+                <ImageView
+                    android:layout_width="@dimen/tv_empty_illustration_w"
+                    android:layout_height="@dimen/tv_empty_illustration_h"
+                    android:src="@drawable/ic_empty_devices"
+                    android:importantForAccessibility="no" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/tv_inline_gap"
+                    android:text="@string/empty_devices_title"
+                    android:textSize="@dimen/tv_font_section"
+                    android:textStyle="bold"
+                    android:textColor="@color/text_primary" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/tv_header_after"
+                    android:gravity="center"
+                    android:text="@string/empty_devices_hint"
+                    android:textSize="@dimen/tv_font_caption"
+                    android:textColor="@color/text_tertiary" />
+            </LinearLayout>
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/device_list"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_section_gap"
+                android:overScrollMode="never"
+                android:clipToPadding="false" />
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>

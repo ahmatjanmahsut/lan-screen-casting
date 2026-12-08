@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- P-A1 设备列表 compact（§7.1）：C01→C02→C18(扫描中)→C05×N/C06×N→C16(空)→C03。
+     手机竖屏无横向滚动（§9 G5）；底部 TabBar 固定（§6.1）。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="@color/bg_base">
+
+    <ScrollView
+        android:id="@+id/content_scroll"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true"
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingStart="@dimen/page_margin_h"
+            android:paddingEnd="@dimen/page_margin_h"
+            android:paddingTop="@dimen/page_margin_v"
+            android:paddingBottom="@dimen/page_margin_v">
+
+            <!-- C02 页头：标题 + 副标题（§6.2） -->
+            <TextView
+                android:id="@+id/page_title"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/title_devices"
+                android:textSize="@dimen/font_page_title"
+                android:textStyle="bold"
+                android:textColor="@color/text_primary" />
+
+            <TextView
+                android:id="@+id/status_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_2"
+                android:text="@string/status_idle"
+                android:textSize="@dimen/font_caption"
+                android:textColor="@color/text_secondary" />
+
+            <!-- C18 扫描行：页头下方，扫描中可见（§6.18） -->
+            <LinearLayout
+                android:id="@+id/scanning_row"
+                android:layout_width="match_parent"
+                android:layout_height="@dimen/touch_target"
+                android:layout_marginTop="@dimen/content_top"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:visibility="gone">
+
+                <ImageView
+                    android:id="@+id/scanning_loader"
+                    android:layout_width="@dimen/loader_size"
+                    android:layout_height="@dimen/loader_size"
+                    android:src="@drawable/ic_scan_ring"
+                    android:importantForAccessibility="no" />
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="@dimen/inline_gap"
+                    android:text="@string/status_scanning"
+                    android:textSize="@dimen/font_body"
+                    android:textColor="@color/text_primary" />
+
+                <Button
+                    android:id="@+id/btn_stop_scan"
+                    android:layout_width="wrap_content"
+                    android:layout_height="@dimen/button_h"
+                    android:minWidth="@dimen/touch_target"
+                    android:background="@android:color/transparent"
+                    android:text="@string/action_stop_scan"
+                    android:textColor="@color/accent_text"
+                    android:textSize="@dimen/font_button"
+                    android:textStyle="bold"
+                    android:focusable="true" />
+            </LinearLayout>
+
+            <!-- C08 primary 扫描按钮（§6.8） -->
+            <Button
+                android:id="@+id/btn_scan"
+                android:layout_width="match_parent"
+                android:layout_height="@dimen/button_h"
+                android:layout_marginTop="@dimen/content_top"
+                android:background="@drawable/bg_button"
+                android:text="@string/action_scan"
+                android:textColor="@color/text_primary"
+                android:textSize="@dimen/font_button"
+                android:textStyle="bold"
+                android:focusable="true" />
+
+            <!-- C16 空态（§6.16）：插画 → 16 → 标题 → 8 → 说明 -->
+            <LinearLayout
+                android:id="@+id/empty_state"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_gap"
+                android:orientation="vertical"
+                android:gravity="center_horizontal"
+                android:visibility="gone">
+
+                <ImageView
+                    android:layout_width="@dimen/empty_illustration_w"
+                    android:layout_height="@dimen/empty_illustration_h"
+                    android:src="@drawable/ic_empty_devices"
+                    android:importantForAccessibility="no" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_4"
+                    android:text="@string/empty_devices_title"
+                    android:textSize="@dimen/font_section"
+                    android:textStyle="bold"
+                    android:textColor="@color/text_primary" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_2"
+                    android:gravity="center"
+                    android:text="@string/empty_devices_hint"
+                    android:textSize="@dimen/font_caption"
+                    android:textColor="@color/text_tertiary" />
+            </LinearLayout>
+
+            <!-- C06×N 设备列表（RecyclerView + ListAdapter + DiffUtil，§9 G4） -->
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/device_list"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_gap"
+                android:overScrollMode="never" />
+        </LinearLayout>
+    </ScrollView>
+
+    <!-- C03 底部标签栏：仅 Compact（§6.3/§7.3） -->
+    <com.lanscreen.tv.ui.BottomTabBar
+        android:id="@+id/bottom_tab"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content" />
+</LinearLayout>

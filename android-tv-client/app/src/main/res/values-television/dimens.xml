@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TV 覆盖桶（UI mode television，规范 §5.2/§5.3）：必须包含全部 tv_* 键（G13a）。
+     TV 不是宽度断点，是 UI mode 分支：960x540dp 面板验算见 §5.4。 -->
+<resources>
+    <dimen name="tv_page_margin_h">56dp</dimen>
+    <dimen name="tv_page_margin_v">48dp</dimen>
+    <dimen name="tv_content_top">24dp</dimen>
+    <dimen name="tv_section_gap">32dp</dimen>
+    <dimen name="tv_card_gap">16dp</dimen>
+    <dimen name="tv_inline_gap">12dp</dimen>
+    <dimen name="tv_row_height">88dp</dimen>
+    <dimen name="tv_touch_target">64dp</dimen>
+    <dimen name="tv_button_h">64dp</dimen>
+    <dimen name="tv_rail_width">176dp</dimen>
+    <dimen name="tv_rail_row">72dp</dimen>
+    <dimen name="tv_pill_padding_h">16dp</dimen>
+    <dimen name="tv_pill_padding_v">8dp</dimen>
+    <dimen name="tv_pill_h">36dp</dimen>
+    <dimen name="tv_setting_row_h">64dp</dimen>
+    <dimen name="tv_segment_h">56dp</dimen>
+    <dimen name="tv_stepper_btn">56dp</dimen>
+    <dimen name="tv_stats_h">64dp</dimen>
+    <dimen name="tv_osd_margin_bottom">48dp</dimen>
+    <dimen name="tv_dialog_width">560dp</dimen>
+    <dimen name="tv_empty_illustration_w">240dp</dimen>
+    <dimen name="tv_empty_illustration_h">192dp</dimen>
+    <dimen name="tv_device_avatar">40dp</dimen>
+    <dimen name="tv_device_icon">24dp</dimen>
+    <dimen name="tv_nav_icon">32dp</dimen>
+    <dimen name="tv_loader_size">64dp</dimen>
+    <dimen name="tv_chevron_size">64dp</dimen>
+    <dimen name="tv_stats_bar_padding_h">20dp</dimen>
+    <dimen name="tv_stats_bar_padding_v">12dp</dimen>
+    <dimen name="tv_page_title_margin_bottom">8dp</dimen>
+    <dimen name="tv_stats_top">32dp</dimen>
+    <dimen name="tv_header_after">8dp</dimen>
+
+    <!-- TV 字号（§3.1 TV 列） -->
+    <dimen name="tv_font_page_title">40sp</dimen>
+    <dimen name="tv_font_section">28sp</dimen>
+    <dimen name="tv_font_body">20sp</dimen>
+    <dimen name="tv_font_caption">16sp</dimen>
+    <dimen name="tv_font_button">20sp</dimen>
+    <dimen name="tv_font_pill">16sp</dimen>
+    <dimen name="tv_font_stat">16sp</dimen>
+    <dimen name="tv_font_code">64sp</dimen>
+    <dimen name="tv_font_fingerprint">16sp</dimen>
+</resources>

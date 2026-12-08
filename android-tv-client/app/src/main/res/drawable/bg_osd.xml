@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C15 OSD 提示胶囊背景：bg_glass_solid、圆角 999dp（§6.15） -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/bg_glass_solid" />
+    <corners android:radius="@dimen/radius_pill" />
+</shape>

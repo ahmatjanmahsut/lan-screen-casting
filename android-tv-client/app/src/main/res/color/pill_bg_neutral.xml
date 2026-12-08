@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 胶囊 neutral 底色（offline）：text_tertiary @12%（§6.7） -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:color="@color/text_tertiary" android:alpha="0.12" />
+</selector>

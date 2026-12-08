@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 毛玻璃层背景：bg_glass（API31+ 配 24dp blur，§1.1）；TV 与 API<31 由代码切换 bg_glass_solid -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/bg_glass" />
+</shape>

@@ -1,0 +1,103 @@
+#pragma once
+// Media Foundation 硬件编码 MFT 封装
+//
+// 覆盖 NVIDIA NVENC / AMD AMF / Intel QSV：这三家在 Windows 上都会注册
+// MFT_CATEGORY_VIDEO_ENCODER 的 H.264/HEVC 编码器（MF_TRANSFORM_ASYNC / D3D11 aware），
+// 因此无需分别链接三家 SDK。微软自带的 "Microsoft H264 Video Encoder MFT" 作为软件兜底。
+//
+// 零拷贝路径：MFCreateDXGISurfaceBuffer 包装采集线程的 NV12 纹理 → IMFSample → ProcessInput。
+
+#include "encode/IEncoder.h"
+
+#include <QByteArray>
+#include <QQueue>
+#include <QString>
+#include <QVector>
+
+struct IMFTransform;
+struct IMFMediaEventGenerator;
+struct IMFSample;
+
+namespace lsc {
+
+struct MfEncoderCandidate {
+    QString name;
+    QString backend;    // NVENC / AMF / QSV / SW
+    bool hardware = false;
+    bool async = false;
+    bool d3d11Aware = false;
+};
+
+class MfEncoder : public IEncoder {
+public:
+    MfEncoder();
+    ~MfEncoder() override;
+
+    // 枚举本机可用的 H.264/HEVC 编码 MFT（hardwareOnly=false 包含软件 MFT）。
+    static QVector<MfEncoderCandidate> enumerate(Codec codec, bool hardwareOnly);
+    // 按厂商名过滤（NVIDIA/AMD/Intel），vendorHint 为空则不过滤。
+    static QVector<MfEncoderCandidate> enumerateForVendor(Codec codec, const QString& vendorHint,
+                                                          bool hardwareOnly);
+
+    bool open(const EncoderConfig& config, ID3D11Device* device) override;
+    void close() override;
+    bool submit(const CapturedFrame& frame, bool forceKeyframe) override;
+    bool setBitrate(quint32 kbps) override;
+    void requestKeyframe() override;
+    void pump() override;
+
+    EncoderInfo info() const override { return m_info; }
+    QString lastError() const override { return m_error; }
+    EncoderCapacity capacity() const override { return m_capacity; }
+    void setOutput(std::function<void(const EncodedPacket&)> cb) override { m_output = std::move(cb); }
+
+    // 指定候选序号（-1 表示自动选择符合厂商的第一个）
+    void setCandidateIndex(int index) { m_candidateIndex = index; }
+    // 厂商偏好（NVIDIA/AMD/Intel），空表示不限制
+    void setVendorHint(const QString& vendor) { m_vendorHint = vendor; }
+    QString vendorHint() const { return m_vendorHint; }
+
+private:
+    bool configureTransform();
+    bool applyCodecApi();
+    bool pumpOnce(int waitMs);
+    bool deliverSample(void* sample);
+    void handleStreamChange();
+    bool ensureInputSample(ID3D11Texture2D* texture, qint64 ptsUs, quint64 frameId);
+
+    IMFTransform* m_mft = nullptr;
+    IMFMediaEventGenerator* m_events = nullptr;
+    IMFSample* m_inputSample = nullptr;
+    QQueue<quint64> m_pendingFrames;
+    QQueue<qint64> m_pendingPts;
+    QString m_error;
+    EncoderInfo m_info;
+    EncoderCapacity m_capacity;
+    std::function<void(const EncodedPacket&)> m_output;
+
+    EncoderConfig m_config;
+    int m_candidateIndex = -1;
+    QString m_vendorHint;
+    bool m_useD3DSurface = true;
+    bool m_cpuFallback = false;
+    ID3D11Device* m_device = nullptr;
+    ID3D11DeviceContext* m_context = nullptr;
+    ID3D11Texture2D* m_staging = nullptr;
+    UINT m_stagingW = 0;
+    UINT m_stagingH = 0;
+    bool m_async = false;
+    bool m_needKeyframe = false;
+    quint32 m_mftToken = 0;
+    bool m_started = false;
+    QByteArray m_configData;
+    bool m_configSent = false;
+    bool m_lastWasKey = false;
+    Codec m_actualCodec = Codec::H264;
+    qint64 m_frameIndex = 0;
+    QByteArray m_nalScratch;
+    // AMF/驱动运行库在特定进程状态下可能对 SET_D3D_MANAGER 抛访问冲突而非返回
+    // 错误码；一旦发生就置位，跳过其余同厂候选，防止反复触发进程级崩溃。
+    bool m_vendorCrashed = false;
+};
+
+}  // namespace lsc

@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C04 侧边栏内部布局（§6.4）：rail_width 宽、右缘 1dp separator、3 行（图标 + 标签）。
+     行高/缩进/图标尺寸按形态取自尺寸桶（rail_row_h / rail_indent / tv_rail_row / tv_nav_icon）。
+     TV 变体整行可聚焦（bg_card_focused + TvFocus 3dp ring + 1.04 缩放）。 -->
+<merge xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    tools:parentTag="android.widget.FrameLayout">
+
+    <LinearLayout
+        android:id="@+id/rail_container"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:background="@drawable/bg_nav_bar"
+        android:foreground="@drawable/rail_right_separator"
+        android:paddingTop="@dimen/content_top"
+        android:paddingBottom="@dimen/content_top"
+        android:clipChildren="false"
+        android:clipToPadding="false">
+
+        <LinearLayout
+            android:id="@+id/rail_devices"
+            android:layout_width="match_parent"
+            android:layout_height="@dimen/rail_row_h"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:paddingStart="@dimen/rail_indent"
+            android:paddingEnd="@dimen/rail_indent"
+            android:clickable="true"
+            android:focusable="true"
+            android:background="?attr/selectableItemBackground">
+
+            <ImageView
+                android:id="@+id/rail_icon"
+                android:layout_width="@dimen/rail_icon_size"
+                android:layout_height="@dimen/rail_icon_size"
+                android:importantForAccessibility="no" />
+
+            <TextView
+                android:id="@+id/rail_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="@dimen/inline_gap"
+                android:textSize="@dimen/font_body"
+                android:textColor="@color/text_secondary"
+                android:maxLines="1" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/rail_playback"
+            android:layout_width="match_parent"
+            android:layout_height="@dimen/rail_row_h"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:paddingStart="@dimen/rail_indent"
+            android:paddingEnd="@dimen/rail_indent"
+            android:clickable="true"
+            android:focusable="true"
+            android:background="?attr/selectableItemBackground">
+
+            <ImageView
+                android:id="@+id/rail_icon"
+                android:layout_width="@dimen/rail_icon_size"
+                android:layout_height="@dimen/rail_icon_size"
+                android:importantForAccessibility="no" />
+
+            <TextView
+                android:id="@+id/rail_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="@dimen/inline_gap"
+                android:textSize="@dimen/font_body"
+                android:textColor="@color/text_secondary"
+                android:maxLines="1" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/rail_settings"
+            android:layout_width="match_parent"
+            android:layout_height="@dimen/rail_row_h"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:paddingStart="@dimen/rail_indent"
+            android:paddingEnd="@dimen/rail_indent"
+            android:clickable="true"
+            android:focusable="true"
+            android:background="?attr/selectableItemBackground">
+
+            <ImageView
+                android:id="@+id/rail_icon"
+                android:layout_width="@dimen/rail_icon_size"
+                android:layout_height="@dimen/rail_icon_size"
+                android:importantForAccessibility="no" />
+
+            <TextView
+                android:id="@+id/rail_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="@dimen/inline_gap"
+                android:textSize="@dimen/font_body"
+                android:textColor="@color/text_secondary"
+                android:maxLines="1" />
+        </LinearLayout>
+    </LinearLayout>
+</merge>

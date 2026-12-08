@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C06 设备行 compact（§6.6）：minHeight row_height(72)、40dp 圆形底 + 24dp 图标、
+     设备名 font_body/600 1 行省略、副标题 font_caption（IP · 延迟 · 分辨率）、右侧胶囊 + chevron 20dp。
+     点击整行命中 ≥ touch_target；按下 bg_elevated_2（card_bg 状态色）。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:minHeight="@dimen/row_height"
+    android:orientation="horizontal"
+    android:gravity="center_vertical"
+    android:background="@drawable/bg_card"
+    android:paddingStart="@dimen/card_padding"
+    android:paddingEnd="@dimen/card_padding"
+    android:paddingTop="@dimen/space_4"
+    android:paddingBottom="@dimen/space_4"
+    android:clickable="true"
+    android:focusable="true">
+
+    <FrameLayout
+        android:layout_width="@dimen/device_avatar"
+        android:layout_height="@dimen/device_avatar"
+        android:background="@drawable/bg_avatar">
+
+        <ImageView
+            android:id="@+id/device_icon"
+            android:layout_width="@dimen/device_icon"
+            android:layout_height="@dimen/device_icon"
+            android:layout_gravity="center"
+            android:importantForAccessibility="no" />
+    </FrameLayout>
+
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_weight="1"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="@dimen/inline_gap"
+        android:layout_marginEnd="@dimen/inline_gap"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/device_name"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textSize="@dimen/font_body"
+            android:textStyle="bold"
+            android:textColor="@color/text_primary"
+            android:maxLines="1"
+            android:ellipsize="end" />
+
+        <TextView
+            android:id="@+id/device_info"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textSize="@dimen/font_caption"
+            android:textColor="@color/text_secondary"
+            android:maxLines="1"
+            android:ellipsize="end" />
+    </LinearLayout>
+
+    <com.lanscreen.tv.ui.PillView
+        android:id="@+id/device_pill"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content" />
+
+    <ImageView
+        android:id="@+id/device_chevron"
+        android:layout_width="@dimen/chevron"
+        android:layout_height="@dimen/chevron"
+        android:layout_marginStart="@dimen/inline_gap"
+        android:src="@drawable/ic_chevron_right"
+        android:importantForAccessibility="no" />
+</LinearLayout>

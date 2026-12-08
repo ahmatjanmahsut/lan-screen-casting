@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C08 danger 按钮背景：error 15% 填充 + 1dp error 30% 描边、圆角 14dp（§6.8）；
+     半透明一律由 res/color 状态色列表的 android:alpha 表达（G1 禁 #AARRGGBB 字面）。 -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="@color/error">
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/radius_button" />
+            <solid android:color="@color/bg_danger_fill" />
+            <stroke android:width="@dimen/stroke_1" android:color="@color/bg_danger_stroke" />
+        </shape>
+    </item>
+</ripple>

@@ -1,0 +1,11 @@
+build/
+build-*/
+out/
+*.user
+*.user.*
+.vs/
+.vscode/
+*.dmp
+*.log
+CMakeCache.txt
+CMakeFiles/

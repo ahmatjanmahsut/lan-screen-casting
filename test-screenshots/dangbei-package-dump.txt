@@ -1,0 +1,269 @@
+Activity Resolver Table:
+  Schemes:
+      dbsc.outerstar:
+        200d64b com.dangbeimarket/.ui.outerstar.OuterStartActivity filter 4a84828
+          Action: "android.intent.action.VIEW"
+          Category: "android.intent.category.DEFAULT"
+          Category: "android.intent.category.BROWSABLE"
+          Scheme: "dbsc.outerstar"
+      dangbeistore:
+        da3c3c3 com.dangbeimarket/.activity.NewAppUnistallActivity filter 31f440
+          Action: "com.dangbeimarket.action.activity"
+          Category: "android.intent.category.DEFAULT"
+          Scheme: "dangbeistore"
+          Authority: "unistall": -1
+        730af79 com.dangbeimarket/.activity.NewAppUpdateActivity filter 5c7c4be
+          Action: "com.dangbeimarket.action.activity"
+          Category: "android.intent.category.DEFAULT"
+          Scheme: "dangbeistore"
+          Authority: "update": -1
+        317e83b com.dangbeimarket/.ui.vipshop.VipShopActivity filter 2920b58
+          Action: "com.dangbeimarket.ACTION_ACTIVITY"
+          Category: "android.intent.category.DEFAULT"
+          Scheme: "dangbeistore"
+          Authority: "shop": -1
+        5b3d4b1 com.dangbeimarket/.activity.LuckyDrawActivity filter a45ad96
+          Action: "com.dangbeimarket.action.luckydraw"
+          Category: "android.intent.category.DEFAULT"
+          Scheme: "dangbeistore"
+          Authority: "luckydraw": -1
+
+  Non-Data Actions:
+      com.dangbeimarket.action.act.detail:
+        737087d com.dangbeimarket/.leanbackmodule.mixDetail.MixDetailActivity filter 4b2e372
+          Action: "com.dangbeimarket.action.act.detail"
+          Category: "android.intent.category.DEFAULT"
+      com.dangbeimarket.action.act.myapp:
+        86919d1 com.dangbeimarket/.ui.myapp.MyAppActivity filter 343dc36
+          Action: "com.dangbeimarket.action.act.myapp"
+          Category: "android.intent.category.DEFAULT"
+      com.dangbeimarket.action.act.theme:
+        214820d com.dangbeimarket/.ui.topic.app.ZhuangtiActivity filter 56985c2
+          Action: "com.dangbeimarket.action.act.theme"
+          Category: "android.intent.category.DEFAULT"
+      com.dangbeimarket.action.act.latest:
+        8943209 com.dangbeimarket/.activity.LateAddActivity filter a4e3c0e
+          Action: "com.dangbeimarket.action.act.latest"
+          Category: "android.intent.category.DEFAULT"
+      com.dangbeimarket.desk.play:
+        cf4d91f com.dangbeimarket/.desk.DeskPopActivity filter b62146c
+          Action: "com.dangbeimarket.desk.play"
+          Category: "android.intent.category.DEFAULT"
+      com.dangbeimarket.action.act.search:
+        283ca35 com.dangbeimarket/.activity.SearchActivity filter 3b76eca
+          Action: "com.dangbeimarket.action.act.search"
+          Category: "android.intent.category.DEFAULT"
+      com.dangbeimarket.action.act.tomain:
+        c81f36a com.dangbeimarket/.activity.WelcomeActivity filter eaab0f8
+          Action: "com.dangbeimarket.action.act.tomain"
+          Category: "android.intent.category.DEFAULT"
+      android.intent.action.MAIN:
+        c81f36a com.dangbeimarket/.activity.WelcomeActivity filter 97b205b
+          Action: "android.intent.action.MAIN"
+          Category: "android.intent.category.LAUNCHER"
+          Category: "android.intent.category.LEANBACK_LAUNCHER"
+      com.dangbeimarket.action.act.theme.pic:
+        abb3fd3 com.dangbeimarket/.ui.topic.pic.ZhuantiPicActivity filter f5ea710
+          Action: "com.dangbeimarket.action.act.theme.pic"
+          Category: "android.intent.category.DEFAULT"
+      com.dangbeimarket.action.act.necssaryinstall:
+        8931941 com.dangbeimarket/.activity.NewNecessaryInstallActivity filter 199bee6
+          Action: "com.dangbeimarket.action.act.necssaryinstall"
+          Category: "android.intent.category.DEFAULT"
+      com.dangbeimarket.action.act.rank:
+        a70062f com.dangbeimarket/.activity.AppTopActivity filter aef243c
+          Action: "com.dangbeimarket.action.act.rank"
+          Category: "android.intent.category.DEFAULT"
+      com.dangbeimarket.action.act.threelevel:
+        2848c27 com.dangbeimarket/.activity.ThreeLevelActivity filter 24dbed4
+          Action: "com.dangbeimarket.action.act.threelevel"
+          Category: "android.intent.category.DEFAULT"
+      com.dangbeimarket.action.act.manager:
+        744e5c5 com.dangbeimarket/.ui.apkmanager.ApkManagerActivity filter 1b60b1a
+          Action: "com.dangbeimarket.action.act.manager"
+          Category: "android.intent.category.DEFAULT"
+      com.dangbeimarket.action.act.themeclassify:
+        8c16737 com.dangbeimarket/.activity.ZhuangtifengleiActivity filter 355e4a4
+          Action: "com.dangbeimarket.action.act.themeclassify"
+          Category: "android.intent.category.DEFAULT"
+
+Registered ContentProviders:
+  com.dangbeimarket/android.support.v4.content.FileProvider:
+    Provider{bf1f97f com.dangbeimarket/android.support.v4.content.FileProvider}
+  com.dangbeimarket/com.dangbei.provider.DBFileProvider:
+    Provider{7461d4c com.dangbeimarket/com.dangbei.provider.DBFileProvider}
+
+ContentProvider Authorities:
+  [com.dangbeimarket.android7.fileprovider]:
+    Provider{bf1f97f com.dangbeimarket/android.support.v4.content.FileProvider}
+      applicationInfo=ApplicationInfo{89c01e4 com.dangbeimarket}
+  [com.dangbeimarket.dbfileprovider]:
+    Provider{7461d4c com.dangbeimarket/com.dangbei.provider.DBFileProvider}
+      applicationInfo=ApplicationInfo{d58764d com.dangbeimarket}
+
+Key Set Manager:
+  [com.dangbeimarket]
+      Signing KeySets: 10
+
+Packages:
+  Package [com.dangbeimarket] (12aca5c):
+    userId=10064
+    pkg=Package{736ae9b com.dangbeimarket}
+    codePath=/data/app/~~F0GJQmedkpKPyRSJlWnJZg==/com.dangbeimarket-L0X37yO4b3KXro9jsEkPmw==
+    resourcePath=/data/app/~~F0GJQmedkpKPyRSJlWnJZg==/com.dangbeimarket-L0X37yO4b3KXro9jsEkPmw==
+    legacyNativeLibraryDir=/data/app/~~F0GJQmedkpKPyRSJlWnJZg==/com.dangbeimarket-L0X37yO4b3KXro9jsEkPmw==/lib
+    primaryCpuAbi=armeabi-v7a
+    secondaryCpuAbi=null
+    versionCode=302 minSdk=14 targetSdk=19
+    versionName=5.0.1
+    splits=[base]
+    apkSigningVersion=2
+    applicationInfo=ApplicationInfo{736ae9b com.dangbeimarket}
+    flags=[ HAS_CODE ALLOW_CLEAR_USER_DATA LARGE_HEAP ]
+    privateFlags=[ PRIVATE_FLAG_ACTIVITIES_RESIZE_MODE_UNRESIZEABLE PRIVATE_FLAG_REQUEST_LEGACY_EXTERNAL_STORAGE PRIVATE_FLAG_ALLOW_NATIVE_HEAP_POINTER_TAGGING ]
+    forceQueryable=false
+    queriesPackages=[]
+    dataDir=/data/user/0/com.dangbeimarket
+    supportsScreens=[small, medium, large, xlarge, resizeable, anyDensity]
+    usesLibraries:
+      android.test.base
+      org.apache.http.legacy
+    usesLibraryFiles:
+      /system/framework/android.test.base.jar
+      /system/framework/org.apache.http.legacy.jar
+    timeStamp=2023-12-24 01:39:31
+    firstInstallTime=2023-12-24 01:39:41
+    lastUpdateTime=2023-12-24 01:39:41
+    installerPackageName=com.tcl.guard
+    signatures=PackageSignatures{25dc238 version:2, signatures:[5c254006], past signatures:[]}
+    installPermissionsFixed=true
+    pkgFlags=[ HAS_CODE ALLOW_CLEAR_USER_DATA LARGE_HEAP ]
+    requested permissions:
+      android.permission.PACKAGE_USAGE_STATS
+      android.permission.ACCESS_WIFI_STATE
+      android.permission.CHANGE_WIFI_STATE
+      android.permission.INTERNET
+      android.permission.MOUNT_UNMOUNT_FILESYSTEMS
+      android.permission.READ_EXTERNAL_STORAGE: restricted=true
+      android.permission.WRITE_EXTERNAL_STORAGE: restricted=true
+      android.permission.READ_MEDIA_STORAGE
+      android.permission.ACCESS_NETWORK_STATE
+      android.permission.READ_PHONE_STATE
+      android.permission.KILL_BACKGROUND_PROCESSES
+      android.permission.SYSTEM_ALERT_WINDOW
+      android.permission.SYSTEM_OVERLAY_WINDOW
+      android.permission.WRITE_SETTINGS
+      android.permission.VIBRATE
+      android.permission.ACCESS_DOWNLOAD_MANAGER
+      android.permission.DOWNLOAD_WITHOUT_NOTIFICATION
+      android.permission.DISABLE_KEYGUARD
+      android.permission.GET_PACKAGE_SIZE
+      android.permission.CLEAR_APP_CACHE
+      android.permission.GET_TASKS
+      android.permission.INSTALL_PACKAGES
+      android.permission.DELETE_PACKAGES
+      android.permission.CLEAR_APP_USER_DATA
+      android.permission.CHANGE_COMPONENT_ENABLED_STATE
+      android.permission.READ_FRAME_BUFFER
+      android.permission.WAKE_LOCK
+      android.permission.REQUEST_INSTALL_PACKAGES
+      android.permission.REQUEST_DELETE_PACKAGES
+      android.permission.BROADCAST_STICKY
+      com.mitv.tvhome.permission.HOME_STATE
+      android.permission.FOREGROUND_SERVICE
+      android.permission.RECEIVE_USER_PRESENT
+      android.permission.CHANGE_NETWORK_STATE
+      android.permission.EXPAND_STATUS_BAR
+      android.permission.INTERACT_ACROSS_USERS
+      android.permission.INTERACT_ACROSS_USERS_FULL
+      android.permission.ACCESS_MEDIA_LOCATION
+    install permissions:
+      android.permission.DOWNLOAD_WITHOUT_NOTIFICATION: granted=true
+      android.permission.WRITE_SETTINGS: granted=true
+      android.permission.SYSTEM_ALERT_WINDOW: granted=true
+      android.permission.CHANGE_NETWORK_STATE: granted=true
+      android.permission.FOREGROUND_SERVICE: granted=true
+      android.permission.EXPAND_STATUS_BAR: granted=true
+      android.permission.GET_TASKS: granted=true
+      android.permission.INTERNET: granted=true
+      android.permission.GET_PACKAGE_SIZE: granted=true
+      android.permission.BROADCAST_STICKY: granted=true
+      android.permission.CHANGE_WIFI_STATE: granted=true
+      android.permission.ACCESS_NETWORK_STATE: granted=true
+      android.permission.DISABLE_KEYGUARD: granted=true
+      android.permission.KILL_BACKGROUND_PROCESSES: granted=true
+      android.permission.REQUEST_DELETE_PACKAGES: granted=true
+      android.permission.VIBRATE: granted=true
+      android.permission.ACCESS_WIFI_STATE: granted=true
+      android.permission.WAKE_LOCK: granted=true
+    User 0: ceDataInode=3048037 installed=true hidden=false suspended=false distractionFlags=0 stopped=false notLaunched=false enabled=0 instant=false virtual=false
+      gids=[3003]
+      runtime permissions:
+        android.permission.READ_EXTERNAL_STORAGE: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED|RESTRICTION_INSTALLER_EXEMPT|RESTRICTION_UPGRADE_EXEMPT]
+        android.permission.READ_PHONE_STATE: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED]
+        android.permission.WRITE_EXTERNAL_STORAGE: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED|RESTRICTION_INSTALLER_EXEMPT|RESTRICTION_UPGRADE_EXEMPT]
+        android.permission.ACCESS_MEDIA_LOCATION: granted=true, flags=[ REVOKE_WHEN_REQUESTED|USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED]
+
+Queries:
+  system apps queryable: false
+  queries via package name:
+  queries via intent:
+    [com.snm.upgrade,com.tcl.eva,com.android.providers.settings,com.android.dynsystem,com.tcl.autopair,com.tcl.tv,com.tcl.micmanager,com.tcl.factory.view,com.tcl.guard,com.tcl.providers.config,com.tcl.tcl_bt_rcu_service,com.tcl.recognize.service,com.tcl.weixin,com.tcl.ttvs,com.tcl.systemserver,com.tcl.UpdatePeripheral,com.android.wallpaperbackup,com.mediatek.speakerservice,com.tcl.c2dm.client,com.tcl.common.weather,com.tcl.bootadservice,com.tcl.walleve,com.tpa.kb,com.tcl.cyberui,com.android.networkstack.inprocess,com.tcl.initsetup,com.tcl.TFDS.service,com.android.networkstack.tethering.inprocess,com.tcl.miracast,com.tcl.versionUpdateApp,com.android.keychain,com.audiocn.karaoke.micmanager,android,com.tcl.gamebar,com.android.localtransport,com.android.inputdevices,com.android.location.fused,com.tcl.settings,com.tcl.ui_mediaCenter,com.tcl.MultiScreenInteraction_TV]:
+      com.dangbeimarket
+    com.tcl.ffeducation:
+      com.dangbeimarket
+    com.tcl.appreciate.art:
+      com.dangbeimarket
+    com.netease.filmlytv:
+      com.dangbeimarket
+    com.tcl.workmode:
+      com.dangbeimarket
+    net.kodinerds.maven.kodi21:
+      com.dangbeimarket
+    com.fjgd.ldcard:
+      com.dangbeimarket
+    com.UCMobile:
+      com.dangbeimarket
+    com.huawei.himovceie:
+      com.dangbeimarket
+  queryable via interaction:
+    User 0:
+      [com.snm.upgrade,com.tcl.eva,com.android.providers.settings,com.android.dynsystem,com.tcl.autopair,com.tcl.tv,com.tcl.micmanager,com.tcl.factory.view,com.tcl.guard,com.tcl.providers.config,com.tcl.tcl_bt_rcu_service,com.tcl.recognize.service,com.tcl.weixin,com.tcl.ttvs,com.tcl.systemserver,com.tcl.UpdatePeripheral,com.android.wallpaperbackup,com.mediatek.speakerservice,com.tcl.c2dm.client,com.tcl.common.weather,com.tcl.bootadservice,com.tcl.walleve,com.tpa.kb,com.tcl.cyberui,com.android.networkstack.inprocess,com.tcl.initsetup,com.tcl.TFDS.service,com.android.networkstack.tethering.inprocess,com.tcl.miracast,com.tcl.versionUpdateApp,com.android.keychain,com.audiocn.karaoke.micmanager,android,com.tcl.gamebar,com.android.localtransport,com.android.inputdevices,com.android.location.fused,com.tcl.settings,com.tcl.ui_mediaCenter,com.tcl.MultiScreenInteraction_TV]:
+        com.dangbeimarket
+      com.android.packageinstaller:
+        com.dangbeimarket
+      com.sohu.inputmethod.sogou.tv:
+        com.dangbeimarket
+      com.dangbeimarket:
+        com.android.packageinstaller
+
+Package Changes:
+  Sequence number=14
+  User 0:
+    seq=0, package=com.tcl.common.shortcutmenu
+    seq=11, package=com.UCMobile
+    seq=12, package=com.tcl.guard
+    seq=13, package=com.lanscreen.tv
+
+
+Dexopt state:
+  [com.dangbeimarket]
+    path: /data/app/~~F0GJQmedkpKPyRSJlWnJZg==/com.dangbeimarket-L0X37yO4b3KXro9jsEkPmw==/base.apk
+      arm: [status=speed-profile] [reason=bg-dexopt]
+
+
+Compiler stats:
+  [com.dangbeimarket]
+     base.apk - 9213
+
+APEX session state:
+
+Active APEX packages:
+
+
+Inactive APEX packages:
+
+
+Factory APEX packages:
+
+

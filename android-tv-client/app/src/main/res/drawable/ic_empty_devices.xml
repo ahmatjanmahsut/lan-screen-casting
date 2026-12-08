@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C16 空态插画 ic_empty_devices（设备列表无设备）：自绘 VectorDrawable（规范 §6.16）。
+     画布 200x160；显示器轮廓圆角 2dp 描边 text_tertiary + 3 段同心弧 accent_text(100/60/30%) + 40dp 基线。禁止位图与字面色值。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="200dp"
+    android:height="160dp"
+    android:viewportWidth="200"
+    android:viewportHeight="160">
+    <!-- 显示器轮廓（圆角 16、2dp 描边，text_tertiary） -->
+    <path
+        android:pathData="M52,28 L148,28 A16,16 0 0 1 164,44 L164,92 A16,16 0 0 1 148,108 L52,108 A16,16 0 0 1 36,92 L36,44 A16,16 0 0 1 52,28 Z"
+        android:strokeColor="@color/text_tertiary"
+        android:strokeWidth="4"
+        android:fillColor="@android:color/transparent" />
+    <!-- 同心弧：外 100% accent_text -->
+    <path
+        android:pathData="M100,84 A28,28 0 0 1 72,56"
+        android:strokeColor="@color/accent_text"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent" />
+    <!-- 同心弧：中 60% -->
+    <path
+        android:pathData="M100,72 A16,16 0 0 1 84,56"
+        android:strokeColor="@color/accent_text"
+        android:strokeAlpha="0.6"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent" />
+    <!-- 同心弧：内 30% -->
+    <path
+        android:pathData="M100,60 A4,4 0 0 1 96,56"
+        android:strokeColor="@color/accent_text"
+        android:strokeAlpha="0.3"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent" />
+    <!-- 底部 40dp 基线 -->
+    <path
+        android:pathData="M80,136 L120,136"
+        android:strokeColor="@color/text_tertiary"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent" />
+</vector>

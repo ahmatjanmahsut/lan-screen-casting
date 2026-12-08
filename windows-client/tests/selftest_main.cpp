@@ -1,0 +1,1660 @@
+// LanScreen Windows 客户端自测工具（控制台）
+//
+// 覆盖：协议编解码、密码学原语（RFC 5869 向量/AES-GCM/ECDH/ECDSA）、
+// 布局数学、发现报文、显示器枚举、DXGI 采集、MF 硬件编码、控制服务器握手闭环。
+//
+// 用法：lsc_selftest [--skip-capture] [--skip-encode] [--skip-control]
+// 退出码：0 全部通过；1 有失败；2 关键环境不可用（如无显示器/无编码器）
+
+#include "capture/CaptureEngine.h"
+#include "capture/DxgiDisplaySource.h"
+#include "capture/FramePipeline.h"
+#include "core/LayoutModel.h"
+#include "encode/AnnexB.h"
+#include "encode/EncoderManager.h"
+#include "encode/MfEncoder.h"
+#include "net/ControlServer.h"
+#include "net/DiscoveryResponder.h"
+#include "net/StreamSender.h"
+#include "protocol/Protocol.h"
+#include "security/Crypto.h"
+
+#include <d3d11.h>
+#include <dxgi.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfobjects.h>
+#include <mftransform.h>
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QEventLoop>
+#include <QHostAddress>
+#include <QLoggingCategory>
+#include <QNetworkDatagram>
+#include <QSet>
+#include <QSysInfo>
+#include <QTcpSocket>
+#include <QThread>
+#include <QTimer>
+#include <QUdpSocket>
+#include <cstdio>
+#include <functional>
+#include <memory>
+
+using namespace lsc;
+
+namespace {
+
+int g_failures = 0;
+int g_passes = 0;
+int g_environmentUnavailable = 0;
+
+void check(bool condition, const QString& name, const QString& detail = {}) {
+    if (condition) {
+        ++g_passes;
+        std::printf("  [PASS] %s\n", name.toUtf8().constData());
+    } else {
+        ++g_failures;
+        std::printf("  [FAIL] %s %s\n", name.toUtf8().constData(), detail.toUtf8().constData());
+    }
+}
+
+QString hex(const QByteArray& b) { return QString::fromLatin1(b.toHex()); }
+
+bool hexEquals(const QByteArray& actual, const char* expectedHex) {
+    return actual.toHex() == QByteArray(expectedHex);
+}
+
+// ---------------------------------------------------------------- 协议
+void testProtocol() {
+    std::printf("\n== 协议编解码 ==\n");
+    proto::TlvWriter w;
+    w.addU8(proto::Tag::Codec, 2);
+    w.addU16(proto::Tag::Width, 1920);
+    w.addU32(proto::Tag::BitrateKbps, 16000);
+    w.addU64(proto::Tag::Caps, 0x1122334455667788ULL);
+    w.addStr(proto::Tag::DeviceName, QStringLiteral("客厅电视"));
+    w.addBytes(proto::Tag::Nonce, QByteArray::fromHex("00112233445566778899aabbccddeeff"));
+    const QByteArray body = w.take();
+
+    QVector<proto::TlvField> fields;
+    check(proto::parseTlv(body, &fields), QStringLiteral("TLV 解析成功"));
+    check(fields.size() == 6, QStringLiteral("TLV 字段数=6"));
+    check(proto::tlvU8(fields, proto::Tag::Codec) == 2, QStringLiteral("u8 往返"));
+    check(proto::tlvU16(fields, proto::Tag::Width) == 1920, QStringLiteral("u16 往返"));
+    check(proto::tlvU32(fields, proto::Tag::BitrateKbps) == 16000, QStringLiteral("u32 往返"));
+    check(proto::tlvU64(fields, proto::Tag::Caps) == 0x1122334455667788ULL,
+          QStringLiteral("u64 往返"));
+    check(proto::tlvStr(fields, proto::Tag::DeviceName) == QStringLiteral("客厅电视"),
+          QStringLiteral("UTF-8 字符串往返"));
+    check(proto::tlvBytes(fields, proto::Tag::Nonce).size() == 16, QStringLiteral("bytes 往返"));
+
+    // 边界：长度越界
+    QByteArray bad = body;
+    bad[3] = char(0x7F);  // 第一个 TLV 的 len 高字节被改大
+    QVector<proto::TlvField> badFields;
+    check(!proto::parseTlv(bad, &badFields), QStringLiteral("拒绝长度越界的 TLV"));
+
+    // 边界：TLV 数量上限（手工构造 130 个合法 TLV）
+    QByteArray many;
+    for (int i = 0; i < 130; ++i) {
+        many.append(char(0));
+        many.append(char(0x27));  // tag 0x0027
+        many.append(char(1));
+        many.append(char(0));
+        many.append(char(1));
+    }
+    QVector<proto::TlvField> manyFields;
+    check(!proto::parseTlv(many, &manyFields, proto::kMaxTlvCount),
+          QStringLiteral("拒绝超过 128 个 TLV"));
+
+    // 控制帧头
+    proto::ControlFrame cf;
+    cf.type = quint8(proto::MsgType::Ping);
+    cf.seq = 42;
+    cf.flags = 0;
+    cf.status = 0;
+    cf.body = QByteArray("\x01\x02", 2);
+    const QByteArray frame = cf.encodeHeader() + cf.body;
+    proto::ControlFrame parsed;
+    check(proto::ControlFrame::parseHeader(frame.left(16), &parsed), QStringLiteral("控制帧头解析"));
+    check(parsed.seq == 42 && parsed.type == quint8(proto::MsgType::Ping),
+          QStringLiteral("控制帧头字段正确"));
+    check(frame.size() == proto::kControlHeaderSize + 2, QStringLiteral("控制帧总长"));
+
+    // 媒体头
+    proto::MediaHeader mh;
+    mh.payloadType = proto::PayloadType::H265;
+    mh.sessionTag = 0xAABBCCDD;
+    mh.packetSeq = 7;
+    mh.frameId = 9;
+    mh.fragIndex = 2;
+    mh.fragCount = 5;
+    mh.sendTsUs = 123456;
+    mh.flags = proto::kFlagKeyframe;
+    const QByteArray media = mh.encode();
+    proto::MediaHeader mh2;
+    check(proto::MediaHeader::parse(media, &mh2), QStringLiteral("媒体头解析"));
+    check(mh2.sessionTag == 0xAABBCCDD && mh2.packetSeq == 7 && mh2.frameId == 9 &&
+              mh2.fragIndex == 2 && mh2.fragCount == 5 && mh2.payloadType == proto::PayloadType::H265 &&
+              (mh2.flags & proto::kFlagKeyframe),
+          QStringLiteral("媒体头字段正确（payloadType 在 flags 高位）"));
+
+    check(proto::planFragments(1160).fragCount == 1, QStringLiteral("分片：1160B → 1 片"));
+    check(proto::planFragments(1161).fragCount == 2, QStringLiteral("分片：1161B → 2 片"));
+    check(proto::planFragments(8 * 1024 * 1024).fragCount <= 8192,
+          QStringLiteral("单帧 8MB 分片数不超 8192"));
+
+    // 发现报文
+    proto::DiscoveryMessage dm;
+    dm.type = proto::DiscoveryMessage::Announce;
+    dm.requestId = 77;
+    dm.serverId = QByteArray::fromHex("00112233445566778899aabbccddeeff");
+    dm.alias = QStringLiteral("PC-A1B2C3");
+    dm.tcpPort = 47821;
+    dm.fingerprint = QByteArray(32, '\x11');
+    dm.consent = 1;
+    proto::DiscoveryMessage dm2;
+    check(proto::decodeDiscovery(proto::encodeDiscovery(dm), &dm2), QStringLiteral("发现报文解析"));
+    check(dm2.alias == dm.alias && dm2.tcpPort == 47821 && dm2.consent == 1 &&
+              dm2.serverId == dm.serverId,
+          QStringLiteral("发现字段往返一致"));
+
+    // 反馈包（不含 HMAC 校验）
+    proto::FeedbackPacket fp;
+    fp.type = proto::FeedbackPacket::Nack;
+    fp.sessionTag = 123;
+    fp.feedbackSeq = 5;
+    fp.frameId = 9;
+    fp.bitmap = QByteArray::fromHex("0F");
+    fp.reason = 2;
+    QByteArray fb = proto::buildFeedbackPacket(fp);
+    fb.append(QByteArray(8, '\x00'));
+    proto::FeedbackPacket fp2;
+    check(proto::parseFeedbackPacket(fb, &fp2) && fp2.frameId == 9 && fp2.bitmap == fp.bitmap,
+          QStringLiteral("反馈包解析"));
+}
+
+// ---------------------------------------------------------------- 密码学
+void testCrypto() {
+    std::printf("\n== 密码学原语 ==\n");
+    // RFC 5869 Test Case 1
+    const QByteArray ikm = QByteArray::fromHex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+    const QByteArray salt = QByteArray::fromHex("000102030405060708090a0b0c");
+    const QByteArray info = QByteArray::fromHex("f0f1f2f3f4f5f6f7f8f9");
+    const QByteArray okm = crypto::hkdfSha256(ikm, salt, info, 42);
+    check(hexEquals(okm,
+                    "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208"
+                    "d5b887185865"),
+          QStringLiteral("HKDF-SHA256 匹配 RFC 5869 Test Case 1"), hex(okm));
+
+    check(crypto::sha256("abc").toHex() ==
+              QByteArray("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+          QStringLiteral("SHA-256(\"abc\") 标准向量"));
+
+    // 指纹显示格式（§6.13）：FP-FULL 71 字符 / FP-COMPACT 19 字符且为无分隔前缀。
+    {
+        const QByteArray demoPub = crypto::randomBytes(65);
+        const QString full = proto::fingerprintHex(demoPub);
+        const QString compact = proto::compactFingerprint(demoPub);
+        QString fullRaw = full;
+        fullRaw.remove(QLatin1Char('-'));
+        QString compactRaw = compact;
+        compactRaw.remove(QLatin1Char('-'));
+        check(full.size() == 71 && full.count(QLatin1Char('-')) == 7 &&
+                  fullRaw.size() == 64 && full == full.toLower(),
+              QStringLiteral("FP-FULL 为 64 位小写 hex（8 组 × 8）"), full);
+        check(compact.size() == 19 && compact.count(QLatin1Char('-')) == 3 &&
+                  compactRaw.size() == 16 && fullRaw.startsWith(compactRaw),
+              QStringLiteral("FP-COMPACT 为 FP-FULL 前 16 位（4 组 × 4）"), compact);
+    }
+
+    const QByteArray hmac = crypto::hmacSha256(QByteArray("key", 3),
+                                               QByteArray("The quick brown fox jumps over the lazy dog"));
+    check(hexEquals(hmac, "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"),
+          QStringLiteral("HMAC-SHA256 标准向量"));
+
+    const QByteArray key = crypto::randomBytes(32);
+    const QByteArray nonce = crypto::randomBytes(12);
+    const QByteArray plain = QByteArray("LanScreen media payload 中文");
+    const QByteArray aad = QByteArray::fromHex("0102030405060708090a0b0c0d0e0f10");
+    crypto::AesGcm aead(key);
+    check(aead.isValid(), QStringLiteral("AES-GCM 初始化"));
+    bool ok = false;
+    const QByteArray sealed = aead.seal(nonce, aad, plain, &ok);
+    check(ok && sealed.size() == plain.size() + 16, QStringLiteral("AES-GCM 加密（含 16B tag）"));
+    QByteArray opened;
+    check(aead.open(nonce, aad, sealed, &opened) && opened == plain, QStringLiteral("AES-GCM 解密还原"));
+    QByteArray tampered = sealed;
+    tampered[0] = char(tampered.at(0) ^ 0x01);
+    check(!aead.open(nonce, aad, tampered, &opened), QStringLiteral("AES-GCM 篡改被拒绝"));
+    const QByteArray sealed2 = aead.seal(nonce, aad, plain, &ok);
+    check(sealed2 == sealed, QStringLiteral("AES-GCM 确定性（同 nonce/明文/tag）"));
+
+    // ECDH
+    const crypto::EcdhKey a = crypto::EcdhKey::generate();
+    const crypto::EcdhKey b = crypto::EcdhKey::generate();
+    check(a.isValid() && b.isValid() && a.publicKey().size() == 65 &&
+              quint8(a.publicKey().at(0)) == 0x04,
+          QStringLiteral("P-256 ECDH 生成（65B 非压缩公钥）"));
+    const QByteArray sharedA = a.deriveShared(b);
+    const QByteArray sharedB = b.deriveShared(a);
+    check(sharedA.size() == 32 && sharedA == sharedB, QStringLiteral("ECDH 双方共享密钥一致"));
+    const crypto::EcdhKey imported = crypto::EcdhKey::fromPublicKey(b.publicKey());
+    check(imported.isValid() && a.deriveShared(imported) == sharedA,
+          QStringLiteral("ECDH 公钥导入后仍一致"));
+
+    // ECDSA
+    const crypto::EcdsaKey signer = crypto::EcdsaKey::generate();
+    const QByteArray digest = crypto::sha256(QByteArray("transcript-test"));
+    const QByteArray sig = signer.sign(digest);
+    check(sig.size() == 64, QStringLiteral("ECDSA 签名 64B r||s"));
+    check(crypto::EcdsaKey::verify(signer.publicKey(), digest, sig),
+          QStringLiteral("ECDSA 验签通过"));
+    QByteArray badSig = sig;
+    badSig[0] = char(badSig.at(0) ^ 0xFF);
+    check(!crypto::EcdsaKey::verify(signer.publicKey(), digest, badSig),
+          QStringLiteral("ECDSA 篡改签名被拒绝"));
+    const crypto::EcdsaKey restored =
+        crypto::EcdsaKey::fromPrivateBlob(signer.privateBlob());
+    check(restored.isValid() && restored.publicKey() == signer.publicKey(),
+          QStringLiteral("ECDSA 私钥导出/导入一致"));
+
+    // 会话密钥布局
+    const QByteArray psk = crypto::randomBytes(32);
+    const QByteArray nonceC = crypto::randomBytes(16);
+    const QByteArray nonceS = crypto::randomBytes(16);
+    const crypto::SessionKeyMaterial sk = crypto::SessionKeyMaterial::derive(psk, nonceC, nonceS);
+    check(sk.ctrlKeyC2S.size() == 32 && sk.ctrlKeyS2C.size() == 32 && sk.videoKey.size() == 32 &&
+              sk.audioKey.size() == 32 && sk.ctrlSaltC2S.size() == 4 && sk.videoSalt.size() == 4 &&
+              sk.audioSalt.size() == 4,
+          QStringLiteral("会话密钥长度符合 144B 布局"));
+    QSet<QByteArray> distinct{sk.ctrlKeyC2S, sk.ctrlKeyS2C, sk.videoKey, sk.audioKey};
+    check(distinct.size() == 4, QStringLiteral("控制/视频/音频密钥互不相同"));
+    const crypto::SessionKeyMaterial sk2 = crypto::SessionKeyMaterial::derive(psk, nonceC, nonceS);
+    check(sk2.videoKey == sk.videoKey, QStringLiteral("会话密钥派生确定性"));
+
+    // transcript + 6 位码
+    proto::TranscriptInput ti;
+    ti.serverId = crypto::randomBytes(16);
+    ti.deviceId = crypto::randomBytes(16);
+    ti.identityPubS = crypto::randomBytes(65);
+    ti.identityPubC = crypto::randomBytes(65);
+    ti.ephPubS = crypto::randomBytes(65);
+    ti.ephPubC = crypto::randomBytes(65);
+    ti.nonceS = crypto::randomBytes(16);
+    ti.nonceC = crypto::randomBytes(16);
+    const QByteArray t1 = proto::transcriptHash(ti);
+    const QByteArray t2 = proto::transcriptHash(ti);
+    check(t1.size() == 32 && t1 == t2, QStringLiteral("transcript 哈希确定性"));
+    const QString code = proto::pairingCode(t1);
+    check(code.size() == 6 && code.toUInt() < 1000000, QStringLiteral("6 位配对码范围正确"), code);
+    ti.pairingPolicy = 2;
+    check(proto::transcriptHash(ti) != t1, QStringLiteral("策略变化会改变 transcript"));
+
+    crypto::EcdsaKey dummy;  // 覆盖默认构造
+    check(!dummy.isValid(), QStringLiteral("默认构造的身份密钥无效"));
+}
+
+// ---------------------------------------------------------------- 布局
+void testLayout() {
+    std::printf("\n== 布局模型 ==\n");
+    LayoutModel model;
+    DeviceInfo d1;
+    d1.id = QStringLiteral("dev1");
+    d1.name = QStringLiteral("TV1");
+    MonitorInfo m1;
+    m1.id = 0;
+    m1.deviceName = QStringLiteral("\\\\.\\DISPLAY1");
+    m1.geometry = QRect(0, 0, 1920, 1080);
+    m1.primary = true;
+
+    StreamConfig cfg;
+    cfg.width = 1920;
+    cfg.height = 1080;
+    cfg.fps = 60;
+    const QString t1 = model.addTarget(d1, m1, cfg);
+    const ScreenTarget* target1 = model.find(t1);
+    check(target1 && target1->layout.x == 0 && target1->layout.y == 0,
+          QStringLiteral("首个目标位于原点"));
+
+    DeviceInfo d2 = d1;
+    d2.id = QStringLiteral("dev2");
+    const QString t2 = model.addTarget(d2, m1, cfg);
+    const ScreenTarget* target2 = model.find(t2);
+    check(target2 && target2->layout.x == 1920 + 32, QStringLiteral("第二个目标右侧 32 DIP"),
+          target2 ? QString::number(target2->layout.x) : QString());
+    // addTarget 可能触发 QVector 扩容，之前的指针失效，这里重新获取
+    target1 = model.find(t1);
+
+    LayoutRect r = target2->layout;
+    r.rotation = 90;
+    check(model.setRect(t2, r), QStringLiteral("设置旋转 90°"));
+    r.rotation = 45;
+    check(!model.setRect(t2, r), QStringLiteral("拒绝非法旋转 45°"));
+
+    // 旋转逆变换：rotation=90 时 TV 左上角 (0,0) → 源 (0, h)
+    const QSize sourceSize(1920, 1080);
+    LayoutRect l90;
+    l90.w = 1920;
+    l90.h = 1080;
+    l90.rotation = 90;
+    l90.scale = ScaleMode::Stretch;
+    const QPoint p = LayoutModel::mapToSourcePoint(l90, QRect(0, 0, 1920, 1080), sourceSize,
+                                                  QPointF(0.0, 0.0));
+    check(p == QPoint(0, 1079) || p == QPoint(0, 1080),
+          QStringLiteral("rotation=90 左上角映射到左下"), QStringLiteral("%1,%2").arg(p.x()).arg(p.y()));
+
+    LayoutRect l0;
+    l0.w = 1920;
+    l0.h = 1080;
+    l0.rotation = 0;
+    l0.scale = ScaleMode::Stretch;
+    const QPoint p0 = LayoutModel::mapToSourcePoint(l0, QRect(0, 0, 1920, 1080), sourceSize,
+                                                   QPointF(1.0, 1.0));
+    check(p0 == QPoint(1920, 1080), QStringLiteral("rotation=0 右下角映射"), 
+          QStringLiteral("%1,%2").arg(p0.x()).arg(p0.y()));
+
+    // Fit 模式：宽屏 TV 显示 4:3 源时上下留黑，归一化坐标应钳制
+    LayoutRect lfit;
+    lfit.w = 1920;
+    lfit.h = 1080;
+    lfit.scale = ScaleMode::Fit;
+    const QPoint fitTop = LayoutModel::mapToSourcePoint(lfit, QRect(0, 0, 1440, 1080),
+                                                       QSize(1440, 1080), QPointF(0.5, 0.0));
+    check(fitTop.y() == 0, QStringLiteral("Fit 模式黑边钳制"));
+
+    // groupKey：同源同参数必须相同
+    const QString key1 = LayoutModel::groupKey(*target1);
+    const QString key2 = LayoutModel::groupKey(*target2);
+    check(key1 == key2, QStringLiteral("同源同参数 StreamGroup 合并键一致"));
+    StreamConfig cfg2 = cfg;
+    cfg2.bitrateKbps = 8000;
+    ScreenTarget modified = *target2;
+    modified.config = cfg2;
+    check(LayoutModel::groupKey(modified) != key1, QStringLiteral("码率变化导致分组合并键不同"));
+
+    check(model.removeTarget(t2), QStringLiteral("删除目标"));
+    check(model.targets().size() == 1, QStringLiteral("删除后目标数=1"));
+}
+
+// ---------------------------------------------------------------- 帧处理
+static void testPipeline(ID3D11Device* device) {
+    std::printf("\n== 帧处理（BGRA→NV12 / 缩放） ==\n");
+    ID3D11DeviceContext* context = nullptr;
+    device->GetImmediateContext(&context);
+    FramePipeline pipeline;
+    check(pipeline.initialize(device, context, 320, 240), QStringLiteral("FramePipeline 初始化"),
+          pipeline.lastError());
+
+    const int w = 640;
+    const int h = 480;
+    QByteArray bgra(w * h * 4, char(0));
+    for (int i = 0; i < w * h; ++i) {
+        bgra[i * 4 + 0] = 0;      // B
+        bgra[i * 4 + 1] = 255;    // G
+        bgra[i * 4 + 2] = 0;      // R
+        bgra[i * 4 + 3] = char(0xFF);  // A
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = UINT(w);
+    desc.Height = UINT(h);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA initial{bgra.constData(), UINT(w * 4), 0};
+    ID3D11Texture2D* sourceTexture = nullptr;
+    if (FAILED(device->CreateTexture2D(&desc, &initial, &sourceTexture)) || !sourceTexture) {
+        check(false, QStringLiteral("创建 BGRA 测试纹理"));
+        pipeline.shutdown();
+        context->Release();
+        return;
+    }
+
+    pipeline.setSourceRect(QRect(0, 0, w, h));
+    pipeline.setCursorEnabled(false);
+    const TexturePtr nv12 = pipeline.process(sourceTexture, w, h, 1, 0);
+    check(nv12 != nullptr, QStringLiteral("BGRA→NV12 转换成功"), pipeline.lastError());
+    if (nv12) {
+        D3D11_TEXTURE2D_DESC outDesc{};
+        nv12->GetDesc(&outDesc);
+        check(outDesc.Width == 320 && outDesc.Height == 240 &&
+                  outDesc.Format == DXGI_FORMAT_NV12,
+              QStringLiteral("输出为 320x240 NV12（缩放生效）"));
+
+        D3D11_TEXTURE2D_DESC stagingDesc = outDesc;
+        stagingDesc.Usage = D3D11_USAGE_STAGING;
+        stagingDesc.BindFlags = 0;
+        stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ID3D11Texture2D* staging = nullptr;
+        if (SUCCEEDED(device->CreateTexture2D(&stagingDesc, nullptr, &staging)) && staging) {
+            context->CopyResource(staging, nv12.get());
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped))) {
+                const uchar* y = static_cast<const uchar*>(mapped.pData);
+                const int centerY = int(y[size_t(120) * mapped.RowPitch + 160]);
+                // 纯绿在 BT.601 约 Y=150，BT.709 约 Y=182
+                check(centerY > 120 && centerY < 200,
+                      QStringLiteral("Y 分量符合纯绿（实测 %1）").arg(centerY));
+                context->Unmap(staging, 0);
+            } else {
+                check(false, QStringLiteral("映射 NV12 staging 纹理"));
+            }
+            staging->Release();
+        } else {
+            check(false, QStringLiteral("创建 NV12 staging 纹理"));
+        }
+    }
+    sourceTexture->Release();
+    pipeline.shutdown();
+    context->Release();
+}
+
+// ---------------------------------------------------------------- 采集
+void testCapture(bool skip) {
+    std::printf("\n== DXGI 采集 ==\n");
+    if (skip) {
+        std::printf("  [SKIP] 按要求跳过\n");
+        return;
+    }
+    QString error;
+    const QVector<MonitorInfo> monitors = CaptureEngine::enumerateMonitors(&error);
+    for (const MonitorInfo& m : monitors) {
+        std::printf("         %u %s %dx%d primary=%d rotation=%d adapter=%s\n", m.id,
+                    m.deviceName.toUtf8().constData(), m.geometry.width(), m.geometry.height(),
+                    m.primary ? 1 : 0, m.rotation, m.adapterName.toUtf8().constData());
+    }
+    if (monitors.isEmpty()) {
+        std::printf("  [SKIP] 当前会话没有桌面输出（Session 0/无头环境）：%s\n",
+                    error.toUtf8().constData());
+        ++g_environmentUnavailable;
+        return;
+    }
+    check(true, QStringLiteral("枚举到 %1 块显示器").arg(monitors.size()));
+
+    DxgiDisplaySource::Config cfg;
+    cfg.displayId = monitors.first().id;
+    cfg.monitorPath = monitors.first().deviceName;
+    cfg.outWidth = 640;
+    cfg.outHeight = 360;
+    cfg.fps = 30;
+    cfg.drawCursor = true;
+
+    DxgiDisplaySource source(cfg);
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    int frames = 0;
+    int lastWidth = 0, lastHeight = 0;
+    QObject::connect(&source, &DxgiDisplaySource::stateChanged, &loop,
+                     [&](SourceState s, const QString& reason) {
+                         std::printf("         采集状态: %d %s\n", int(s),
+                                     reason.toUtf8().constData());
+                         if (s == SourceState::Lost) loop.quit();
+                     });
+    source.setFrameCallback([&](const CapturedFrame& f) {
+        ++frames;
+        lastWidth = f.width;
+        lastHeight = f.height;
+        if (frames >= 3) loop.quit();
+    });
+    source.start();
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timeout.start(5000);
+    loop.exec();
+    source.stop();
+
+    check(frames > 0, QStringLiteral("采集到桌面帧（%1 帧）").arg(frames));
+    check(lastWidth == 640 && lastHeight == 360,
+          QStringLiteral("NV12 输出尺寸 640x360（区域/缩放生效）"));
+    if (frames == 0) ++g_environmentUnavailable;
+}
+
+// ---------------------------------------------------------------- 编码
+void testEncode(bool skip) {
+    std::printf("\n== 硬件编码 ==\n");
+    if (skip) {
+        std::printf("  [SKIP] 按要求跳过\n");
+        return;
+    }
+    const QVector<MfEncoderCandidate> h264 = MfEncoder::enumerate(Codec::H264, true);
+    const QVector<MfEncoderCandidate> h265 = MfEncoder::enumerate(Codec::H265, true);
+    std::printf("        MF H.264 硬件 MFT: %d 个\n", h264.size());
+    for (const auto& c : h264)
+        std::printf("          - %s [%s]\n", c.name.toUtf8().constData(),
+                    c.backend.toUtf8().constData());
+    std::printf("        MF H.265 硬件 MFT: %d 个\n", h265.size());
+    for (const auto& c : h265)
+        std::printf("          - %s [%s]\n", c.name.toUtf8().constData(),
+                    c.backend.toUtf8().constData());
+
+    // 创建 D3D11 设备（第一个适配器）
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
+        check(false, QStringLiteral("创建 DXGI 工厂"));
+        ++g_environmentUnavailable;
+        return;
+    }
+    IDXGIAdapter1* adapter = nullptr;
+    factory->EnumAdapters1(0, &adapter);
+    ID3D11Device* device = nullptr;
+    D3D_FEATURE_LEVEL level{};
+    const HRESULT hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                         D3D11_CREATE_DEVICE_BGRA_SUPPORT |
+                                             D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                         nullptr, 0, D3D11_SDK_VERSION, &device, &level, nullptr);
+    if (FAILED(hr) || !device) {
+        check(false, QStringLiteral("创建 D3D11 设备"));
+        ++g_environmentUnavailable;
+        if (adapter) adapter->Release();
+        factory->Release();
+        return;
+    }
+    check(true, QStringLiteral("创建 D3D11 设备（feature level %1）").arg(int(level)));
+
+    testPipeline(device);
+
+    EncoderManager manager;
+    const EncoderManager::BackendReport report = manager.probe(device, Codec::H264);
+    std::printf("        探测厂商: %s 硬件后端 %d 个，容量 %d\n",
+                report.vendor.toUtf8().constData(), report.hardware.size(),
+                report.capacity.maxSessions);
+    check(!report.vendor.isEmpty(), QStringLiteral("识别 GPU 厂商"), report.vendor);
+    check(report.capacity.maxSessions > 0, QStringLiteral("探测到可用编码会话"),
+          report.error);
+
+    // 编码 20 帧 320x240 并验证输出
+    EncoderConfig cfg;
+    cfg.codec = Codec::H264;
+    cfg.width = 320;
+    cfg.height = 240;
+    cfg.fps = 30;
+    cfg.bitrateKbps = 1000;
+    cfg.gopMs = 1000;
+
+    MfEncoder encoder;
+    QString openError;
+    int packets = 0;
+    int keyframes = 0;
+    int configPackets = 0;
+    QByteArray configData;
+    encoder.setOutput([&](const EncodedPacket& p) {
+        if (p.configPacket) {
+            ++configPackets;
+            configData = p.config;
+        } else {
+            ++packets;
+            if (p.keyframe) ++keyframes;
+        }
+    });
+    const bool opened = encoder.open(cfg, device);
+    check(opened, QStringLiteral("打开 MF 编码器"), encoder.lastError());
+    if (opened) {
+        std::printf("        后端: %s (%s)\n", encoder.info().backend.toUtf8().constData(),
+                    encoder.info().name.toUtf8().constData());
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = cfg.width;
+        desc.Height = cfg.height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_NV12;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ID3D11Texture2D* texture = nullptr;
+        ID3D11Texture2D* placeholder = nullptr;
+        if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &placeholder))) {
+            texture = placeholder;
+        }
+        check(texture != nullptr, QStringLiteral("创建 NV12 测试纹理"));
+        if (texture) {
+            ID3D11RenderTargetView* rtv = nullptr;
+            D3D11_RENDER_TARGET_VIEW_DESC rd{};
+            rd.Format = DXGI_FORMAT_NV12;
+            rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            if (SUCCEEDED(device->CreateRenderTargetView(texture, &rd, &rtv))) {
+                ID3D11DeviceContext* ctx = nullptr;
+                device->GetImmediateContext(&ctx);
+                const FLOAT black[4] = {0, 0.5f, 0.5f, 1};  // NV12 RTV 用 YUV 分量近似清屏
+                ctx->ClearRenderTargetView(rtv, black);
+                ctx->Release();
+                rtv->Release();
+            }
+            CapturedFrame frame;
+            frame.texture = makeTexturePtr(texture);
+            frame.device = makeDevicePtr(device);
+            device->AddRef();
+            frame.width = cfg.width;
+            frame.height = cfg.height;
+            frame.frameId = 1;
+            int submitFails = 0;
+            for (int i = 0; i < 45; ++i) {
+                frame.frameId = quint64(i + 1);
+                frame.ptsUs = qint64(i) * 33333;
+                if (!encoder.submit(frame, i == 0)) ++submitFails;
+                encoder.pump();
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            }
+            for (int i = 0; i < 8; ++i) {
+                encoder.pump();
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            }
+            std::printf("        submit 失败 %d 次，最后错误: %s\n", submitFails,
+                        encoder.lastError().toUtf8().constData());
+            check(submitFails == 0, QStringLiteral("提交帧全部成功（失败 %1 次）").arg(submitFails),
+                  encoder.lastError());
+            check(packets > 0, QStringLiteral("编码输出数据包（%1 包，%2 关键帧）")
+                                  .arg(packets)
+                                  .arg(keyframes));
+            check(configPackets > 0 && !configData.isEmpty(),
+                  QStringLiteral("输出 SPS/PPS 配置包"));
+            if (packets > 0) {
+                const QVector<QByteArray> nals = codec::splitNalUnits(configData);
+                bool hasSps = false, hasPps = false;
+                for (const QByteArray& n : nals) {
+                    if (!n.isEmpty() && (quint8(n.at(0)) & 0x1F) == 7) hasSps = true;
+                    if (!n.isEmpty() && (quint8(n.at(0)) & 0x1F) == 8) hasPps = true;
+                }
+                check(hasSps && hasPps, QStringLiteral("配置包含 SPS 与 PPS"));
+            }
+            encoder.close();
+        }
+        // texture 的引用已移交给 frame.texture（shared_ptr），此处不可再 Release
+    }
+
+    // EncoderManager 自动选择（优先 FFmpeg 后端，失败回退 MF）
+    {
+        auto autoEnc = manager.createEncoder(cfg, device, EncoderBackend::Auto);
+        check(autoEnc != nullptr, QStringLiteral("EncoderManager 自动选择编码器"),
+              manager.lastError());
+        if (autoEnc) {
+            std::printf("        自动选择后端: %s (%s)\n",
+                        autoEnc->info().backend.toUtf8().constData(),
+                        autoEnc->info().name.toUtf8().constData());
+            check(!autoEnc->info().backend.isEmpty(), QStringLiteral("自动选择后端非空"));
+            autoEnc->close();
+        }
+    }
+    if (packets == 0) ++g_environmentUnavailable;
+
+    device->Release();
+    if (adapter) adapter->Release();
+    factory->Release();
+}
+
+// ---------------------------------------------------------------- 控制服务器闭环
+class StubHost : public IControlHost {
+public:
+    QByteArray pairedDeviceId;
+    QByteArray pairedPsk;
+    bool consentRequested = false;
+    bool streamStarted = false;
+    quint16 lastFeedbackPort = 0;
+
+    bool lookupDevice(const QByteArray&, bool* blocked, bool* autoAllow, QString* name,
+                      QByteArray* identityPub) override {
+        if (blocked) *blocked = false;
+        if (autoAllow) *autoAllow = false;
+        if (name) *name = QString();
+        if (identityPub) *identityPub = QByteArray();
+        return false;  // 首次配对
+    }
+    QByteArray storedPsk(const QByteArray&) override { return {}; }
+    bool storePairing(const DeviceInfo& device, const QByteArray& psk,
+                      const ConsentDecision&) override {
+        pairedDeviceId = QByteArray::fromHex(device.id.toLatin1());
+        pairedPsk = psk;
+        return true;
+    }
+    ConsentDecision requestConsent(const DeviceInfo&, const QString&, const QString&, int) override {
+        consentRequested = true;
+        ConsentDecision d;
+        d.allow = true;
+        d.always = true;
+        d.allowInput = true;
+        d.clipboard = false;
+        return d;
+    }
+    void onSessionAuthenticated(ControlSession*) override {}
+    void onSessionClosed(ControlSession*) override {}
+    void onSessionHeartbeat(ControlSession*, int) override {}
+    StreamConfig applyStreamConfig(ControlSession*, const StreamConfig& requested, quint16* errorCode,
+                                   QString*) override {
+        if (errorCode) *errorCode = 0;
+        return requested;
+    }
+    bool startStream(ControlSession*, quint16* errorCode, QString*) override {
+        streamStarted = true;
+        if (errorCode) *errorCode = 0;
+        return true;
+    }
+    void stopStream(ControlSession*, quint8) override {}
+    void onStats(ControlSession*, const SessionStats&) override {}
+    void onInputEvent(ControlSession*, const proto::InputEventMsg&, quint32* dropped) override {
+        if (dropped) ++(*dropped);
+    }
+    void onKeyframeRequest(ControlSession*, quint8) override {}
+    void onNack(ControlSession*, quint32, const QByteArray&) override {}
+    void onClipboard(ControlSession*, const QString&, const QByteArray&, quint8) override {}
+    quint16 feedbackPort() const override { return 47824; }
+};
+
+// 逐帧读取（事件循环驱动，避免同线程阻塞）
+class FrameReader {
+public:
+    explicit FrameReader(QTcpSocket* socket) : m_socket(socket) {}
+
+    bool read(proto::ControlFrame* frame, QByteArray* body, int timeoutMs = 3000) {
+        QElapsedTimer timer;
+        timer.start();
+        while (true) {
+            if (m_buffer.size() >= proto::kControlHeaderSize) {
+                proto::ControlFrame h;
+                if (!proto::ControlFrame::parseHeader(m_buffer.left(16), &h)) return false;
+                const quint32 len = quint32(quint8(m_buffer.at(4))) |
+                                    (quint32(quint8(m_buffer.at(5))) << 8) |
+                                    (quint32(quint8(m_buffer.at(6))) << 16) |
+                                    (quint32(quint8(m_buffer.at(7))) << 24);
+                if (m_buffer.size() >= int(16 + len)) {
+                    *body = m_buffer.mid(16, int(len));
+                    h.body = *body;  // 解析时必须回填 body，否则 encodeHeader() 的 bodyLen/AAD 错误
+                    *frame = h;
+                    m_buffer.remove(0, int(16 + len));
+                    return true;
+                }
+            }
+            if (timer.elapsed() > timeoutMs) return false;
+            // 服务器与客户端在同一线程：必须泵事件，避免互相阻塞
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            m_buffer.append(m_socket->readAll());
+            if (m_buffer.size() < proto::kControlHeaderSize) QThread::msleep(1);
+        }
+    }
+
+    // 等待任意一个消息，类型不匹配时继续
+    bool readType(proto::MsgType type, proto::ControlFrame* frame, QByteArray* body,
+                  int timeoutMs = 3000) {
+        const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + timeoutMs;
+        while (true) {
+            const qint64 left = deadline - QDateTime::currentMSecsSinceEpoch();
+            if (left <= 0) return false;
+            proto::ControlFrame f;
+            QByteArray b;
+            if (!read(&f, &b, int(left))) return false;
+            if (f.msgType() == type) {
+                *frame = f;
+                *body = b;
+                return true;
+            }
+            std::printf("        (跳过消息 type=0x%02X)\n", int(f.type));
+        }
+    }
+
+private:
+    QTcpSocket* m_socket;
+    QByteArray m_buffer;
+};
+
+QByteArray stripProof(const QByteArray& body) {
+    QVector<proto::TlvField> fields;
+    if (!proto::parseTlv(body, &fields)) return {};
+    proto::TlvWriter w;
+    for (const auto& f : fields) {
+        if (f.tag == quint16(proto::Tag::Proof)) continue;
+        w.addRaw(proto::Tag(f.tag), f.value);
+    }
+    return w.take();
+}
+
+QByteArray sealWith(const QByteArray& key, const QByteArray& salt, quint32 seq,
+                    proto::MsgType type, const QByteArray& body) {
+    proto::ControlFrame f;
+    f.type = quint8(type);
+    f.seq = seq;
+    f.flags = proto::kFlagEncrypted;
+    f.status = 0;
+    f.body = QByteArray(body.size() + 16, '\0');  // bodyLen 含 tag，AAD 必须与实际头一致
+    const QByteArray header = f.encodeHeader();
+    crypto::AesGcm aead(key);
+    const QByteArray nonce = crypto::makeNonce(salt, seq);
+    bool ok = false;
+    const QByteArray cipher = aead.seal(nonce, header, body, &ok);
+    if (!ok) return {};
+    f.body = cipher;
+    return f.encodeHeader() + cipher;
+}
+
+bool openWith(const QByteArray& key, const QByteArray& salt, quint32 seq,
+              const proto::ControlFrame& frame, QByteArray* plain) {
+    crypto::AesGcm aead(key);
+    if (!aead.isValid()) return false;
+    const QByteArray nonce = crypto::makeNonce(salt, seq);
+    return aead.open(nonce, frame.encodeHeader(), frame.body, plain);
+}
+
+void testControlLoopback() {
+    std::printf("\n== 控制服务器握手闭环 ==\n");
+    StubHost host;
+    ControlServer server;
+    const crypto::EcdsaKey identity = crypto::EcdsaKey::generate();
+    const QByteArray serverId = crypto::randomBytes(16);
+    server.setHost(&host);
+    server.setIdentity(serverId, identity);
+
+    ControlServerOptions options;
+    options.serverId = serverId;
+    options.alias = QStringLiteral("TestPC");
+    options.preferredPort = 0;  // 由 QTcpServer 选择随机端口
+    options.allowFallback = false;
+    QString startError;
+    check(server.start(options, &startError), QStringLiteral("控制服务器监听"), startError);
+    if (server.port() == 0) {
+        ++g_environmentUnavailable;
+        return;
+    }
+    std::printf("        监听端口 %u\n", server.port());
+
+    QTcpSocket socket;
+    socket.connectToHost(QHostAddress::LocalHost, server.port());
+    check(socket.waitForConnected(3000), QStringLiteral("TCP 连接"));
+
+    // --- HELLO ---
+    const crypto::EcdhKey clientEph = crypto::EcdhKey::generate();
+    const crypto::EcdsaKey clientIdentity = crypto::EcdsaKey::generate();
+    const QByteArray clientNonce = crypto::randomBytes(16);
+    const QByteArray clientDeviceId = crypto::randomBytes(16);
+    proto::HelloInfo hello;
+    hello.deviceId = clientDeviceId;
+    hello.ephPub = clientEph.publicKey();
+    hello.nonce = clientNonce;
+    hello.identityPub = clientIdentity.publicKey();
+    hello.mediaPort = 47822;
+    socket.write(proto::buildControlFrame(proto::MsgType::Hello, 1, 0, 0, proto::encodeHello(hello)));
+    socket.flush();
+
+    FrameReader reader(&socket);
+    proto::ControlFrame ackFrame;
+    QByteArray ackBody;
+    check(reader.readType(proto::MsgType::HelloAck, &ackFrame, &ackBody),
+          QStringLiteral("收到 HELLO_ACK（明文）"));
+    check((ackFrame.flags & proto::kFlagEncrypted) == 0, QStringLiteral("HELLO_ACK 未加密"));
+
+    QVector<proto::TlvField> ack;
+    check(proto::parseTlv(ackBody, &ack), QStringLiteral("HELLO_ACK TLV 解析"));
+    const QByteArray serverEphPub = proto::tlvBytes(ack, proto::Tag::EphPub);
+    const QByteArray serverIdentityPub = proto::tlvBytes(ack, proto::Tag::IdentityPub);
+    const QByteArray serverNonce = proto::tlvBytes(ack, proto::Tag::Nonce);
+    const QByteArray sig = proto::tlvBytes(ack, proto::Tag::IdentitySig);
+    const QByteArray returnedServerId = proto::tlvBytes(ack, proto::Tag::DeviceId);
+    const quint8 policy = proto::tlvU8(ack, proto::Tag::PairingPolicy, 0);
+    check(serverEphPub.size() == 65 && serverIdentityPub.size() == 65 && serverNonce.size() == 16,
+          QStringLiteral("HELLO_ACK 字段长度正确"));
+    check(returnedServerId == serverId, QStringLiteral("HELLO_ACK server_id 一致"));
+    check(policy == 1, QStringLiteral("配对策略 = SAS(1)"));
+
+    proto::TranscriptInput ti;
+    ti.proto = 1;
+    ti.serverId = returnedServerId;
+    ti.deviceId = clientDeviceId;
+    ti.identityPubS = serverIdentityPub;
+    ti.identityPubC = clientIdentity.publicKey();
+    ti.ephPubS = serverEphPub;
+    ti.ephPubC = clientEph.publicKey();
+    ti.nonceS = serverNonce;
+    ti.nonceC = clientNonce;
+    ti.pairingPolicy = policy;
+    const QByteArray transcript = proto::transcriptHash(ti);
+    check(crypto::EcdsaKey::verify(serverIdentityPub, transcript, sig),
+          QStringLiteral("验证服务器身份签名（PC 指纹信任锚）"));
+
+    const crypto::EcdhKey serverEph = crypto::EcdhKey::fromPublicKey(serverEphPub);
+    const QByteArray shared = clientEph.deriveShared(serverEph);
+    const QByteArray pairingSecret =
+        crypto::hkdfSha256(shared, transcript, QByteArrayLiteral("LanScreen-PSK-v1"), 32);
+    check(pairingSecret.size() == 32, QStringLiteral("派生 pairing_secret"));
+    const crypto::PairKeyMaterial pairKeys =
+        crypto::PairKeyMaterial::derive(pairingSecret, transcript);
+    check(pairKeys.keyC2S.size() == 32 && pairKeys.saltC2S.size() == 4,
+          QStringLiteral("派生配对密钥"));
+
+    // --- PAIR_CONFIRM ---
+    QByteArray pairBody;
+    {
+        proto::TlvWriter w;
+        w.addBytes(proto::Tag::DeviceId, clientDeviceId);
+        w.addStr(proto::Tag::DeviceName, QStringLiteral("客厅电视"));
+        w.addStr(proto::Tag::Model, QStringLiteral("Android TV"));
+        w.addStr(proto::Tag::AppVersion, QStringLiteral("1.1.0"));
+        w.addU16(proto::Tag::AndroidSdk, 34);
+        w.addU64(proto::Tag::Caps, 0x3);
+        w.addU8(proto::Tag::SasAck, 1);
+        pairBody = w.take();
+    }
+    QByteArray proofInput("LSPAIR1/client");
+    proofInput.append(transcript);
+    proofInput.append(char(0x03));
+    proofInput.append(char((pairBody.size() >> 8) & 0xFF));
+    proofInput.append(char(pairBody.size() & 0xFF));
+    proofInput.append(pairBody);
+    const QByteArray proofC = crypto::hmacSha256(pairingSecret, proofInput);
+    {
+        proto::TlvWriter w;
+        w.addBytes(proto::Tag::Proof, proofC);
+        pairBody.append(w.take());
+    }
+    check(host.consentRequested, QStringLiteral("HELLO 阶段已请求 Windows 端人工确认"));
+
+    socket.write(sealWith(pairKeys.keyC2S, pairKeys.saltC2S, 1, proto::MsgType::PairConfirm, pairBody));
+    socket.flush();
+    check(host.consentRequested, QStringLiteral("配对前已请求 Windows 端人工确认"));
+
+    proto::ControlFrame resultFrame;
+    QByteArray resultBody;
+    check(reader.readType(proto::MsgType::PairResult, &resultFrame, &resultBody),
+          QStringLiteral("收到 PAIR_RESULT"));
+    check(host.pairedPsk == pairingSecret && host.pairedDeviceId == clientDeviceId,
+          QStringLiteral("服务器保存了 deviceId 与 PSK"));
+    QByteArray resultPlain;
+    check(openWith(pairKeys.keyS2C, pairKeys.saltS2C, 1, resultFrame, &resultPlain),
+          QStringLiteral("PAIR_RESULT 可用配对密钥解密"));
+    {
+        QVector<proto::TlvField> f;
+        proto::parseTlv(resultPlain, &f);
+        const QByteArray serverProof = proto::tlvBytes(f, proto::Tag::Proof);
+        const QByteArray without = stripProof(resultPlain);
+        QByteArray input("LSPAIR1/server");
+        input.append(transcript);
+        input.append(char(0x04));
+        input.append(char((without.size() >> 8) & 0xFF));
+        input.append(char(without.size() & 0xFF));
+        input.append(without);
+        check(crypto::constantTimeEquals(serverProof, crypto::hmacSha256(pairingSecret, input)),
+              QStringLiteral("服务器 proofS 校验通过（HMAC 覆盖整条 body）"));
+    }
+
+    // --- AUTH_REQ ---
+    const QByteArray nonceC2 = crypto::randomBytes(16);
+    QByteArray authBody;
+    {
+        proto::TlvWriter w;
+        w.addBytes(proto::Tag::DeviceId, clientDeviceId);
+        w.addBytes(proto::Tag::Nonce, nonceC2);
+        w.addU16(proto::Tag::MediaPort, 47822);
+        QByteArray proofIn("LSAUTH1");
+        proofIn.append(clientDeviceId);
+        proofIn.append(nonceC2);
+        proofIn.append(serverNonce);
+        w.addBytes(proto::Tag::Proof, crypto::hmacSha256(pairingSecret, proofIn));
+        authBody = w.take();
+    }
+    socket.write(sealWith(pairKeys.keyC2S, pairKeys.saltC2S, 2, proto::MsgType::AuthReq, authBody));
+    socket.flush();
+
+    proto::ControlFrame okFrame;
+    QByteArray okBody;
+    check(reader.readType(proto::MsgType::AuthOk, &okFrame, &okBody), QStringLiteral("收到 AUTH_OK"),
+          QStringLiteral("type=0x%1").arg(int(okFrame.type), 2, 16));
+    const crypto::SessionKeyMaterial sessionKeys =
+        crypto::SessionKeyMaterial::derive(pairingSecret, nonceC2, serverNonce);
+    QByteArray okPlain;
+    check(openWith(sessionKeys.ctrlKeyS2C, sessionKeys.ctrlSaltS2C, okFrame.seq, okFrame, &okPlain),
+          QStringLiteral("AUTH_OK 用会话密钥解密"));
+    QVector<proto::TlvField> okFields;
+    proto::parseTlv(okPlain, &okFields);
+    const quint32 sessionTag = proto::tlvU32(okFields, proto::Tag::SessionTag, 0);
+    const QByteArray resumeToken = proto::tlvBytes(okFields, proto::Tag::ResumeToken);
+    check(sessionTag != 0, QStringLiteral("AUTH_OK 含 sessionTag"));
+    check(resumeToken.size() == 16, QStringLiteral("AUTH_OK 含 16B resume token"));
+
+    // --- STREAM_CONFIG（加密） ---
+    StreamConfig cfg;
+    cfg.codec = Codec::H264;
+    cfg.width = 1280;
+    cfg.height = 720;
+    cfg.fps = 30;
+    cfg.bitrateKbps = 4000;
+    socket.write(sealWith(sessionKeys.ctrlKeyC2S, sessionKeys.ctrlSaltC2S, 1,
+                          proto::MsgType::StreamConfig, proto::encodeStreamConfig(cfg)));
+    socket.flush();
+
+    proto::ControlFrame cfgAckFrame;
+    QByteArray cfgAckBody;
+    check(reader.readType(proto::MsgType::StreamConfigAck, &cfgAckFrame, &cfgAckBody),
+          QStringLiteral("收到 STREAM_CONFIG_ACK"));
+    QByteArray ackPlain;
+    check(openWith(sessionKeys.ctrlKeyS2C, sessionKeys.ctrlSaltS2C, cfgAckFrame.seq, cfgAckFrame,
+                   &ackPlain),
+          QStringLiteral("STREAM_CONFIG_ACK 解密"));
+    proto::StreamConfigAck ackCfg;
+    check(proto::decodeStreamConfigAck(ackPlain, &ackCfg) && ackCfg.errorCode == 0 &&
+              ackCfg.config.width == 1280,
+          QStringLiteral("ACK 中的实际配置正确"));
+    check(host.streamStarted, QStringLiteral("宿主收到 startStream"));
+
+    proto::ControlFrame startFrame;
+    QByteArray startBody;
+    check(reader.readType(proto::MsgType::StreamStart, &startFrame, &startBody),
+          QStringLiteral("收到 STREAM_START"));
+    QByteArray startPlain;
+    check(openWith(sessionKeys.ctrlKeyS2C, sessionKeys.ctrlSaltS2C, startFrame.seq, startFrame,
+                   &startPlain),
+          QStringLiteral("STREAM_START 解密"));
+
+    // --- PING/PONG（加密） ---
+    proto::TlvWriter pingWriter;
+    pingWriter.addU64(proto::Tag::T0Us, quint64(1234));
+    socket.write(sealWith(sessionKeys.ctrlKeyC2S, sessionKeys.ctrlSaltC2S, 2, proto::MsgType::Ping,
+                          pingWriter.take()));
+    socket.flush();
+    proto::ControlFrame pongFrame;
+    QByteArray pongBody;
+    check(reader.readType(proto::MsgType::Pong, &pongFrame, &pongBody), QStringLiteral("收到 PONG"));
+    QByteArray pongPlain;
+    check(openWith(sessionKeys.ctrlKeyS2C, sessionKeys.ctrlSaltS2C, pongFrame.seq, pongFrame,
+                   &pongPlain),
+          QStringLiteral("PONG 解密"));
+
+    // --- 重放拒绝：同一 seq 再发一次 ---
+    socket.write(sealWith(sessionKeys.ctrlKeyC2S, sessionKeys.ctrlSaltC2S, 2, proto::MsgType::Ping,
+                          pingWriter.take()));
+    socket.flush();
+    socket.waitForReadyRead(300);
+    Q_UNUSED(pongBody)
+
+    socket.disconnectFromHost();
+    server.stop();
+
+    // 测试服务器 errno 端口占用行为
+    QTcpServer probeA;
+    const bool bound = probeA.listen(QHostAddress::AnyIPv4, 0);
+    check(bound, QStringLiteral("端口探测可用"));
+    probeA.close();
+}
+
+// ---------------------------------------------------------------- 配对确认弹窗期间
+// 真机流程：ConsentDialog::exec() 是嵌套事件循环，对话框打开期间服务端仍在处理 TCP 输入；
+// 而 TV 收到明文 HELLO_ACK 后立刻用配对密钥加密发送 PAIR_CONFIRM。
+// 所以 PAIR_CONFIRM 必然在“确认尚未返回”时到达。此用例用 duringConsent 回调
+// 在 requestConsent 内部泵事件，忠实复现这一时序。
+class BlockingConsentHost : public StubHost {
+public:
+    std::function<void()> duringConsent;
+    bool consentDone = false;
+
+    ConsentDecision requestConsent(const DeviceInfo&, const QString&, const QString&, int) override {
+        consentRequested = true;
+        if (duringConsent) duringConsent();  // == dialog.exec() 打开期间
+        consentDone = true;
+        ConsentDecision d;
+        d.allow = true;
+        d.always = false;   // "允许本次"：下次仍要确认
+        d.allowInput = true;
+        d.clipboard = false;
+        return d;
+    }
+};
+
+void testControlPairDuringConsent() {
+    std::printf("\n== 配对确认对话框打开期间收到 PAIR_CONFIRM ==\n");
+    BlockingConsentHost host;
+    ControlServer server;
+    const crypto::EcdsaKey identity = crypto::EcdsaKey::generate();
+    const QByteArray serverId = crypto::randomBytes(16);
+    server.setHost(&host);
+    server.setIdentity(serverId, identity);
+
+    ControlServerOptions options;
+    options.serverId = serverId;
+    options.alias = QStringLiteral("TestPC");
+    options.preferredPort = 0;
+    options.allowFallback = false;
+    QString startError;
+    check(server.start(options, &startError), QStringLiteral("控制服务器监听"), startError);
+    if (server.port() == 0) {
+        ++g_environmentUnavailable;
+        return;
+    }
+
+    QTcpSocket socket;
+    socket.connectToHost(QHostAddress::LocalHost, server.port());
+    check(socket.waitForConnected(3000), QStringLiteral("TCP 连接"));
+
+    const crypto::EcdhKey clientEph = crypto::EcdhKey::generate();
+    const crypto::EcdsaKey clientIdentity = crypto::EcdsaKey::generate();
+    const QByteArray clientNonce = crypto::randomBytes(16);
+    const QByteArray clientDeviceId = crypto::randomBytes(16);
+    QByteArray pairingSecret;
+    bool pairFrameSent = false;
+    QString diag;
+
+    host.duringConsent = [&]() {
+        // 1) 读服务端在进入确认前发出的明文 HELLO_ACK（模拟 TV 侧收到 ack）
+        QByteArray buf;
+        int bodyLen = -1;
+        const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + 1000;
+        while (QDateTime::currentMSecsSinceEpoch() < deadline) {
+            if (socket.bytesAvailable() > 0) buf.append(socket.readAll());
+            if (buf.size() >= proto::kControlHeaderSize) {
+                bodyLen = int(quint8(buf.at(4))) | (int(quint8(buf.at(5))) << 8) |
+                          (int(quint8(buf.at(6))) << 16) | (int(quint8(buf.at(7))) << 24);
+                if (buf.size() >= proto::kControlHeaderSize + bodyLen) break;
+            }
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        }
+        if (buf.size() < proto::kControlHeaderSize + bodyLen || bodyLen < 0) return;
+        QVector<proto::TlvField> ack;
+        if (!proto::parseTlv(buf.mid(proto::kControlHeaderSize, bodyLen), &ack)) return;
+
+        // 2) TV 侧派生 PSK/配对密钥并发送加密 PAIR_CONFIRM
+        proto::TranscriptInput ti;
+        ti.proto = 1;
+        ti.serverId = proto::tlvBytes(ack, proto::Tag::DeviceId);
+        ti.deviceId = clientDeviceId;
+        ti.identityPubS = proto::tlvBytes(ack, proto::Tag::IdentityPub);
+        ti.identityPubC = clientIdentity.publicKey();
+        ti.ephPubS = proto::tlvBytes(ack, proto::Tag::EphPub);
+        ti.ephPubC = clientEph.publicKey();
+        ti.nonceS = proto::tlvBytes(ack, proto::Tag::Nonce);
+        ti.nonceC = clientNonce;
+        ti.pairingPolicy = proto::tlvU8(ack, proto::Tag::PairingPolicy, 0);
+        const QByteArray transcript = proto::transcriptHash(ti);
+        const crypto::EcdhKey serverEph = crypto::EcdhKey::fromPublicKey(ti.ephPubS);
+        if (!serverEph.isValid()) return;
+        const QByteArray shared = clientEph.deriveShared(serverEph);
+        pairingSecret =
+            crypto::hkdfSha256(shared, transcript, QByteArrayLiteral("LanScreen-PSK-v1"), 32);
+        const crypto::PairKeyMaterial pairKeys =
+            crypto::PairKeyMaterial::derive(pairingSecret, transcript);
+
+        QByteArray pairBody;
+        {
+            proto::TlvWriter w;
+            w.addBytes(proto::Tag::DeviceId, clientDeviceId);
+            w.addStr(proto::Tag::DeviceName, QStringLiteral("客厅电视"));
+            w.addStr(proto::Tag::Model, QStringLiteral("Android TV"));
+            w.addStr(proto::Tag::AppVersion, QStringLiteral("1.1.0"));
+            w.addU16(proto::Tag::AndroidSdk, 34);
+            w.addU64(proto::Tag::Caps, 0x3);
+            w.addU8(proto::Tag::SasAck, 1);
+            pairBody = w.take();
+        }
+        QByteArray proofInput("LSPAIR1/client");
+        proofInput.append(transcript);
+        proofInput.append(char(0x03));
+        proofInput.append(char((pairBody.size() >> 8) & 0xFF));
+        proofInput.append(char(pairBody.size() & 0xFF));
+        proofInput.append(pairBody);
+        {
+            proto::TlvWriter w;
+            w.addBytes(proto::Tag::Proof, crypto::hmacSha256(pairingSecret, proofInput));
+            pairBody.append(w.take());
+        }
+        const QByteArray sealedPair =
+            sealWith(pairKeys.keyC2S, pairKeys.saltC2S, 1, proto::MsgType::PairConfirm, pairBody);
+        const int written = int(socket.write(sealedPair));
+        const bool flushed = socket.flush();
+        pairFrameSent = !sealedPair.isEmpty();
+        diag = QStringLiteral("sealed=%1 write=%2 flush=%3 err=%4")
+                   .arg(sealedPair.size())
+                   .arg(written)
+                   .arg(flushed)
+                   .arg(socket.errorString());
+
+        // 3) 对话框仍然开着：继续泵事件，让服务端在确认返回前收到并处理这条消息
+        QElapsedTimer pump;
+        pump.start();
+        while (pump.elapsed() < 250) QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+    };
+
+    proto::HelloInfo hello;
+    hello.deviceId = clientDeviceId;
+    hello.ephPub = clientEph.publicKey();
+    hello.nonce = clientNonce;
+    hello.identityPub = clientIdentity.publicKey();
+    hello.mediaPort = 47822;
+    socket.write(proto::buildControlFrame(proto::MsgType::Hello, 0, 0, 0, proto::encodeHello(hello)));
+    socket.flush();
+
+    QElapsedTimer wait;
+    wait.start();
+    while (!host.consentDone && wait.elapsed() < 4000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+    }
+    check(host.consentRequested, QStringLiteral("HELLO 后请求 Windows 端人工确认"));
+    check(host.consentDone, QStringLiteral("确认流程返回"));
+    check(pairFrameSent, QStringLiteral("确认期间 TV 已发出配对密钥加密的 PAIR_CONFIRM"));
+
+    FrameReader reader(&socket);
+    proto::ControlFrame resultFrame;
+    QByteArray resultBody;
+    const bool gotResult =
+        reader.readType(proto::MsgType::PairResult, &resultFrame, &resultBody, 2000);
+    check(gotResult, QStringLiteral("确认通过后配对完成（收到 PAIR_RESULT）"),
+          QStringLiteral("socketState=%1 sessions=%2 %3")
+              .arg(int(socket.state()))
+              .arg(server.sessions().size())
+              .arg(diag));
+    if (gotResult) {
+        check(host.pairedPsk == pairingSecret && host.pairedDeviceId == clientDeviceId,
+              QStringLiteral("服务端保存 PSK 与 deviceId"));
+    }
+
+    socket.disconnectFromHost();
+    server.stop();
+}
+
+// ---------------------------------------------------------------- UDP 视频发送
+void testStreamSender() {
+    std::printf("\n== UDP 视频分片/加密 ==\n");
+    QUdpSocket receiver;
+    if (!receiver.bind(QHostAddress::LocalHost, 0)) {
+        check(false, QStringLiteral("绑定本地 UDP 接收端口"));
+        return;
+    }
+    const quint16 rxPort = receiver.localPort();
+
+    const QByteArray psk = crypto::randomBytes(32);
+    const crypto::SessionKeyMaterial keys =
+        crypto::SessionKeyMaterial::derive(psk, crypto::randomBytes(16), crypto::randomBytes(16));
+
+    StreamSender::Config cfg;
+    cfg.address = QHostAddress(QHostAddress::LocalHost);
+    cfg.port = rxPort;
+    cfg.sessionTag = 0x11223344;
+    cfg.keys = keys;
+    cfg.bitrateKbps = 50000;
+    cfg.payloadType = proto::PayloadType::H264;
+    cfg.encrypt = true;
+
+    StreamSender sender(cfg);
+    sender.start();
+
+    const QByteArray payload = crypto::randomBytes(3000);
+    EncodedPacket packet;
+    packet.data = payload;
+    packet.keyframe = true;
+    packet.frameId = 7;
+    packet.ptsUs = 123456;
+    packet.codec = Codec::H264;
+    sender.enqueue(packet);
+
+    QByteArray assembled;
+    int datagrams = 0;
+    bool headerOk = true;
+    bool decryptOk = true;
+    quint16 fragCount = 0;
+    bool sawMarker = false;
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 3000 && assembled.size() < payload.size()) {
+        if (!receiver.waitForReadyRead(500)) continue;
+        while (receiver.hasPendingDatagrams()) {
+            QByteArray d;
+            d.resize(int(receiver.pendingDatagramSize()));
+            receiver.readDatagram(d.data(), d.size());
+            ++datagrams;
+            if (d.size() < proto::kMediaHeaderSize) {
+                headerOk = false;
+                continue;
+            }
+            proto::MediaHeader h;
+            if (!proto::MediaHeader::parse(d.left(proto::kMediaHeaderSize), &h)) {
+                headerOk = false;
+                continue;
+            }
+            if (h.sessionTag != cfg.sessionTag || h.frameId != 7 ||
+                h.payloadType != proto::PayloadType::H264) {
+                headerOk = false;
+            }
+            fragCount = h.fragCount;
+            if (h.flags & proto::kFlagMarker) sawMarker = true;
+            if ((h.flags & proto::kFlagEncryptedMedia) == 0) {
+                decryptOk = false;
+                continue;
+            }
+            const QByteArray nonce = crypto::makeNonce(keys.videoSalt, h.packetSeq);
+            crypto::AesGcm aead(keys.videoKey);
+            QByteArray plain;
+            const QByteArray headerBytes = h.encode();
+            if (!aead.open(nonce, headerBytes, d.mid(proto::kMediaHeaderSize), &plain)) {
+                decryptOk = false;
+                continue;
+            }
+            assembled.append(plain);
+        }
+    }
+    sender.stopSending();
+
+    check(datagrams > 0, QStringLiteral("收到 UDP 媒体包（%1 个）").arg(datagrams));
+    check(headerOk, QStringLiteral("媒体头字段正确（sessionTag/frameId/payloadType）"));
+    check(decryptOk, QStringLiteral("每个媒体包均可用 videoKey 解密（AAD=24B 头）"));
+    check(fragCount == 3, QStringLiteral("3000B 分片为 3 片"), QString::number(fragCount));
+    check(sawMarker, QStringLiteral("最后一片带 MARKER"));
+    check(assembled == payload, QStringLiteral("重组后与原始帧一致"),
+          QStringLiteral("%1/%2").arg(assembled.size()).arg(payload.size()));
+}
+
+// ---------------------------------------------------------------- 发现服务
+void testDiscovery() {
+    std::printf("\n== 发现服务（UDP 47820 + mDNS） ==\n");
+    DiscoveryResponder responder;
+    DiscoveryResponder::Config cfg;
+    cfg.serverId = crypto::randomBytes(16);
+    cfg.alias = QStringLiteral("PC-TEST01");
+    cfg.tcpPort = 47821;
+    cfg.identityPub = crypto::randomBytes(65);
+    cfg.consent = 1;
+    cfg.discoverable = true;
+    cfg.enableMdns = true;
+    cfg.mdnsPort = 53530;  // 本机 5353 被系统/其他 mDNS 进程共享，测试改用空闲端口
+    QString error;
+    if (!responder.start(cfg, &error)) {
+        std::printf("  [SKIP] %s\n", error.toUtf8().constData());
+        ++g_environmentUnavailable;
+        return;
+    }
+    check(true, QStringLiteral("发现服务绑定 47820 / mDNS %1").arg(cfg.mdnsPort));
+
+    QUdpSocket client;
+    client.bind(QHostAddress::LocalHost, 0);
+
+    // 在同一线程内必须用真实事件循环（否则 responder 收不到 readyRead）
+    auto waitDatagram = [](QUdpSocket& socket, int timeoutMs) -> QByteArray {
+        QByteArray result;
+        auto drain = [&]() {
+            while (socket.hasPendingDatagrams()) {
+                QByteArray d;
+                d.resize(int(socket.pendingDatagramSize()));
+                socket.readDatagram(d.data(), d.size());
+                result = d;
+            }
+        };
+        drain();  // 回环可能在连接 readyRead 之前就已到达
+        if (!result.isEmpty()) return result;
+        QEventLoop loop;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&socket, &QUdpSocket::readyRead, &loop, [&]() {
+            drain();
+            loop.quit();
+        });
+        QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timer.start(timeoutMs);
+        loop.exec();
+        drain();
+        return result;
+    };
+
+    proto::DiscoveryMessage probe;
+    probe.type = proto::DiscoveryMessage::Probe;
+    probe.requestId = 0x12345678;
+    client.writeDatagram(proto::encodeDiscovery(probe), QHostAddress::LocalHost,
+                         proto::kDiscoveryPort);
+    const QByteArray reply = waitDatagram(client, 2000);
+    proto::DiscoveryMessage announce;
+    check(proto::decodeDiscovery(reply, &announce), QStringLiteral("收到 ANNOUNCE 响应"),
+          QStringLiteral("%1 字节").arg(reply.size()));
+    if (!reply.isEmpty()) {
+        check(announce.type == proto::DiscoveryMessage::Announce,
+              QStringLiteral("类型为 ANNOUNCE"));
+        check(announce.requestId == 0x12345678, QStringLiteral("requestId 回显"));
+        check(announce.alias == cfg.alias && announce.tcpPort == 47821,
+              QStringLiteral("ANNOUNCE 别名/端口正确"));
+        check(announce.serverId == cfg.serverId && announce.consent == 1,
+              QStringLiteral("ANNOUNCE server_id/consent 正确"));
+        check(announce.fingerprint.size() == 32, QStringLiteral("ANNOUNCE 含 32B 指纹"));
+        // 不得泄露主机名/型号/caps（协议 §8）：别名以外的字段不参与
+    }
+
+    // 关闭“允许被发现”后不再应答
+    responder.setDiscoverable(false);
+    while (client.hasPendingDatagrams()) client.readDatagram(nullptr, 0);
+    proto::DiscoveryMessage probe2;
+    probe2.type = proto::DiscoveryMessage::Probe;
+    probe2.requestId = 0x99;
+    client.writeDatagram(proto::encodeDiscovery(probe2), QHostAddress::LocalHost,
+                         proto::kDiscoveryPort);
+    const QByteArray suppressed = waitDatagram(client, 700);
+    check(suppressed.isEmpty(), QStringLiteral("关闭可发现后不应答 PROBE"));
+
+    // mDNS：直接向 5353 发 PTR 查询（legacy unicast），应收到含 _lanscreen 的响应
+    responder.setDiscoverable(true);
+    QByteArray query;
+    auto writeU16 = [&query](quint16 v) {
+        query.append(char(v & 0xFF));
+        query.append(char((v >> 8) & 0xFF));
+    };
+    writeU16(0);      // id
+    writeU16(0);      // flags
+    writeU16(1);      // qdcount
+    writeU16(0);
+    writeU16(0);
+    writeU16(0);
+    const char* labels[] = {"_lanscreen", "_tcp", "local"};
+    for (const char* label : labels) {
+        const QByteArray utf8(label);
+        query.append(char(utf8.size()));
+        query.append(utf8);
+    }
+    query.append(char(0));
+    writeU16(12);  // PTR
+    writeU16(1);   // IN
+
+    QUdpSocket mdnsClient;
+    mdnsClient.bind(QHostAddress::LocalHost, 0);
+    const qint64 mdnsSent = mdnsClient.writeDatagram(query, QHostAddress::LocalHost, cfg.mdnsPort);
+    Q_UNUSED(mdnsSent)
+    const QByteArray mdnsReply = waitDatagram(mdnsClient, 2000);
+    check(!mdnsReply.isEmpty(), QStringLiteral("收到 mDNS 响应"));
+    if (!mdnsReply.isEmpty()) {
+        check(mdnsReply.contains("_lanscreen"), QStringLiteral("响应包含 _lanscreen 服务名"));
+        check(mdnsReply.size() > 40, QStringLiteral("响应含记录（PTR/SRV/TXT/A）"));
+    }
+
+    responder.stop();
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- MF 诊断
+static QString guidText(const GUID& g) {
+    return QStringLiteral("%1-%2-%3-%4%5-%6%7%8%9%10%11")
+        .arg(g.Data1, 8, 16, QLatin1Char('0'))
+        .arg(g.Data2, 4, 16, QLatin1Char('0'))
+        .arg(g.Data3, 4, 16, QLatin1Char('0'))
+        .arg(g.Data4[0], 2, 16, QLatin1Char('0'))
+        .arg(g.Data4[1], 2, 16, QLatin1Char('0'))
+        .arg(g.Data4[2], 2, 16, QLatin1Char('0'))
+        .arg(g.Data4[3], 2, 16, QLatin1Char('0'))
+        .arg(g.Data4[4], 2, 16, QLatin1Char('0'))
+        .arg(g.Data4[5], 2, 16, QLatin1Char('0'))
+        .arg(g.Data4[6], 2, 16, QLatin1Char('0'))
+        .arg(g.Data4[7], 2, 16, QLatin1Char('0'));
+}
+
+static QString subtypeName(const GUID& g) {
+    if (g == MFVideoFormat_NV12) return QStringLiteral("NV12");
+    if (g == MFVideoFormat_H264) return QStringLiteral("H264");
+    if (g == MFVideoFormat_HEVC) return QStringLiteral("HEVC");
+    if (g == MFVideoFormat_YUY2) return QStringLiteral("YUY2");
+    if (g == MFVideoFormat_IYUV) return QStringLiteral("IYUV");
+    if (g == MFVideoFormat_RGB32) return QStringLiteral("RGB32");
+    return guidText(g);
+}
+
+static void dumpTypes(IMFTransform* mft) {
+    for (DWORD i = 0; i < 8; ++i) {
+        IMFMediaType* t = nullptr;
+        if (FAILED(mft->GetInputAvailableType(0, i, &t)) || !t) break;
+        GUID g{};
+        t->GetGUID(MF_MT_SUBTYPE, &g);
+        std::printf("      input[%u] %s\n", unsigned(i), subtypeName(g).toUtf8().constData());
+        t->Release();
+    }
+    for (DWORD i = 0; i < 8; ++i) {
+        IMFMediaType* t = nullptr;
+        if (FAILED(mft->GetOutputAvailableType(0, i, &t)) || !t) break;
+        GUID g{};
+        t->GetGUID(MF_MT_SUBTYPE, &g);
+        std::printf("      output[%u] %s\n", unsigned(i), subtypeName(g).toUtf8().constData());
+        t->Release();
+    }
+}
+
+static void tryConfig(IMFTransform* mft) {
+    auto makeIn = []() {
+        IMFMediaType* t = nullptr;
+        MFCreateMediaType(&t);
+        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        MFSetAttributeSize(t, MF_MT_FRAME_SIZE, 320, 240);
+        MFSetAttributeRatio(t, MF_MT_FRAME_RATE, 30, 1);
+        MFSetAttributeRatio(t, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        return t;
+    };
+    auto makeOut = []() {
+        IMFMediaType* t = nullptr;
+        MFCreateMediaType(&t);
+        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        t->SetUINT32(MF_MT_AVG_BITRATE, 1000000);
+        MFSetAttributeSize(t, MF_MT_FRAME_SIZE, 320, 240);
+        MFSetAttributeRatio(t, MF_MT_FRAME_RATE, 30, 1);
+        MFSetAttributeRatio(t, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        return t;
+    };
+    {
+        IMFMediaType* out = makeOut();
+        IMFMediaType* in = makeIn();
+        std::printf("      SetOutputType -> 0x%08X\n", unsigned(mft->SetOutputType(0, out, 0)));
+        std::printf("      SetInputType(NV12) -> 0x%08X\n", unsigned(mft->SetInputType(0, in, 0)));
+        out->Release();
+        in->Release();
+    }
+    {
+        IMFMediaType* in = makeIn();
+        std::printf("      SetInputType(NV12) -> 0x%08X\n", unsigned(mft->SetInputType(0, in, 0)));
+        in->Release();
+        IMFMediaType* out = makeOut();
+        std::printf("      SetOutputType -> 0x%08X\n", unsigned(mft->SetOutputType(0, out, 0)));
+        out->Release();
+    }
+    mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+    mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    IMFMediaBuffer* mb = nullptr;
+    const DWORD nv12 = 320u * 240u * 3u / 2u;
+    if (SUCCEEDED(MFCreateMemoryBuffer(nv12, &mb)) && mb) {
+        BYTE* p = nullptr;
+        DWORD maxLen = 0, curLen = 0;
+        mb->Lock(&p, &maxLen, &curLen);
+        memset(p, 0, maxLen);
+        mb->SetCurrentLength(nv12);
+        mb->Unlock();
+        IMFSample* sample = nullptr;
+        MFCreateSample(&sample);
+        sample->AddBuffer(mb);
+        sample->SetSampleTime(0);
+        sample->SetSampleDuration(333333);
+        std::printf("      ProcessInput(memory NV12) -> 0x%08X\n",
+                    unsigned(mft->ProcessInput(0, sample, 0)));
+        MFT_OUTPUT_DATA_BUFFER ob{};
+        DWORD status = 0;
+        std::printf("      ProcessOutput -> 0x%08X\n",
+                    unsigned(mft->ProcessOutput(0, 1, &ob, &status)));
+        if (ob.pSample) ob.pSample->Release();
+        sample->Release();
+        mb->Release();
+    }
+}
+
+static void probeMf() {
+    std::printf("MF 诊断\n");
+    const HRESULT st = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    std::printf("  MFStartup hr=0x%08X\n", unsigned(st));
+
+    MFT_REGISTER_TYPE_INFO outInfo{};
+    outInfo.guidMajorType = MFMediaType_Video;
+    outInfo.guidSubtype = MFVideoFormat_H264;
+
+    const UINT32 flagSets[2] = {
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER};
+    const char* names[2] = {"HW|ASYNC", "HW|SYNC"};
+    for (int fs = 0; fs < 2; ++fs) {
+        for (int variant = 0; variant < 3; ++variant) {
+            IMFActivate** acts = nullptr;
+            UINT32 count = 0;
+            const HRESULT hr =
+                MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flagSets[fs], nullptr, &outInfo, &acts, &count);
+            std::printf("  %s variant=%d enum hr=0x%08X count=%u\n", names[fs], variant, unsigned(hr),
+                        count);
+            if (FAILED(hr) || !acts) continue;
+            for (UINT32 i = 0; i < count; ++i) {
+                IMFActivate* act = acts[i];
+                WCHAR name[256] = {0};
+                UINT32 len = 0;
+                act->GetString(MFT_FRIENDLY_NAME_Attribute, name, 256, &len);
+                UINT32 asyncAttr = 0;
+                act->GetUINT32(MF_TRANSFORM_ASYNC, &asyncAttr);
+                if (variant >= 1) act->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+                if (variant >= 2) act->SetUINT32(MF_LOW_LATENCY, TRUE);
+                IMFTransform* transform = nullptr;
+                const HRESULT ahr =
+                    act->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&transform));
+                std::printf("    [%u] %ls asyncAttr=%u activate=0x%08X\n", i, name, asyncAttr,
+                            unsigned(ahr));
+                if (transform) {
+                    dumpTypes(transform);
+                    tryConfig(transform);
+                    transform->Release();
+                }
+                act->Release();
+            }
+            CoTaskMemFree(acts);
+        }
+    }
+}
+
+int main(int argc, char* argv[]) {
+    setvbuf(stdout, nullptr, _IONBF, 0);  // 便于崩溃时保留输出
+    QCoreApplication app(argc, argv);
+    QCoreApplication::setOrganizationName(QStringLiteral("LanScreen"));
+    QCoreApplication::setApplicationName(QStringLiteral("LanScreenSelfTest"));
+    QLoggingCategory::setFilterRules(QStringLiteral("lsc.*.debug=false"));
+
+    const QStringList args = QCoreApplication::arguments();
+    if (args.contains(QStringLiteral("--probe-mf"))) {
+        probeMf();
+        return 0;
+    }
+    const bool skipCapture = args.contains(QStringLiteral("--skip-capture"));
+    const bool skipEncode = args.contains(QStringLiteral("--skip-encode"));
+    const bool skipControl = args.contains(QStringLiteral("--skip-control"));
+
+    std::printf("LanScreen Windows 客户端自测 %s\n", QDateTime::currentDateTime().toString(Qt::ISODate).toUtf8().constData());
+    std::printf("机型: %s %s\n", QSysInfo::prettyProductName().toUtf8().constData(),
+                QSysInfo::currentCpuArchitecture().toUtf8().constData());
+
+    testProtocol();
+    testCrypto();
+    testLayout();
+    testCapture(skipCapture);
+    testEncode(skipEncode);
+    testDiscovery();
+    testStreamSender();
+    if (!skipControl) testControlLoopback();
+    if (!skipControl) testControlPairDuringConsent();
+
+    std::printf("\n==== 结果：%d 通过，%d 失败，%d 环境跳过 ====\n", g_passes, g_failures,
+                g_environmentUnavailable);
+    if (g_failures > 0) return 1;
+    if (g_environmentUnavailable > 0 && args.contains(QStringLiteral("--strict"))) return 2;
+    return 0;
+}

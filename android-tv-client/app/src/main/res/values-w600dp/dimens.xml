@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Medium 桶（600–839dp，规范 §4.2/§5.3）：只含通用键，禁止 tv_*（门禁 G13b） -->
+<resources>
+    <dimen name="page_margin_h">32dp</dimen>
+    <dimen name="page_margin_v">32dp</dimen>
+    <dimen name="content_top">20dp</dimen>
+    <dimen name="section_gap">24dp</dimen>
+    <dimen name="card_gap">12dp</dimen>
+    <dimen name="row_height">76dp</dimen>
+    <dimen name="button_h">50dp</dimen>
+    <dimen name="rail_width">200dp</dimen>
+    <dimen name="rail_row_h">48dp</dimen>
+    <dimen name="rail_indent">16dp</dimen>
+    <dimen name="font_page_title">32sp</dimen>
+    <dimen name="font_section">22sp</dimen>
+    <dimen name="font_body">17sp</dimen>
+    <dimen name="font_caption">13sp</dimen>
+    <dimen name="font_button">17sp</dimen>
+    <dimen name="font_pill">13sp</dimen>
+    <dimen name="font_stat">13sp</dimen>
+    <dimen name="font_fingerprint">15sp</dimen>
+</resources>

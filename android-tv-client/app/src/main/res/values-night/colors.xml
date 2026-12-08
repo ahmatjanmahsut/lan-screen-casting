@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LanScreen 语义色令牌（深色）—— 与 values/colors.xml 同名同序 19 键（门禁 G6）。
+     TV 强制深色：入口 Application 以 MODE_NIGHT_YES 固定本套（门禁 G14）。 -->
+<resources>
+    <color name="bg_base">#000000</color>
+    <color name="bg_elevated">#1C1C1E</color>
+    <color name="bg_elevated_2">#2C2C2E</color>
+    <color name="bg_glass">#B81C1C1E</color>
+    <color name="bg_glass_solid">#141416</color>
+    <color name="text_primary">#FFFFFF</color>
+    <color name="text_secondary">#98989F</color>
+    <color name="text_tertiary">#8E8E93</color>
+    <color name="separator">#A6545458</color>
+    <color name="outline">#14FFFFFF</color>
+    <color name="accent">#0E74E0</color>
+    <color name="accent_pressed">#0A57AE</color>
+    <color name="accent_text">#64B5FF</color>
+    <color name="focus_ring">#64B5FF</color>
+    <color name="ok">#30D158</color>
+    <color name="warn">#FF9F0A</color>
+    <color name="error">#FF6961</color>
+    <color name="scrim">#99000000</color>
+    <color name="shadow">#99000000</color>
+</resources>

@@ -1,0 +1,803 @@
+#include "SessionOrchestrator.h"
+
+#include "encode/EncoderWorker.h"
+#include "encode/MfEncoder.h"
+#include "net/ControlServer.h"
+#include "net/DiscoveryResponder.h"
+#include "net/FeedbackReceiver.h"
+#include "net/StreamSender.h"
+
+#include <QDateTime>
+#include <QDebug>
+#include <QLoggingCategory>
+#include <QMutexLocker>
+
+#include <algorithm>
+
+Q_LOGGING_CATEGORY(lcOrchestrator, "lsc.core.orchestrator")
+
+namespace lsc {
+namespace {
+StreamConfig clampConfig(const StreamConfig& in, quint32 maxBitrateKbps) {
+    StreamConfig c = in;
+    c.width = quint16(std::clamp<int>((int(c.width) & ~1), 640, 2560));
+    c.height = quint16(std::clamp<int>((int(c.height) & ~1), 360, 1440));
+    c.fps = quint8(std::clamp<int>(int(c.fps), 24, 60));
+    c.bitrateKbps = std::clamp<quint32>(c.bitrateKbps, 1000, maxBitrateKbps);
+    c.gopMs = quint16(std::clamp<int>(int(c.gopMs), 500, 5000));
+    // 1080p 以上不允许 60fps 之外的组合问题由编码器校验；这里只做数值钳制
+    if (c.codec == Codec::Auto) c.codec = Codec::H264;
+    return c;
+}
+
+proto::PayloadType payloadFor(Codec codec) {
+    return codec == Codec::H265 ? proto::PayloadType::H265 : proto::PayloadType::H264;
+}
+}  // namespace
+
+struct SessionOrchestrator::Group {
+    QString key;
+    QString captureKey;
+    QString targetId;
+    QString monitorPath;
+    quint32 displayId = 0;
+    StreamConfig config;
+    EncoderWorker* encoder = nullptr;
+    QHash<quint32, StreamSender*> senders;
+    QVector<ControlSession*> members;
+    QByteArray lastConfig;
+    quint32 baseBitrate = 16000;
+    mutable QMutex mutex;
+};
+
+SessionOrchestrator::SessionOrchestrator(DeviceRegistry* registry, TrustStore* trust,
+                                         QObject* parent)
+    : QObject(parent), m_registry(registry), m_trust(trust) {}
+
+SessionOrchestrator::~SessionOrchestrator() { shutdown(); }
+
+bool SessionOrchestrator::init(const QString& layoutPath, QString* error) {
+    if (m_initialized) return true;
+    m_capture = std::make_unique<CaptureEngine>(this);
+    m_encoderManager = std::make_unique<EncoderManager>(this);
+    m_layout = std::make_unique<LayoutModel>(this);
+    m_supervisor = std::make_unique<SourceSupervisor>(m_layout.get(), this);
+    m_targets = std::make_unique<ScreenTargetManager>(m_capture.get(), m_layout.get(), this);
+    m_feedback = std::make_unique<FeedbackReceiver>(this);
+
+    QString layoutError;
+    if (!m_layout->load(layoutPath, &layoutError)) {
+        qCWarning(lcOrchestrator) << "layout.json 读取失败:" << layoutError;
+    }
+    m_layout->save(nullptr);
+
+    m_capture->setFrameSink([this](const CapturedFrame& frame) { routeFrame(frame); });
+    connect(m_capture.get(), &CaptureEngine::monitorStateChanged, this,
+            [this](const QString& monitorPath, SourceState state, const QString& reason) {
+                m_supervisor->onCaptureState(monitorPath, state, reason);
+            });
+    connect(m_capture.get(), &CaptureEngine::captureError, this,
+            [this](const QString& monitorPath, quint16 code, const QString& text) {
+                emit logMessage(QStringLiteral("%1 采集错误 0x%2: %3")
+                                    .arg(monitorPath)
+                                    .arg(code, 0, 16)
+                                    .arg(text));
+            });
+    connect(m_capture.get(), &CaptureEngine::topologyChanged, this,
+            [this](const QVector<MonitorInfo>& monitors) {
+                m_supervisor->onDisplayTopologyChanged(monitors);
+                for (const ScreenTarget& t : m_layout->targets()) {
+                    if (m_control) m_control->broadcastLayoutUpdate(t);
+                }
+            });
+    connect(m_supervisor.get(), &SourceSupervisor::sourceStateChanged, this,
+            [this](const QString& targetId, SourceState state, const QString& reason) {
+                if (const ScreenTarget* t = m_layout->find(targetId)) {
+                    if (m_control) m_control->broadcastLayoutUpdate(*t);
+                }
+                emit sourceStateChanged(targetId, state, reason);
+            });
+
+    QString feedbackError;
+    if (!m_feedback->startReceiver(proto::kFeedbackPort, &feedbackError)) {
+        qCWarning(lcOrchestrator) << feedbackError;
+        emit logMessage(feedbackError + QStringLiteral("（NACK 将回退 TCP，视频仍可发送）"));
+    } else {
+        connect(m_feedback.get(), &FeedbackReceiver::nackReceived, this,
+                [this](quint32 sessionTag, quint32 frameId, const QByteArray& bitmap) {
+                    QMutexLocker lock(&m_groupsMutex);
+                    for (Group* g : m_groups) {
+                        auto it = g->senders.find(sessionTag);
+                        if (it != g->senders.end()) {
+                            it.value()->onNack(frameId, bitmap);
+                            return;
+                        }
+                    }
+                });
+        connect(m_feedback.get(), &FeedbackReceiver::keyframeRequested, this,
+                [this](quint32 sessionTag, quint8 reason) {
+                    Q_UNUSED(reason)
+                    QMutexLocker lock(&m_groupsMutex);
+                    for (Group* g : m_groups) {
+                        if (g->senders.contains(sessionTag)) {
+                            g->encoder->requestKeyframe();
+                            return;
+                        }
+                    }
+                });
+    }
+
+    m_initialized = true;
+    qCInfo(lcOrchestrator) << "编排器初始化完成，显示器数:" << m_capture->monitors().size();
+    return true;
+}
+
+void SessionOrchestrator::shutdown() {
+    if (!m_initialized) return;
+    QVector<Group*> groups;
+    {
+        QMutexLocker lock(&m_groupsMutex);
+        groups = m_groups.values();
+    }
+    for (Group* g : groups) destroyGroup(g);
+    {
+        QMutexLocker lock(&m_groupsMutex);
+        m_groups.clear();
+        m_groupsByCaptureKey.clear();
+    }
+    if (m_feedback) m_feedback->stopReceiver();
+    if (m_discovery) m_discovery->stop();
+    if (m_control) m_control->stop();
+    if (m_capture) m_capture->stopAll();
+    m_initialized = false;
+}
+
+bool SessionOrchestrator::startNetwork(const QString& alias, bool discoverable, QString* error) {
+    crypto::EcdsaKey identity = crypto::EcdsaKey::fromPrivateBlob(m_trust->identityPrivateBlob());
+    if (!identity.isValid()) {
+        identity = crypto::EcdsaKey::generate();
+        if (!identity.isValid()) {
+            if (error) *error = QStringLiteral("身份密钥生成失败");
+            return false;
+        }
+        m_trust->setIdentityPrivateBlob(identity.privateBlob());
+    }
+    QByteArray serverId = m_trust->serverId();
+    if (serverId.size() != 16) {
+        serverId = crypto::randomBytes(16);
+        m_trust->setServerId(serverId);
+    }
+
+    m_control = std::make_unique<ControlServer>(this);
+    m_control->setHost(this);
+    m_control->setIdentity(serverId, identity);
+    connect(m_control.get(), &ControlServer::logMessage, this,
+            [this](const QString& text) { emit logMessage(text); });
+    connect(m_control.get(), &ControlServer::peerBanned, this, [this](const QString& ip, int s) {
+        emit logMessage(QStringLiteral("%1 认证失败过多，封禁 %2 秒").arg(ip).arg(s));
+    });
+    connect(m_control.get(), &ControlServer::sessionAuthenticated, this, [this](ControlSession* s) {
+        emit sessionStateChanged(s->sessionId(), SessionState::Authenticated, s->deviceName());
+    });
+
+    ControlServerOptions options;
+    options.serverId = serverId;
+    options.alias = alias;
+    if (!m_control->start(options, error)) return false;
+
+    m_discovery = std::make_unique<DiscoveryResponder>(this);
+    DiscoveryResponder::Config cfg;
+    cfg.serverId = serverId;
+    cfg.alias = alias;
+    cfg.tcpPort = m_control->port();
+    cfg.identityPub = identity.publicKey();
+    cfg.consent = 1;
+    cfg.discoverable = discoverable;
+    cfg.enableMdns = true;
+    QString discoveryError;
+    if (!m_discovery->start(cfg, &discoveryError)) {
+        // 架构 §8：47820 被占则 UI 报错并提示；控制端口仍保留，
+        // 用户可用手动 IP 连接（发现关闭不等于服务不可用）。
+        if (error) *error = discoveryError;
+        m_discovery.reset();
+        return false;
+    }
+    connect(m_discovery.get(), &DiscoveryResponder::probeReceived, this,
+            [](const QHostAddress& from, quint32 requestId) {
+                qCDebug(lcOrchestrator) << "发现探测" << from << requestId;
+            });
+    qCInfo(lcOrchestrator) << "网络已启动 控制端口" << m_control->port() << "别名" << alias;
+    return true;
+}
+
+void SessionOrchestrator::setDiscoverable(bool on) {
+    if (m_discovery) m_discovery->setDiscoverable(on);
+}
+
+bool SessionOrchestrator::isDiscoverable() const {
+    return m_discovery && m_discovery->isDiscoverable();
+}
+
+void SessionOrchestrator::setInputPaused(bool paused) {
+    m_inputPaused = paused;
+    bool anyStreaming = false;
+    QString deviceName;
+    if (m_control) {
+        for (ControlSession* s : m_control->sessions()) {
+            s->setInputPaused(paused);
+            if (s->isStreaming()) {
+                anyStreaming = true;
+                deviceName = s->deviceName();
+            }
+        }
+    }
+    emit inputIndicatorChanged(!paused && anyStreaming, deviceName);
+}
+
+// ---------------------------------------------------------------- IControlHost
+bool SessionOrchestrator::lookupDevice(const QByteArray& deviceId, bool* blocked, bool* autoAllow,
+                                      QString* name, QByteArray* identityPub) {
+    const QString id = QString::fromLatin1(deviceId.toHex());
+    const DeviceRecord* rec = m_registry ? m_registry->find(id) : nullptr;
+    if (!rec) {
+        if (blocked) *blocked = false;
+        if (autoAllow) *autoAllow = false;
+        if (name) *name = QString();
+        if (identityPub) *identityPub = QByteArray();
+        return false;
+    }
+    if (blocked) *blocked = rec->blocked();
+    if (autoAllow) *autoAllow = rec->autoAllow;
+    if (name) *name = rec->name;
+    if (identityPub) *identityPub = rec->identityPub();
+    return true;
+}
+
+QByteArray SessionOrchestrator::storedPsk(const QByteArray& deviceId) {
+    if (!m_trust) return {};
+    return m_trust->psk(QString::fromLatin1(deviceId.toHex()));
+}
+
+bool SessionOrchestrator::storePairing(const DeviceInfo& device, const QByteArray& psk,
+                                       const ConsentDecision& consent) {
+    if (!m_registry || !m_trust) return false;
+    m_registry->upsert(device, true, consent.always);
+    const bool ok = m_trust->setPsk(device.id, psk);
+    emit devicesChanged();
+    return ok;
+}
+
+ConsentDecision SessionOrchestrator::requestConsent(const DeviceInfo& device,
+                                                    const QString& pcFingerprint,
+                                                    const QString& sixDigitCode, int timeoutMs) {
+    if (!m_consentGate) {
+        qCWarning(lcOrchestrator) << "没有 UI 确认门，拒绝未知设备";
+        return ConsentDecision{};
+    }
+    return m_consentGate->request(device, pcFingerprint, sixDigitCode, timeoutMs);
+}
+
+void SessionOrchestrator::onSessionAuthenticated(ControlSession* session) {
+    if (!session) return;
+    if (m_registry) m_registry->touch(session->deviceIdHex(), session->peerAddress().toString());
+    // 预绑定 Target：同一设备复用上次的布局
+    if (session->layoutTarget().isEmpty()) {
+        if (ScreenTarget* t = m_layout->findByDevice(session->deviceIdHex())) {
+            session->setLayoutTarget(t->id);
+            session->sendLayoutUpdate(*t);
+        }
+    }
+    emit sessionStateChanged(session->sessionId(), SessionState::Authenticated,
+                             session->deviceName());
+}
+
+void SessionOrchestrator::onSessionClosed(ControlSession* session) {
+    if (!session) return;
+    detachSession(session);
+    m_sessionConfig.remove(session->sessionId());
+    m_sessionBitrate.remove(session->sessionId());
+    m_lastQosMs.remove(session->sessionId());
+    emit sessionStateChanged(session->sessionId(), SessionState::Closed, QString());
+}
+
+void SessionOrchestrator::onSessionHeartbeat(ControlSession* session, int level) {
+    Group* group = groupOfSession(session ? session->sessionId() : 0);
+    if (!group) return;
+    const quint32 cfgBitrate = m_sessionConfig.value(session->sessionId()).bitrateKbps;
+    const quint32 reduced = level >= 2 ? std::max<quint32>(1000, cfgBitrate / 2)
+                                       : std::max<quint32>(1000, quint32(cfgBitrate * 0.8));
+    {
+        QMutexLocker lock(&group->mutex);
+        for (StreamSender* s : group->senders) s->updateBitrate(reduced);
+    }
+    group->encoder->setBitrate(reduced);
+    emit sessionStateChanged(session->sessionId(),
+                             level >= 2 ? SessionState::Suspended : SessionState::Degraded,
+                             level >= 2 ? QStringLiteral("心跳 10s 未达") : QStringLiteral("心跳 6s 未达"));
+}
+
+StreamConfig SessionOrchestrator::applyStreamConfig(ControlSession* session,
+                                                    const StreamConfig& requested,
+                                                    quint16* errorCode, QString* errorText) {
+    StreamConfig actual = clampConfig(requested, maxBitrateKbps());
+    if (errorCode) *errorCode = 0;
+    if (session) m_sessionConfig.insert(session->sessionId(), actual);
+    if (errorText) errorText->clear();
+    qCInfo(lcOrchestrator) << "流配置 session" << (session ? session->sessionId() : 0)
+                           << actual.width << "x" << actual.height << "@" << actual.fps
+                           << actual.bitrateKbps << "kbps" << toString(actual.codec);
+    return actual;
+}
+
+ScreenTarget SessionOrchestrator::ensureTargetForSession(ControlSession* session,
+                                                         const StreamConfig& config) {
+    if (!session) return ScreenTarget{};
+    const QString existing = session->layoutTarget();
+    if (!existing.isEmpty()) {
+        if (ScreenTarget* t = m_layout->findMutable(existing)) {
+            m_layout->setConfig(existing, config);
+            return *t;
+        }
+    }
+    if (ScreenTarget* t = m_layout->findByDevice(session->deviceIdHex())) {
+        m_layout->setConfig(t->id, config);
+        session->setLayoutTarget(t->id);
+        return *t;
+    }
+
+    // 新建：默认镜像主屏
+    const QVector<MonitorInfo> monitors = CaptureEngine::enumerateMonitors();
+    if (monitors.isEmpty()) return ScreenTarget{};
+    MonitorInfo primary = monitors.first();
+    for (const MonitorInfo& m : monitors) {
+        if (m.primary) {
+            primary = m;
+            break;
+        }
+    }
+    DeviceInfo device;
+    device.id = session->deviceIdHex();
+    device.name = session->deviceName();
+    const QString targetId = m_layout->addTarget(device, primary, config);
+    session->setLayoutTarget(targetId);
+    if (const ScreenTarget* t = m_layout->find(targetId)) return *t;
+    return ScreenTarget{};
+}
+
+bool SessionOrchestrator::startStream(ControlSession* session, quint16* errorCode,
+                                      QString* errorText) {
+    if (!session) return false;
+    auto fail = [&](quint16 code, const QString& text) {
+        if (errorCode) *errorCode = code;
+        if (errorText) *errorText = text;
+        return false;
+    };
+
+    const StreamConfig config = m_sessionConfig.value(session->sessionId(), session->config());
+    ScreenTarget target = ensureTargetForSession(session, config);
+    if (target.id.isEmpty()) return fail(proto::ErrCaptureFailed, QStringLiteral("没有可用显示器"));
+
+    DxgiDisplaySource::Config captureCfg;
+    QString resolveError;
+    if (!m_targets->resolveCaptureConfig(target, &captureCfg, &resolveError)) {
+        return fail(proto::ErrSourceLost, resolveError);
+    }
+
+    // 容量准入（已知容量时）
+    {
+        QMutexLocker lock(&m_groupsMutex);
+        if (m_capacity.maxSessions > 0 && !m_groups.contains(LayoutModel::groupKey(target)) &&
+            m_groups.size() >= m_capacity.maxSessions) {
+            return fail(proto::ErrCapacityExceeded,
+                        QStringLiteral("GPU 编码会话已满（%1/%2），请关闭其他投屏")
+                            .arg(m_groups.size())
+                            .arg(m_capacity.maxSessions));
+        }
+    }
+
+    const QString key = LayoutModel::groupKey(target);
+    Group* group = findGroup(key);
+    if (!group) {
+        group = createGroup(target, captureCfg, &resolveError);
+        if (!group) return fail(proto::ErrEncoderFailed, resolveError);
+    }
+    attachSession(group, session);
+    session->setStreaming(true);
+    emit sessionStateChanged(session->sessionId(), SessionState::Streaming, target.alias);
+    emit inputIndicatorChanged(true, session->deviceName());
+    qCInfo(lcOrchestrator) << "会话开始串流 session" << session->sessionId() << "target"
+                           << target.id << "group" << key;
+    return true;
+}
+
+void SessionOrchestrator::stopStream(ControlSession* session, quint8 reason) {
+    Q_UNUSED(reason)
+    if (!session) return;
+    detachSession(session);
+    session->setStreaming(false);
+    emit inputIndicatorChanged(false, session->deviceName());
+    emit sessionStateChanged(session->sessionId(), SessionState::Authenticated, QString());
+}
+
+void SessionOrchestrator::onStats(ControlSession* session, const SessionStats& stats) {
+    if (!session) return;
+    applyQos(session, stats);
+    emit statsUpdated(session->sessionId(), stats);
+}
+
+void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& stats) {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 last = m_lastQosMs.value(session->sessionId(), 0);
+    if (now - last < 2000) return;  // 变更最小间隔 2s
+
+    const StreamConfig cfg = m_sessionConfig.value(session->sessionId());
+    if (cfg.bitrateKbps == 0) return;
+    quint32 current = m_sessionBitrate.value(session->sessionId(), cfg.bitrateKbps);
+    bool changed = false;
+
+    if (stats.lossPermille > 30) {
+        current = std::max<quint32>(1000, quint32(current * 0.85));
+        changed = true;
+        if (stats.lossPermille > 80) {
+            Group* g = groupOfSession(session->sessionId());
+            if (g) g->encoder->requestKeyframe();
+        }
+    } else if (stats.lossPermille < 5 && current < cfg.bitrateKbps) {
+        current = std::min<quint32>(cfg.bitrateKbps, quint32(current * 1.05));
+        changed = true;
+    }
+    if (!changed) return;
+
+    m_sessionBitrate.insert(session->sessionId(), current);
+    m_lastQosMs.insert(session->sessionId(), now);
+    Group* g = groupOfSession(session->sessionId());
+    if (!g) return;
+    {
+        QMutexLocker lock(&g->mutex);
+        for (StreamSender* s : g->senders) s->updateBitrate(current);
+    }
+    g->encoder->setBitrate(current);
+    qCInfo(lcOrchestrator) << "QoS 调整码率" << current << "kbps session"
+                           << session->sessionId();
+}
+
+void SessionOrchestrator::onInputEvent(ControlSession* session, const proto::InputEventMsg& event,
+                                       quint32* dropped) {
+    Q_UNUSED(event)
+    Q_UNUSED(session)
+    // 输入注入（SendInput/Secure Desktop 校验）属于 W16，不在本次实现范围。
+    // 这里只做授权/暂停状态计数，避免客户端认为事件已生效。
+    if (dropped) ++(*dropped);
+}
+
+void SessionOrchestrator::onKeyframeRequest(ControlSession* session, quint8 reason) {
+    Q_UNUSED(reason)
+    Group* g = groupOfSession(session ? session->sessionId() : 0);
+    if (g) g->encoder->requestKeyframe();
+}
+
+void SessionOrchestrator::onNack(ControlSession* session, quint32 frameId,
+                                 const QByteArray& bitmap) {
+    if (!session) return;
+    Group* g = groupOfSession(session->sessionId());
+    if (!g) return;
+    QMutexLocker lock(&g->mutex);
+    auto it = g->senders.find(session->sessionTag());
+    if (it != g->senders.end()) it.value()->onNack(frameId, bitmap);
+}
+
+void SessionOrchestrator::onClipboard(ControlSession* session, const QString& mime,
+                                      const QByteArray& data, quint8 mode) {
+    Q_UNUSED(session)
+    qCInfo(lcOrchestrator) << "收到剪贴板" << mime << data.size() << "mode" << mode
+                           << "（默认关闭，v1 不自动应用）";
+}
+
+quint16 SessionOrchestrator::feedbackPort() const {
+    return m_feedback ? m_feedback->port() : 0;
+}
+
+// ---------------------------------------------------------------- Group 管理
+SessionOrchestrator::Group* SessionOrchestrator::findGroup(const QString& key) const {
+    QMutexLocker lock(&m_groupsMutex);
+    return m_groups.value(key, nullptr);
+}
+
+SessionOrchestrator::Group* SessionOrchestrator::groupOfSession(quint32 sessionId) const {
+    QMutexLocker lock(&m_groupsMutex);
+    for (Group* g : m_groups) {
+        for (ControlSession* s : g->members) {
+            if (s && s->sessionId() == sessionId) return g;
+        }
+    }
+    return nullptr;
+}
+
+SessionOrchestrator::Group* SessionOrchestrator::createGroup(const ScreenTarget& target,
+                                                             const DxgiDisplaySource::Config& cfg,
+                                                             QString* error) {
+    QString startError;
+    if (!m_targets->startTarget(target, &startError)) {
+        if (error) *error = startError;
+        return nullptr;
+    }
+
+    auto* group = new Group();
+    group->key = LayoutModel::groupKey(target);
+    group->captureKey = cfg.sourceKey;
+    group->targetId = target.id;
+    group->monitorPath = cfg.monitorPath;
+    group->displayId = cfg.displayId;
+    group->config = target.config;
+    group->baseBitrate = target.config.bitrateKbps;
+
+    EncoderConfig encCfg;
+    encCfg.codec = target.config.codec == Codec::Auto ? Codec::H264 : target.config.codec;
+    encCfg.width = cfg.outWidth;
+    encCfg.height = cfg.outHeight;
+    encCfg.fps = cfg.fps;
+    encCfg.bitrateKbps = target.config.bitrateKbps;
+    encCfg.gopMs = target.config.gopMs;
+    encCfg.rc = target.config.rc;
+    encCfg.quality = target.config.quality;
+
+    group->encoder = new EncoderWorker(encCfg, EncoderBackend::Auto, m_encoderManager.get(), this);
+
+    const QString groupKey = group->key;
+    connect(group->encoder, &EncoderWorker::encoded, this,
+            [group](const EncodedPacket& packet) {
+                // 在编码线程直接 fan-out（StreamSender::enqueue 线程安全）
+                QMutexLocker lock(&group->mutex);
+                if (packet.configPacket) group->lastConfig = packet.config;
+                for (StreamSender* s : group->senders) s->enqueue(packet);
+            },
+            Qt::DirectConnection);
+    connect(group->encoder, &EncoderWorker::opened, this,
+            [this, groupKey](const EncoderInfo& info, const EncoderCapacity& capacity) {
+                Group* g = findGroup(groupKey);
+                if (!g) return;
+                m_capacity = capacity;
+                emit capacityChanged(capacity);
+                emit logMessage(QStringLiteral("编码会话就绪：%1（%2）")
+                                    .arg(info.backend)
+                                    .arg(info.name));
+                // 首次打开后做一次真实容量探测（架构 §12；200ms 预算，结果缓存）
+                if (!m_capacityProbed) {
+                    DevicePtr device = g->encoder ? g->encoder->device() : DevicePtr();
+                    if (device) {
+                        m_capacityProbed = true;
+                        const EncoderManager::BackendReport probed = m_encoderManager->probe(
+                            device.get(),
+                            g->config.codec == Codec::Auto ? Codec::H264 : g->config.codec);
+                        m_capacity = probed.capacity;
+                        emit capacityChanged(probed.capacity);
+                        emit logMessage(QStringLiteral("编码容量探测：%1，%2 路")
+                                            .arg(probed.capacity.backend)
+                                            .arg(probed.capacity.maxSessions));
+                    }
+                }
+            });
+    connect(group->encoder, &EncoderWorker::openFailed, this,
+            [this, groupKey](quint16 code, const QString& text) {
+                Group* g = findGroup(groupKey);
+                if (!g) return;
+                for (ControlSession* s : g->members) {
+                    if (s) s->sendError(code, text);
+                }
+                emit logMessage(QStringLiteral("编码器打开失败：%1").arg(text));
+            });
+    group->encoder->start();
+
+    {
+        QMutexLocker lock(&m_groupsMutex);
+        m_groups.insert(group->key, group);
+        m_groupsByCaptureKey.insert(group->captureKey, group);
+    }
+    qCInfo(lcOrchestrator) << "创建 StreamGroup" << group->key << "capture" << group->captureKey;
+    return group;
+}
+
+void SessionOrchestrator::destroyGroup(Group* group) {
+    if (!group) return;
+    {
+        QMutexLocker lock(&m_groupsMutex);
+        m_groups.remove(group->key);
+        m_groupsByCaptureKey.remove(group->captureKey);
+    }
+    {
+        QMutexLocker lock(&group->mutex);
+        for (StreamSender* s : group->senders) {
+            s->stopSending();
+            s->deleteLater();
+        }
+        group->senders.clear();
+        group->members.clear();
+    }
+    if (group->encoder) {
+        disconnect(group->encoder, nullptr, this, nullptr);
+        group->encoder->stopWorker();
+        group->encoder->deleteLater();
+        group->encoder = nullptr;
+    }
+    if (m_capture) m_capture->stopMonitor(group->captureKey);
+    qCInfo(lcOrchestrator) << "销毁 StreamGroup" << group->key;
+    delete group;
+}
+
+void SessionOrchestrator::attachSession(Group* group, ControlSession* session) {
+    if (!group || !session) return;
+    if (group->senders.contains(session->sessionTag())) return;
+
+    StreamSender::Config cfg;
+    cfg.address = session->peerAddress();
+    cfg.port = session->mediaPort();
+    cfg.sessionTag = session->sessionTag();
+    cfg.keys = session->keys();
+    cfg.bitrateKbps = group->baseBitrate;
+    cfg.payloadType = payloadFor(group->config.codec);
+
+    auto* sender = new StreamSender(cfg, this);
+    connect(sender, &StreamSender::keyframeRequested, group->encoder,
+            &EncoderWorker::requestKeyframe, Qt::DirectConnection);
+    connect(sender, &StreamSender::sendError, this,
+            [this](const QString& text) { emit logMessage(text); });
+    sender->start();
+
+    QByteArray lastConfig;
+    {
+        QMutexLocker lock(&group->mutex);
+        group->senders.insert(session->sessionTag(), sender);
+        group->members.append(session);
+        lastConfig = group->lastConfig;
+        if (lastConfig.isEmpty()) {
+            // 新会话需要立即拿到参数集
+        }
+    }
+    if (m_feedback) m_feedback->registerSession(session->sessionTag(), session->keys());
+
+    if (!lastConfig.isEmpty()) {
+        EncodedPacket cfgPacket;
+        cfgPacket.data = lastConfig;
+        cfgPacket.config = lastConfig;
+        cfgPacket.configPacket = true;
+        cfgPacket.keyframe = true;
+        cfgPacket.codec = group->config.codec;
+        cfgPacket.width = int(group->config.width);
+        cfgPacket.height = int(group->config.height);
+        sender->enqueue(cfgPacket);
+    }
+    group->encoder->requestKeyframe();
+    qCInfo(lcOrchestrator) << "会话加入 StreamGroup session" << session->sessionId();
+}
+
+void SessionOrchestrator::detachSession(ControlSession* session) {
+    if (!session) return;
+    Group* group = nullptr;
+    {
+        QMutexLocker lock(&m_groupsMutex);
+        for (Group* g : m_groups) {
+            if (g->members.contains(session)) {
+                group = g;
+                break;
+            }
+        }
+    }
+    if (!group) return;
+
+    StreamSender* sender = nullptr;
+    {
+        QMutexLocker lock(&group->mutex);
+        sender = group->senders.take(session->sessionTag());
+        group->members.removeAll(session);
+    }
+    if (m_feedback) m_feedback->unregisterSession(session->sessionTag());
+    if (sender) {
+        sender->stopSending();
+        sender->deleteLater();
+    }
+    bool empty = false;
+    {
+        QMutexLocker lock(&group->mutex);
+        empty = group->members.isEmpty();
+    }
+    if (empty) destroyGroup(group);
+}
+
+void SessionOrchestrator::routeFrame(const CapturedFrame& frame) {
+    // 在持有组表锁的情况下入队：保证 destroyGroup 删除组之前不会被采集线程使用。
+    QMutexLocker lock(&m_groupsMutex);
+    Group* group = m_groupsByCaptureKey.value(frame.sourceKey, nullptr);
+    if (!group || !group->encoder) return;
+    group->encoder->enqueue(frame);
+}
+
+// ---------------------------------------------------------------- 其它
+bool SessionOrchestrator::forgetDevice(const QString& deviceId) {
+    if (!m_registry) return false;
+    if (m_control) {
+        for (ControlSession* s : m_control->sessions()) {
+            if (s->deviceIdHex().compare(deviceId, Qt::CaseInsensitive) == 0) {
+                s->closeSession(0, QStringLiteral("设备已被移除"));
+            }
+        }
+    }
+    if (m_trust) m_trust->removePsk(deviceId);
+    const bool ok = m_registry->forget(deviceId);
+    emit devicesChanged();
+    return ok;
+}
+
+QVector<EncoderInfo> SessionOrchestrator::availableBackends(Codec codec) {
+    QVector<EncoderInfo> result;
+    // 不主动打开会话，仅枚举（容量探测在 stream start 时由 EncoderWorker 触发）
+    for (const auto& c : MfEncoder::enumerate(codec == Codec::Auto ? Codec::H264 : codec, true)) {
+        EncoderInfo info;
+        info.backend = QStringLiteral("MF/") + c.backend;
+        info.name = c.name;
+        info.hardware = true;
+        info.codec = codec;
+        result.append(info);
+    }
+    for (const auto& c : MfEncoder::enumerate(codec == Codec::Auto ? Codec::H264 : codec, false)) {
+        EncoderInfo info;
+        info.backend = QStringLiteral("MF/") + c.backend;
+        info.name = c.name;
+        info.hardware = false;
+        info.codec = codec;
+        result.append(info);
+    }
+    return result;
+}
+
+QString SessionOrchestrator::diagnosticSummary() const {
+    QStringList lines;
+    const QVector<MonitorInfo> monitors = CaptureEngine::enumerateMonitors();
+    lines << QStringLiteral("显示器：%1 块").arg(monitors.size());
+    for (const MonitorInfo& m : monitors) {
+        lines << QStringLiteral("  %1 %2 %3x%4 @(%5,%6)%7")
+                     .arg(m.deviceName)
+                     .arg(m.adapterName)
+                     .arg(m.geometry.width())
+                     .arg(m.geometry.height())
+                     .arg(m.geometry.x())
+                     .arg(m.geometry.y())
+                     .arg(m.primary ? QStringLiteral(" [主]") : QString());
+    }
+    lines << QStringLiteral("控制端口：%1，反馈端口：%2")
+                 .arg(m_control ? m_control->port() : 0)
+                 .arg(feedbackPort());
+    {
+        QMutexLocker lock(&m_groupsMutex);
+        lines << QStringLiteral("StreamGroup：%1 个").arg(m_groups.size());
+        for (Group* g : m_groups) {
+            lines << QStringLiteral("  %1 → %2 会话，码率 %3 kbps")
+                         .arg(g->key)
+                         .arg(g->members.size())
+                         .arg(g->baseBitrate);
+        }
+    }
+    lines << QStringLiteral("编码容量：%1（%2 路）")
+                 .arg(m_capacity.backend.isEmpty() ? QStringLiteral("未探测") : m_capacity.backend)
+                 .arg(m_capacity.maxSessions);
+    return lines.join(QLatin1Char('\n'));
+}
+
+QStringList SessionOrchestrator::activeSessionSummary() const {
+    QStringList lines;
+    if (!m_control) return lines;
+    for (ControlSession* s : m_control->sessions()) {
+        lines << QStringLiteral("会话 %1 %2 %3 phase=%4")
+                     .arg(s->sessionId())
+                     .arg(s->deviceName())
+                     .arg(s->peerAddress().toString())
+                     .arg(int(s->phase()));
+    }
+    return lines;
+}
+
+quint32 SessionOrchestrator::effectiveBitrate(ControlSession* session) const {
+    return m_sessionBitrate.value(session ? session->sessionId() : 0,
+                                  m_sessionConfig.value(session ? session->sessionId() : 0).bitrateKbps);
+}
+
+}  // namespace lsc

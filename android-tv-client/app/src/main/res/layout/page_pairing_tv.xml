@@ -1,0 +1,146 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- P-A2 配对 TV（§7.1）：font_code 64sp 验算 315dp ≤ 672dp 内容宽（§5.4）；全部 tv_ 键。
+     TV 焦点顺序（§7.1）：C12（只读，不可聚焦）→ C08 取消/信任 → 返回。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="@color/bg_base">
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:fillViewport="true"
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:gravity="center_horizontal"
+            android:paddingStart="@dimen/tv_page_margin_h"
+            android:paddingEnd="@dimen/tv_page_margin_h"
+            android:paddingTop="@dimen/tv_page_margin_v"
+            android:paddingBottom="@dimen/tv_page_margin_v">
+
+            <TextView
+                android:id="@+id/page_title"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/title_pairing"
+                android:textSize="@dimen/tv_font_page_title"
+                android:textStyle="bold"
+                android:textColor="@color/text_primary" />
+
+            <TextView
+                android:id="@+id/status_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_header_after"
+                android:gravity="center"
+                android:text="@string/pairing_waiting_pc"
+                android:textSize="@dimen/tv_font_caption"
+                android:textColor="@color/text_secondary" />
+
+            <TextView
+                android:id="@+id/code_hint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_section_gap"
+                android:text="@string/pairing_code_hint"
+                android:textSize="@dimen/tv_font_caption"
+                android:textColor="@color/text_secondary" />
+
+            <TextView
+                android:id="@+id/pairing_code"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_inline_gap"
+                android:background="@drawable/bg_code_box"
+                android:padding="@dimen/tv_pill_padding_h"
+                android:gravity="center"
+                android:fontFamily="monospace"
+                android:letterSpacing="0.2"
+                android:textSize="@dimen/tv_font_code"
+                android:textStyle="bold"
+                android:textColor="@color/text_primary"
+                android:maxLines="1"
+                android:importantForAccessibility="no"
+                android:focusable="false"
+                android:longClickable="false"
+                android:textIsSelectable="false" />
+
+            <com.lanscreen.tv.ui.PillView
+                android:id="@+id/pairing_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_content_top" />
+
+            <TextView
+                android:id="@+id/fingerprint_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_section_gap"
+                android:text="@string/pairing_pc_fingerprint"
+                android:textSize="@dimen/tv_font_caption"
+                android:textColor="@color/text_secondary" />
+
+            <com.lanscreen.tv.ui.FingerprintView
+                android:id="@+id/fingerprint_value"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_header_after"
+                android:gravity="center" />
+
+            <!-- C15 OSD 提示（§6.15 配对页文案，代码控制显隐 5s） -->
+            <TextView
+                android:id="@+id/osd_prompt"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_section_gap"
+                android:background="@drawable/bg_osd"
+                android:paddingStart="@dimen/tv_pill_padding_h"
+                android:paddingEnd="@dimen/tv_pill_padding_h"
+                android:paddingTop="@dimen/tv_pill_padding_v"
+                android:paddingBottom="@dimen/tv_pill_padding_v"
+                android:text="@string/osd_hint_pairing"
+                android:textSize="@dimen/tv_font_caption"
+                android:textColor="@color/text_secondary"
+                android:visibility="gone"
+                android:focusable="false"
+                android:importantForAccessibility="no" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_section_gap"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_cancel"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_height="@dimen/tv_button_h"
+                    android:background="@drawable/bg_button_secondary"
+                    android:text="@string/action_cancel"
+                    android:textColor="@color/accent_text"
+                    android:textSize="@dimen/tv_font_button"
+                    android:textStyle="bold"
+                    android:focusable="true" />
+
+                <Button
+                    android:id="@+id/btn_confirm"
+                    android:layout_width="0dp"
+                    android:layout_weight="1.4"
+                    android:layout_height="@dimen/tv_button_h"
+                    android:layout_marginStart="@dimen/tv_inline_gap"
+                    android:background="@drawable/bg_button"
+                    android:text="@string/pairing_trust_confirm"
+                    android:textColor="@color/text_primary"
+                    android:textSize="@dimen/tv_font_button"
+                    android:textStyle="bold"
+                    android:focusable="true" />
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>

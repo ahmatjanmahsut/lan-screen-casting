@@ -1,0 +1,8 @@
+{
+  "spec_version": 1,
+  "note": "JCA 生成并自检的 P-256 签名；C++/Kotlin 必须验签通过，篡改后必须失败",
+  "public_key": "04948ac9231a4405cc61a5bd712d57f0c07df1bc55da7185538f9980a3bc04a4e701954e69aff6e6aef8b37fbdb120427f25342110c0dfe927b182a45757d223ac",
+  "message_utf8": "LanScreen/1 ecdsa test vector",
+  "signature_r_s": "2af690498e4441b3f41ba5d9bd48eade5cc47d5b664cc25aa19ca644f58c53bca81a96a990d8d8f4e5a9ee27fac3ef440122536dfa988c2a0555143cda72acf6",
+  "fingerprint": "ea46ad513d2278b2c13898200a6a225bd91534c8d4c6c5a7c5e580bb0b48589d"
+}

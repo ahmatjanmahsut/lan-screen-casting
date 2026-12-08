@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C08 primary 主按钮背景：圆角 14dp（§6.8）；填充走状态色列表 btn_primary_bg（按下 accent_pressed） -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="@color/accent_pressed">
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/radius_button" />
+            <solid android:color="@color/accent" />
+        </shape>
+    </item>
+</ripple>

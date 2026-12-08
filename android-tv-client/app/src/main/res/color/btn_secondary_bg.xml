@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C08 secondary 次按钮填充色列表：bg_elevated_2（按下同样色，按压反馈由描边/涟漪承担，§6.8） -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_pressed="true" android:color="@color/bg_elevated_2" />
+    <item android:color="@color/bg_elevated_2" />
+</selector>

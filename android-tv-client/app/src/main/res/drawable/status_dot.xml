@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 状态圆点（C06 行内 online/offline）：8dp 圆，颜色运行时 setBackgroundTintList -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <solid android:color="@color/ok" />
+    <size android:width="8dp" android:height="8dp" />
+</shape>

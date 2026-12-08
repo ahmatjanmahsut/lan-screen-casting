@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C08 secondary 次按钮背景：圆角 14dp + 1dp outline 描边（§6.8） -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="@color/outline">
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/radius_button" />
+            <solid android:color="@color/bg_elevated_2" />
+            <stroke android:width="@dimen/stroke_1" android:color="@color/outline" />
+        </shape>
+    </item>
+</ripple>

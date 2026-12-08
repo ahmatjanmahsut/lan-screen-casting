@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- P-A3 播放 rail（Medium/Expanded）：同 compact 结构，尺寸走通用桶 -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/transparent"
+    android:keepScreenOn="true">
+
+    <SurfaceView
+        android:id="@+id/video_surface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <LinearLayout
+        android:id="@+id/overlay"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:orientation="vertical"
+        android:gravity="center"
+        android:background="@drawable/bg_block"
+        android:padding="@dimen/space_6">
+
+        <TextView
+            android:id="@+id/overlay_text"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:text="@string/playback_connecting_short"
+            android:textSize="@dimen/font_body"
+            android:textColor="@color/text_primary" />
+
+        <Button
+            android:id="@+id/btn_retry"
+            android:layout_width="wrap_content"
+            android:layout_height="@dimen/button_h"
+            android:minWidth="@dimen/touch_target"
+            android:paddingStart="@dimen/space_5"
+            android:paddingEnd="@dimen/space_5"
+            android:layout_marginTop="@dimen/space_4"
+            android:background="@drawable/bg_button"
+            android:text="@string/playback_retry_now"
+            android:textColor="@color/text_primary"
+            android:textSize="@dimen/font_button"
+            android:textStyle="bold"
+            android:focusable="true"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/stats_bar"
+        android:layout_width="wrap_content"
+        android:layout_height="@dimen/stats_h"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="@dimen/space_6"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:background="@drawable/bg_glass"
+        android:paddingStart="@dimen/space_5"
+        android:paddingEnd="@dimen/space_5"
+        android:visibility="gone"
+        android:importantForAccessibility="no"
+        android:focusable="false">
+
+        <TextView
+            android:id="@+id/stat_latency"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textSize="@dimen/font_stat"
+            android:textColor="@color/text_secondary" />
+
+        <TextView
+            android:id="@+id/stat_fps"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="@dimen/inline_gap"
+            android:textSize="@dimen/font_stat"
+            android:textColor="@color/text_secondary" />
+
+        <TextView
+            android:id="@+id/stat_bitrate"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="@dimen/inline_gap"
+            android:textSize="@dimen/font_stat"
+            android:textColor="@color/text_secondary" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/osd_prompt"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginBottom="@dimen/osd_margin_bottom"
+        android:background="@drawable/bg_osd"
+        android:paddingStart="@dimen/space_4"
+        android:paddingEnd="@dimen/space_4"
+        android:paddingTop="@dimen/space_2"
+        android:paddingBottom="@dimen/space_2"
+        android:text="@string/osd_hint_playback"
+        android:textSize="@dimen/font_caption"
+        android:textColor="@color/text_secondary"
+        android:visibility="gone"
+        android:focusable="false"
+        android:importantForAccessibility="no" />
+
+    <TextView
+        android:id="@+id/control_indicator"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_margin="@dimen/space_4"
+        android:background="@drawable/bg_osd"
+        android:paddingStart="@dimen/inline_gap"
+        android:paddingEnd="@dimen/inline_gap"
+        android:paddingTop="@dimen/space_2"
+        android:paddingBottom="@dimen/space_2"
+        android:text="@string/playback_controlling"
+        android:textSize="@dimen/font_caption"
+        android:textColor="@color/warn"
+        android:visibility="gone"
+        android:focusable="false" />
+</FrameLayout>

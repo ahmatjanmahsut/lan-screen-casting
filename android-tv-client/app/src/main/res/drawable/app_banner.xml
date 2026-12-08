@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 应用 banner：Leanback 启动器横幅。G8 允许清单豁免项（bg_button/bg_card/bg_code_box/bg_glass/app_banner/ic_launcher*），
+     但按 G1 一并迁移到语义令牌引用。 -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/bg_base" />
+        </shape>
+    </item>
+    <item android:gravity="center">
+        <shape android:shape="rectangle">
+            <solid android:color="@android:color/transparent" />
+            <stroke android:width="6dp" android:color="@color/accent_text" />
+            <corners android:radius="18dp" />
+        </shape>
+    </item>
+</layer-list>

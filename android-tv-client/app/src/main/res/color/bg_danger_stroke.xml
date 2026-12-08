@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C08 danger 按钮描边：error @30%（§6.8） -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:color="@color/error" android:alpha="0.30" />
+</selector>

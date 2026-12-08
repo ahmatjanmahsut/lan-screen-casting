@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 胶囊 7 态底色（§6.7）：语义令牌 + android:alpha 表达 15%/12% 叠底（禁止 #AARRGGBB 字面，G1）。
+     alpha 层（item android:alpha=0.15/0.12）→ 实心为 19 键令牌本尊。 -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:color="@color/ok" android:alpha="0.15" />
+</selector>

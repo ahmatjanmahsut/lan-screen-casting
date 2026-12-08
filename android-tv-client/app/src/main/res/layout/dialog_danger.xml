@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C17 危险确认对话框（compact/medium/expanded 共用；TV 由代码走 dialog_danger_tv 变体）：
+     bg_dialog 圆角 20dp、内边距 24dp（§6.17） -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:background="@drawable/bg_dialog"
+    android:padding="@dimen/space_6">
+
+    <TextView
+        android:id="@+id/danger_title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:textSize="@dimen/font_section"
+        android:textStyle="bold"
+        android:textColor="@color/text_primary" />
+
+    <TextView
+        android:id="@+id/danger_body"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/space_3"
+        android:textSize="@dimen/font_caption"
+        android:textColor="@color/text_secondary"
+        android:maxLines="2"
+        android:ellipsize="end" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/space_6"
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <!-- 左：text「取消」（§6.17） -->
+        <Button
+            android:id="@+id/danger_cancel"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="@dimen/button_h"
+            android:background="@android:color/transparent"
+            android:text="@string/action_cancel"
+            android:textColor="@color/accent_text"
+            android:textSize="@dimen/font_button"
+            android:textStyle="bold"
+            android:focusable="true" />
+
+        <!-- 右：danger（§6.8） -->
+        <Button
+            android:id="@+id/danger_confirm"
+            android:layout_width="0dp"
+            android:layout_weight="1.4"
+            android:layout_height="@dimen/button_h"
+            android:layout_marginStart="@dimen/inline_gap"
+            android:background="@drawable/bg_button_danger"
+            android:textColor="@color/error"
+            android:textSize="@dimen/font_button"
+            android:textStyle="bold"
+            android:focusable="true" />
+    </LinearLayout>
+</LinearLayout>

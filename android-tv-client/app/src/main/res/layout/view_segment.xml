@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C10 单段（§6.10）：高 segment_h（TV 覆盖 56dp），font_button -->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="0dp"
+    android:layout_height="@dimen/segment_h"
+    android:gravity="center"
+    android:textSize="@dimen/font_button"
+    android:maxLines="1"
+    android:ellipsize="end"
+    android:clickable="true"
+    android:focusable="true" />

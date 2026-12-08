@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C17 TV 变体：同 compact 结构，全部取 tv_ 键（X5：tv 变体 @dimen 必须 tv_ 前缀） -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:background="@drawable/bg_dialog"
+    android:padding="@dimen/space_6">
+
+    <TextView
+        android:id="@+id/danger_title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:textSize="@dimen/tv_font_section"
+        android:textStyle="bold"
+        android:textColor="@color/text_primary" />
+
+    <TextView
+        android:id="@+id/danger_body"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/tv_inline_gap"
+        android:textSize="@dimen/tv_font_caption"
+        android:textColor="@color/text_secondary"
+        android:maxLines="2"
+        android:ellipsize="end" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/tv_section_gap"
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <Button
+            android:id="@+id/danger_cancel"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="@dimen/tv_button_h"
+            android:background="@android:color/transparent"
+            android:text="@string/action_cancel"
+            android:textColor="@color/accent_text"
+            android:textSize="@dimen/tv_font_button"
+            android:textStyle="bold"
+            android:focusable="true" />
+
+        <Button
+            android:id="@+id/danger_confirm"
+            android:layout_width="0dp"
+            android:layout_weight="1.4"
+            android:layout_height="@dimen/tv_button_h"
+            android:layout_marginStart="@dimen/tv_inline_gap"
+            android:background="@drawable/bg_button_danger"
+            android:textColor="@color/error"
+            android:textSize="@dimen/tv_font_button"
+            android:textStyle="bold"
+            android:focusable="true" />
+    </LinearLayout>
+</LinearLayout>

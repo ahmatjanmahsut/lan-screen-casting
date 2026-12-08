@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- P-A3 播放 compact（§7.1）：C01 全屏 Surface → C14 → C15。
+     画面不可聚焦；BACK 结束会话；C14 显隐由代码按 §6.14 控制（motion_standard 250ms）。 -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/transparent"
+    android:keepScreenOn="true">
+
+    <SurfaceView
+        android:id="@+id/video_surface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- 状态覆盖层（连接中/重连/失败） -->
+    <LinearLayout
+        android:id="@+id/overlay"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:orientation="vertical"
+        android:gravity="center"
+        android:background="@drawable/bg_block"
+        android:padding="@dimen/space_6">
+
+        <TextView
+            android:id="@+id/overlay_text"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:text="@string/playback_connecting_short"
+            android:textSize="@dimen/font_body"
+            android:textColor="@color/text_primary" />
+
+        <Button
+            android:id="@+id/btn_retry"
+            android:layout_width="wrap_content"
+            android:layout_height="@dimen/button_h"
+            android:minWidth="@dimen/touch_target"
+            android:paddingStart="@dimen/space_5"
+            android:paddingEnd="@dimen/space_5"
+            android:layout_marginTop="@dimen/space_4"
+            android:background="@drawable/bg_button"
+            android:text="@string/playback_retry_now"
+            android:textColor="@color/text_primary"
+            android:textSize="@dimen/font_button"
+            android:textStyle="bold"
+            android:focusable="true"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- C14 统计条（§6.14）：距内容顶 24dp、水平居中、高 48dp、bg_glass 圆角 14dp 内边距 12x20 -->
+    <LinearLayout
+        android:id="@+id/stats_bar"
+        android:layout_width="wrap_content"
+        android:layout_height="@dimen/stats_h"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="@dimen/space_6"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:background="@drawable/bg_glass"
+        android:paddingStart="@dimen/space_5"
+        android:paddingEnd="@dimen/space_5"
+        android:visibility="gone"
+        android:importantForAccessibility="no"
+        android:focusable="false">
+
+        <TextView
+            android:id="@+id/stat_latency"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:textSize="@dimen/font_stat"
+            android:textColor="@color/text_secondary" />
+
+        <TextView
+            android:id="@+id/stat_fps"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="@dimen/inline_gap"
+            android:textSize="@dimen/font_stat"
+            android:textColor="@color/text_secondary" />
+
+        <TextView
+            android:id="@+id/stat_bitrate"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="@dimen/inline_gap"
+            android:textSize="@dimen/font_stat"
+            android:textColor="@color/text_secondary" />
+    </LinearLayout>
+
+    <!-- C15 OSD 提示（§6.15）：底部居中胶囊、距底 32dp、bg_glass_solid 999dp 8x16 -->
+    <TextView
+        android:id="@+id/osd_prompt"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginBottom="@dimen/osd_margin_bottom"
+        android:background="@drawable/bg_osd"
+        android:paddingStart="@dimen/space_4"
+        android:paddingEnd="@dimen/space_4"
+        android:paddingTop="@dimen/space_2"
+        android:paddingBottom="@dimen/space_2"
+        android:text="@string/osd_hint_playback"
+        android:textSize="@dimen/font_caption"
+        android:textColor="@color/text_secondary"
+        android:visibility="gone"
+        android:focusable="false"
+        android:importantForAccessibility="no" />
+
+    <!-- 控制模式指示（沿用既有能力，状态条式样） -->
+    <TextView
+        android:id="@+id/control_indicator"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_margin="@dimen/space_4"
+        android:background="@drawable/bg_osd"
+        android:paddingStart="@dimen/inline_gap"
+        android:paddingEnd="@dimen/inline_gap"
+        android:paddingTop="@dimen/space_2"
+        android:paddingBottom="@dimen/space_2"
+        android:text="@string/playback_controlling"
+        android:textSize="@dimen/font_caption"
+        android:textColor="@color/warn"
+        android:visibility="gone"
+        android:focusable="false" />
+</FrameLayout>

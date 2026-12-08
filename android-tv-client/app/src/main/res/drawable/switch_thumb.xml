@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C09 开关滑块：16dp 圆点（§6.9） -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <corners android:radius="@dimen/radius_pill" />
+    <solid android:color="@color/text_primary" />
+    <size android:width="@dimen/switch_thumb" android:height="@dimen/switch_thumb" />
+</shape>

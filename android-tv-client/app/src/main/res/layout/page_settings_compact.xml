@@ -1,0 +1,209 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- P-A5 设置 compact（§7.1/§6.9）：组×5（连接/显示/音频/隐私/关于），组标题 font_caption/600，
+     组内容 bg_elevated 圆角 20dp；危险行（忘记/清空）error 标题 → C17。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="@color/bg_base">
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:fillViewport="true"
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingStart="@dimen/page_margin_h"
+            android:paddingEnd="@dimen/page_margin_h"
+            android:paddingTop="@dimen/page_margin_v"
+            android:paddingBottom="@dimen/page_margin_v">
+
+            <TextView
+                android:id="@+id/page_title"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/title_settings"
+                android:textSize="@dimen/font_page_title"
+                android:textStyle="bold"
+                android:textColor="@color/text_primary" />
+
+            <!-- 连接组 -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_gap"
+                android:text="@string/settings_group_connection"
+                android:textSize="@dimen/font_caption"
+                android:textStyle="bold"
+                android:textColor="@color/text_secondary" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/inline_gap"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card">
+
+                <LinearLayout style="@style/SettingRow">
+                    <TextView style="@style/SettingRowTitle" android:text="@string/settings_auto_connect" />
+                    <Switch
+                        android:id="@+id/sw_auto_connect"
+                        style="@style/SettingSwitch" />
+                </LinearLayout>
+
+                <LinearLayout style="@style/SettingRow">
+                    <TextView style="@style/SettingRowTitle" android:text="@string/settings_show_stats" />
+                    <Switch
+                        android:id="@+id/sw_show_stats"
+                        style="@style/SettingSwitch" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 显示组 -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_gap"
+                android:text="@string/settings_group_display"
+                android:textSize="@dimen/font_caption"
+                android:textStyle="bold"
+                android:textColor="@color/text_secondary" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/inline_gap"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card">
+
+                <LinearLayout
+                    android:id="@+id/row_quality_entry"
+                    style="@style/SettingRow"
+                    android:clickable="true"
+                    android:focusable="true">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_weight="1"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical">
+
+                        <TextView style="@style/SettingRowTitle" android:text="@string/settings_quality_entry" />
+                        <TextView style="@style/SettingRowSubtitle" android:text="@string/settings_quality_entry_desc" />
+                    </LinearLayout>
+
+                    <ImageView
+                        android:layout_width="@dimen/chevron"
+                        android:layout_height="@dimen/chevron"
+                        android:src="@drawable/ic_chevron_right"
+                        android:importantForAccessibility="no" />
+                </LinearLayout>
+
+                <LinearLayout style="@style/SettingRow">
+                    <TextView style="@style/SettingRowTitle" android:text="@string/settings_codec_pref" />
+                    <TextView
+                        android:id="@+id/tv_codec_pref"
+                        style="@style/SettingRowValue" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 音频组 -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_gap"
+                android:text="@string/settings_group_audio"
+                android:textSize="@dimen/font_caption"
+                android:textStyle="bold"
+                android:textColor="@color/text_secondary" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/inline_gap"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card">
+
+                <LinearLayout style="@style/SettingRow">
+                    <TextView style="@style/SettingRowTitle" android:text="@string/settings_audio" />
+                    <Switch
+                        android:id="@+id/sw_audio"
+                        style="@style/SettingSwitch" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 隐私组（危险行 → C17） -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_gap"
+                android:text="@string/settings_group_privacy"
+                android:textSize="@dimen/font_caption"
+                android:textStyle="bold"
+                android:textColor="@color/text_secondary" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/inline_gap"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card">
+
+                <LinearLayout
+                    android:id="@+id/row_forget"
+                    style="@style/SettingRow"
+                    android:clickable="true"
+                    android:focusable="true">
+
+                    <TextView
+                        style="@style/SettingRowTitle"
+                        android:text="@string/settings_forget"
+                        android:textColor="@color/error" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/row_clear_pairing"
+                    style="@style/SettingRow"
+                    android:clickable="true"
+                    android:focusable="true">
+
+                    <TextView
+                        style="@style/SettingRowTitle"
+                        android:text="@string/settings_clear_pairing"
+                        android:textColor="@color/error" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 关于组 -->
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_gap"
+                android:text="@string/settings_group_about"
+                android:textSize="@dimen/font_caption"
+                android:textStyle="bold"
+                android:textColor="@color/text_secondary" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/inline_gap"
+                android:layout_marginBottom="@dimen/section_gap"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card"
+                android:padding="@dimen/card_padding">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/settings_desc"
+                    android:textSize="@dimen/font_caption"
+                    android:textColor="@color/text_secondary" />
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>

@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- P-A2 配对 compact（§7.1）：C01→C02→C12→C07→C13(FP-FULL)→C08 取消。
+     C12 码块：单行居中、3+3 显示、等宽 0.2em、不可聚焦不可复制（§6.12）；FP-FULL 固定 2 行（§6.13）。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="@color/bg_base">
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:fillViewport="true"
+        android:scrollbars="none">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:gravity="center_horizontal"
+            android:paddingStart="@dimen/page_margin_h"
+            android:paddingEnd="@dimen/page_margin_h"
+            android:paddingTop="@dimen/page_margin_v"
+            android:paddingBottom="@dimen/page_margin_v">
+
+            <TextView
+                android:id="@+id/page_title"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/title_pairing"
+                android:textSize="@dimen/font_page_title"
+                android:textStyle="bold"
+                android:textColor="@color/text_primary" />
+
+            <TextView
+                android:id="@+id/status_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_2"
+                android:gravity="center"
+                android:text="@string/pairing_waiting_pc"
+                android:textSize="@dimen/font_caption"
+                android:textColor="@color/text_secondary" />
+
+            <!-- C12 码块上方辅助文案（§6.12） -->
+            <TextView
+                android:id="@+id/code_hint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_gap"
+                android:text="@string/pairing_code_hint"
+                android:textSize="@dimen/font_caption"
+                android:textColor="@color/text_secondary" />
+
+            <!-- C12 配对码块（§6.12） -->
+            <TextView
+                android:id="@+id/pairing_code"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_3"
+                android:background="@drawable/bg_code_box"
+                android:padding="@dimen/pairing_code_padding"
+                android:gravity="center"
+                android:fontFamily="monospace"
+                android:letterSpacing="0.2"
+                android:textSize="@dimen/font_code"
+                android:textStyle="bold"
+                android:textColor="@color/text_primary"
+                android:maxLines="1"
+                android:importantForAccessibility="no"
+                android:focusable="false"
+                android:longClickable="false"
+                android:textIsSelectable="false" />
+
+            <!-- C07 waiting_pc 胶囊（§6.12 下方 / §6.7） -->
+            <com.lanscreen.tv.ui.PillView
+                android:id="@+id/pairing_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/content_top" />
+
+            <!-- C13 FP-FULL（§6.13）：等宽 0.05em、text_secondary、2 行、Android 仅展示 -->
+            <TextView
+                android:id="@+id/fingerprint_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_gap"
+                android:text="@string/pairing_pc_fingerprint"
+                android:textSize="@dimen/font_caption"
+                android:textColor="@color/text_secondary" />
+
+            <com.lanscreen.tv.ui.FingerprintView
+                android:id="@+id/fingerprint_value"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_2"
+                android:gravity="center" />
+
+            <!-- C08 按钮行（§6.8） -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_gap"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_cancel"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_height="@dimen/button_h"
+                    android:background="@drawable/bg_button_secondary"
+                    android:text="@string/action_cancel"
+                    android:textColor="@color/accent_text"
+                    android:textSize="@dimen/font_button"
+                    android:textStyle="bold"
+                    android:focusable="true" />
+
+                <Button
+                    android:id="@+id/btn_confirm"
+                    android:layout_width="0dp"
+                    android:layout_weight="1.4"
+                    android:layout_height="@dimen/button_h"
+                    android:layout_marginStart="@dimen/inline_gap"
+                    android:background="@drawable/bg_button"
+                    android:text="@string/pairing_trust_confirm"
+                    android:textColor="@color/text_primary"
+                    android:textSize="@dimen/font_button"
+                    android:textStyle="bold"
+                    android:focusable="true" />
+            </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>

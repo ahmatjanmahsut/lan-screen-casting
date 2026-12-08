@@ -1,0 +1,8 @@
+{
+  "spec_version": 1,
+  "key": "3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a",
+  "cases": [
+    {"name": "nack", "type": 1, "session_tag": 287454020, "feedback_seq": 9, "frame_id": 777, "reason": 0, "bitmap_hex": "0508", "datagram_hex": "464c0101443322110900000009030000020000000508bf43b4991bd7a478"},
+    {"name": "keyframe_req", "type": 2, "session_tag": 5, "feedback_seq": 1, "frame_id": 42, "reason": 2, "bitmap_hex": "", "datagram_hex": "464c010205000000010000002a00000000000200e8b85558df40da60"}
+  ]
+}

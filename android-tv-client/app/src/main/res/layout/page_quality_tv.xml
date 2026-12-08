@@ -1,0 +1,182 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- P-A4 画质 TV（§7.1）：侧栏 + 单列；全部 tv_ 键（X5）；D-pad 焦点顺序 C04→预设→编码→分辨率→帧率→码率→应用。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="horizontal"
+    android:background="@color/bg_base"
+    android:clipChildren="false">
+
+    <com.lanscreen.tv.ui.SideRail
+        android:id="@+id/side_rail"
+        android:layout_width="@dimen/tv_rail_width"
+        android:layout_height="match_parent"
+        android:layout_marginEnd="@dimen/tv_card_gap" />
+
+    <ScrollView
+        android:layout_width="0dp"
+        android:layout_weight="1"
+        android:layout_height="match_parent"
+        android:fillViewport="true"
+        android:scrollbars="none"
+        android:clipToPadding="false">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingStart="@dimen/tv_page_margin_h"
+            android:paddingEnd="@dimen/tv_page_margin_h"
+            android:paddingTop="@dimen/tv_page_margin_v"
+            android:paddingBottom="@dimen/tv_page_margin_v"
+            android:clipChildren="false">
+
+            <TextView
+                android:id="@+id/page_title"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/title_quality"
+                android:textSize="@dimen/tv_font_page_title"
+                android:textStyle="bold"
+                android:textColor="@color/text_primary" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_content_top"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card"
+                android:padding="@dimen/tv_card_gap">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/quality_preset"
+                    android:textSize="@dimen/tv_font_section"
+                    android:textStyle="bold"
+                    android:textColor="@color/text_primary" />
+
+                <androidx.recyclerview.widget.RecyclerView
+                    android:id="@+id/preset_list"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/tv_inline_gap"
+                    android:overScrollMode="never"
+                    android:clipToPadding="false" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_card_gap"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card"
+                android:padding="@dimen/tv_card_gap">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/quality_codec"
+                    android:textSize="@dimen/tv_font_section"
+                    android:textStyle="bold"
+                    android:textColor="@color/text_primary" />
+
+                <com.lanscreen.tv.ui.SegmentedControl
+                    android:id="@+id/seg_codec"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/tv_inline_gap" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_card_gap"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card"
+                android:padding="@dimen/tv_card_gap">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/quality_resolution"
+                    android:textSize="@dimen/tv_font_section"
+                    android:textStyle="bold"
+                    android:textColor="@color/text_primary" />
+
+                <com.lanscreen.tv.ui.SegmentedControl
+                    android:id="@+id/seg_resolution"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/tv_inline_gap" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_card_gap"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card"
+                android:padding="@dimen/tv_card_gap">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/quality_fps"
+                    android:textSize="@dimen/tv_font_section"
+                    android:textStyle="bold"
+                    android:textColor="@color/text_primary" />
+
+                <com.lanscreen.tv.ui.SegmentedControl
+                    android:id="@+id/seg_fps"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/tv_inline_gap" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_card_gap"
+                android:orientation="vertical"
+                android:background="@drawable/bg_card"
+                android:padding="@dimen/tv_card_gap">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/quality_bitrate"
+                    android:textSize="@dimen/tv_font_section"
+                    android:textStyle="bold"
+                    android:textColor="@color/text_primary" />
+
+                <com.lanscreen.tv.ui.Stepper
+                    android:id="@+id/stepper_bitrate"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/tv_inline_gap" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/quality_hint"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_inline_gap"
+                android:text="@string/quality_applied_hint"
+                android:textSize="@dimen/tv_font_caption"
+                android:textColor="@color/text_secondary" />
+
+            <Button
+                android:id="@+id/btn_apply"
+                android:layout_width="match_parent"
+                android:layout_height="@dimen/tv_button_h"
+                android:layout_marginTop="@dimen/tv_section_gap"
+                android:background="@drawable/bg_button"
+                android:text="@string/quality_apply"
+                android:textColor="@color/text_primary"
+                android:textSize="@dimen/tv_font_button"
+                android:textStyle="bold"
+                android:focusable="true" />
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>

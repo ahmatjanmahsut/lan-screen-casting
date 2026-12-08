@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 间距/字号/组件令牌（Compact 桶 + TV 兜底，规范 §4.2 唯一数值表）。
+     规则（§5.3）：values/ 提供 Compact 值与全部 tv_* 兜底值；
+     values-w600dp、values-w840dp 只含通用键（禁 tv_*，门禁 G13b）；
+     values-television 只含 tv_* 键（G13a）。 -->
+<resources>
+    <!-- 间距 9 键（§4.1） -->
+    <dimen name="space_1">4dp</dimen>
+    <dimen name="space_2">8dp</dimen>
+    <dimen name="space_3">12dp</dimen>
+    <dimen name="space_4">16dp</dimen>
+    <dimen name="space_5">20dp</dimen>
+    <dimen name="space_6">24dp</dimen>
+    <dimen name="space_7">32dp</dimen>
+    <dimen name="space_8">48dp</dimen>
+    <dimen name="space_9">56dp</dimen>
+
+    <!-- 圆角（§1.1） -->
+    <dimen name="radius_card">20dp</dimen>
+    <dimen name="radius_button">14dp</dimen>
+    <dimen name="radius_block">12dp</dimen>
+    <dimen name="radius_code">16dp</dimen>
+    <dimen name="radius_pill">999dp</dimen>
+    <dimen name="radius_dialog">20dp</dimen>
+
+    <!-- 描边/焦点（§1.1/§1.3） -->
+    <dimen name="stroke_1">1dp</dimen>
+    <dimen name="focus_ring_width">3dp</dimen>
+    <dimen name="tv_scale_active">1.04</dimen>
+    <dimen name="tv_scale_normal">1.0</dimen>
+
+    <!-- 形态参数（§4.2 Compact 列） -->
+    <dimen name="page_margin_h">24dp</dimen>
+    <dimen name="page_margin_v">24dp</dimen>
+    <dimen name="content_top">20dp</dimen>
+    <dimen name="section_gap">24dp</dimen>
+    <dimen name="card_gap">12dp</dimen>
+    <dimen name="row_gap">8dp</dimen>
+    <dimen name="inline_gap">8dp</dimen>
+    <dimen name="row_height">72dp</dimen>
+    <dimen name="touch_target">48dp</dimen>
+    <dimen name="button_h">48dp</dimen>
+    <dimen name="card_padding">20dp</dimen>
+    <dimen name="pill_padding_h">12dp</dimen>
+    <dimen name="pill_padding_v">6dp</dimen>
+    <dimen name="pill_h">28dp</dimen>
+    <dimen name="rail_width">200dp</dimen>
+    <dimen name="tab_h">56dp</dimen>
+
+    <!-- C06 设备行（§6.6） -->
+    <dimen name="device_avatar">40dp</dimen>
+    <dimen name="device_icon">24dp</dimen>
+    <dimen name="chevron">20dp</dimen>
+    <dimen name="loader_size">20dp</dimen>
+    <dimen name="tab_icon_size">24dp</dimen>
+    <dimen name="rail_icon_size">24dp</dimen>
+    <dimen name="dot_size">8dp</dimen>
+    <dimen name="stroke_2">2dp</dimen>
+
+    <!-- C12 配对码块（§6.12） -->
+    <dimen name="pairing_code_padding">24dp</dimen>
+
+    <!-- C10 分段选择（§6.10） -->
+    <dimen name="segment_h">40dp</dimen>
+
+    <!-- C11 步进器（§6.11） -->
+    <dimen name="stepper_btn">44dp</dimen>
+    <dimen name="stepper_value_w">96dp</dimen>
+
+    <!-- C09 设置行（§6.9） -->
+    <dimen name="setting_row_h">56dp</dimen>
+    <dimen name="switch_track_w">32dp</dimen>
+    <dimen name="switch_track_h">20dp</dimen>
+    <dimen name="switch_thumb">16dp</dimen>
+
+    <!-- C14 统计条 / C15 OSD（§6.14/§6.15） -->
+    <dimen name="stats_h">48dp</dimen>
+    <dimen name="osd_margin_bottom">32dp</dimen>
+
+    <!-- C16 空态插画（§6.16） -->
+    <dimen name="empty_illustration_w">200dp</dimen>
+    <dimen name="empty_illustration_h">160dp</dimen>
+
+    <!-- C17 危险确认（§6.17） -->
+    <dimen name="dialog_width">420dp</dimen>
+
+    <!-- 字号（§3.1 Compact 列） -->
+    <dimen name="font_page_title">28sp</dimen>
+    <dimen name="font_section">20sp</dimen>
+    <dimen name="font_body">16sp</dimen>
+    <dimen name="font_caption">12sp</dimen>
+    <dimen name="font_button">16sp</dimen>
+    <dimen name="font_pill">12sp</dimen>
+    <dimen name="font_stat">12sp</dimen>
+    <dimen name="font_code">40sp</dimen>
+    <dimen name="font_fingerprint">13sp</dimen>
+    <dimen name="font_tab">11sp</dimen>
+
+    <!-- TV 专用键（tv_ 前缀；values/ 为兜底值，运行时由 values-television 覆盖） -->
+    <dimen name="tv_page_margin_h">56dp</dimen>
+    <dimen name="tv_page_margin_v">48dp</dimen>
+    <dimen name="tv_content_top">24dp</dimen>
+    <dimen name="tv_section_gap">32dp</dimen>
+    <dimen name="tv_card_gap">16dp</dimen>
+    <dimen name="tv_inline_gap">12dp</dimen>
+    <dimen name="tv_row_height">88dp</dimen>
+    <dimen name="tv_touch_target">64dp</dimen>
+    <dimen name="tv_button_h">64dp</dimen>
+    <dimen name="tv_rail_width">176dp</dimen>
+    <dimen name="tv_rail_row">72dp</dimen>
+    <dimen name="tv_pill_padding_h">16dp</dimen>
+    <dimen name="tv_pill_padding_v">8dp</dimen>
+    <dimen name="tv_pill_h">36dp</dimen>
+    <dimen name="tv_setting_row_h">64dp</dimen>
+    <dimen name="tv_segment_h">56dp</dimen>
+    <dimen name="tv_stepper_btn">56dp</dimen>
+    <dimen name="tv_stats_h">64dp</dimen>
+    <dimen name="tv_osd_margin_bottom">48dp</dimen>
+    <dimen name="tv_dialog_width">560dp</dimen>
+    <dimen name="tv_empty_illustration_w">240dp</dimen>
+    <dimen name="tv_empty_illustration_h">192dp</dimen>
+    <dimen name="tv_device_avatar">40dp</dimen>
+    <dimen name="tv_device_icon">24dp</dimen>
+    <dimen name="tv_nav_icon">32dp</dimen>
+    <dimen name="tv_loader_size">64dp</dimen>
+    <dimen name="tv_chevron_size">64dp</dimen>
+    <dimen name="tv_stats_bar_padding_h">20dp</dimen>
+    <dimen name="tv_stats_bar_padding_v">12dp</dimen>
+    <dimen name="tv_page_title_margin_bottom">8dp</dimen>
+    <dimen name="tv_stats_top">32dp</dimen>
+    <dimen name="tv_header_after">8dp</dimen>
+</resources>
