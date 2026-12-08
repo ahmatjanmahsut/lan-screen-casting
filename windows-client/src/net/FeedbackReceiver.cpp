@@ -1,6 +1,7 @@
 #include "FeedbackReceiver.h"
 
 #include <QDateTime>
+#include <QDebug>
 #include <QLoggingCategory>
 #include <QMutexLocker>
 #include <QUdpSocket>
@@ -86,9 +87,32 @@ void FeedbackReceiver::handleDatagram(const QByteArray& datagram) {
         case proto::FeedbackPacket::Nack:
             emit nackReceived(pkt.sessionTag, pkt.frameId, pkt.bitmap);
             break;
-        case proto::FeedbackPacket::KeyframeReq:
+        case proto::FeedbackPacket::KeyframeReq: {
+            // 同一会话 1s 内合并重复请求（TV 端 100ms 重发 3 次 + TCP 回退）：
+            // 一次 IDR 就足够恢复，合并掉重复可避免连续 IDR 造成码率抖动。
+            // 合并判定放在 HMAC 校验之后，伪造包无法吞掉合法请求。
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            bool merged = false;
+            {
+                QMutexLocker lock(&m_mutex);
+                auto it = m_sessions.find(pkt.sessionTag);
+                if (it == m_sessions.end()) return;
+                const qint64 lastMs = it.value().lastKeyframeReqMs;
+                if (lastMs != 0 && nowMs - lastMs < kKeyframeMergeMs) {
+                    ++it.value().mergedKeyframeReqs;
+                    merged = true;
+                } else {
+                    it.value().lastKeyframeReqMs = nowMs;
+                }
+            }
+            if (merged) {
+                qCDebug(lcFeedback) << "KEYFRAME_REQ 在合并窗口内，忽略重复请求 sessionTag="
+                                    << pkt.sessionTag;
+                break;
+            }
             emit keyframeRequested(pkt.sessionTag, quint8(pkt.reason));
             break;
+        }
         case proto::FeedbackPacket::StatsFast:
             emit statsFastReceived(pkt.sessionTag, pkt.frameId);
             break;

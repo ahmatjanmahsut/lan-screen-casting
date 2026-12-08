@@ -1,4 +1,4 @@
-// LanScreen Android TV 客户端 —— app 模块
+﻿// LanScreen Android TV 客户端 —— app 模块
 // compileSdk 35 / minSdk 28 / targetSdk 35，与架构文档保持一致
 plugins {
     id("com.android.application")
@@ -16,8 +16,8 @@ android {
         applicationId = "com.lanscreen.tv"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 5
+        versionName = "1.0.4"
     }
 
     buildTypes {
@@ -41,6 +41,10 @@ android {
     }
 
     testOptions {
+        unitTests {
+            // StreamReceiver 缺片路径的 lsc.rx 日志（android.util.Log）在 JVM 单测中返回默认值而非抛异常
+            isReturnDefaultValues = true
+        }
         unitTests.all { test ->
             // Windows + 非 ASCII 项目路径：测试 worker 的 argfile 编码必须与写入端一致
             test.systemProperty("file.encoding", "UTF-8")

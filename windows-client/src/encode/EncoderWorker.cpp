@@ -5,13 +5,19 @@
 #include <QLoggingCategory>
 #include <QMutexLocker>
 
+#include <algorithm>
+
 Q_LOGGING_CATEGORY(lcWorker, "lsc.encode.worker")
 
 namespace lsc {
 
 EncoderWorker::EncoderWorker(const EncoderConfig& config, EncoderBackend preferred,
                              EncoderManager* manager, QObject* parent)
-    : QThread(parent), m_config(config), m_preferred(preferred), m_manager(manager) {
+    : QThread(parent),
+      m_config(config),
+      m_preferred(preferred),
+      m_manager(manager),
+      m_keyframePolicy(config.keyframeIntervalMs) {
     m_bitrateKbps = config.bitrateKbps;
 }
 
@@ -36,6 +42,14 @@ void EncoderWorker::setBitrate(quint32 kbps) {
 
 void EncoderWorker::requestKeyframe() {
     QMutexLocker lock(&m_mutex);
+    m_keyframeRequested = true;
+    m_wait.wakeOne();
+}
+
+void EncoderWorker::requestKeyframeBurst(int count) {
+    QMutexLocker lock(&m_mutex);
+    m_keyframePolicy.requestBurst(QDateTime::currentMSecsSinceEpoch(), count);
+    // 突发第一帧立刻生效（不等下一帧才响应），后续由 KeyframePolicy 按间隔节奏补齐
     m_keyframeRequested = true;
     m_wait.wakeOne();
 }
@@ -87,6 +101,10 @@ void EncoderWorker::run() {
         CapturedFrame frame;
         bool haveFrame = false;
         bool keyframe = false;
+        bool burstDue = false;
+        bool timeDriven = false;
+        qint64 nowMs = 0;
+        qint64 sinceLastIdrMs = 0;
         quint32 bitrate = 0;
         {
             QMutexLocker lock(&m_mutex);
@@ -100,6 +118,15 @@ void EncoderWorker::run() {
             // STREAM_START 触发的关键帧请求会被空转吞掉，首帧就可能是 P 帧（黑屏）
             if (haveFrame) m_keyframeRequested = false;
             bitrate = m_bitrateKbps;
+            if (haveFrame) {
+                // 关键帧决策基于墙钟：静止画面 fps 降到 2 时也要能按时间恢复 IDR
+                nowMs = QDateTime::currentMSecsSinceEpoch();
+                burstDue = m_keyframePolicy.burstDue(nowMs);
+                if (!keyframe && !burstDue && m_keyframePolicy.timeDue(nowMs)) {
+                    timeDriven = true;
+                    sinceLastIdrMs = std::max<qint64>(0, m_keyframePolicy.msSinceLastIdr(nowMs));
+                }
+            }
             if (!haveFrame) {
                 m_wait.wait(&m_mutex, 10);
             }
@@ -126,6 +153,7 @@ void EncoderWorker::run() {
                     m_device.reset();
                 }
                 keyframe = true;
+                timeDriven = false;  // 重建编码器本身就强制 IDR，不再按“时间驱动”记账
             }
         }
 
@@ -151,23 +179,40 @@ void EncoderWorker::run() {
                              << m_config.height << "@" << m_config.fps;
             // 新编码器第一帧必须是 IDR：否则 TV 在收到下一个 GOP 前一直黑屏
             keyframe = true;
+            timeDriven = false;
         }
 
         if (bitrate != 0 && m_encoder) m_encoder->setBitrate(bitrate);
+        // 首帧冗余 / 时间驱动：两者都只看墙钟，与帧数 GOP 无关
+        if (burstDue || timeDriven) keyframe = true;
         if (keyframe && m_encoder) {
             m_encoder->requestKeyframe();
             // 日志最多 1s 一条：请求本身每次都生效，避免恢复期刷屏
-            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
             if (nowMs - m_lastKeyframeLogMs >= 1000) {
                 m_lastKeyframeLogMs = nowMs;
-                qCInfo(lcWorker).noquote()
-                    << QStringLiteral("lsc.tx: 强制关键帧 encoder=%1 size=%2x%3")
-                           .arg(m_info.backend)
-                           .arg(m_config.width)
-                           .arg(m_config.height);
+                if (timeDriven) {
+                    qCInfo(lcWorker).noquote()
+                        << QStringLiteral("lsc.tx: 时间驱动 IDR（距上次 %1ms）")
+                               .arg(sinceLastIdrMs);
+                } else if (burstDue) {
+                    qCInfo(lcWorker).noquote()
+                        << QStringLiteral("lsc.tx: 首帧冗余 IDR encoder=%1").arg(m_info.backend);
+                } else {
+                    qCInfo(lcWorker).noquote()
+                        << QStringLiteral("lsc.tx: 强制关键帧 encoder=%1 size=%2x%3")
+                               .arg(m_info.backend)
+                               .arg(m_config.width)
+                               .arg(m_config.height);
+                }
             }
         }
+        const bool submittedAsIdr = keyframe;
         m_encoder->submit(frame, keyframe);
+        if (submittedAsIdr) {
+            // 记录真正发出的 IDR：驱动时间驱动的下一次到期与突发剩余计数
+            QMutexLocker lock(&m_mutex);
+            m_keyframePolicy.onIdr(nowMs);
+        }
         m_encoder->pump();
     }
 

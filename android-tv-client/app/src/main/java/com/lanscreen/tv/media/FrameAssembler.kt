@@ -21,6 +21,12 @@ class FrameAssembler(private val fragSize: Int, private val callback: Callback) 
     interface Callback {
         fun onFrameComplete(frameId: Int, data: ByteArray, keyframe: Boolean, config: Boolean, sendTsUs: Long)
         fun onFrameTimeout(frameId: Int, fragCount: Int, missingFrags: IntArray)
+
+        /**
+         * 关键帧缺片超时（黑屏根治）：onFrameTimeout 之后补充回调，携带该帧 keyframe 标志
+         * （缺片帧可能是关键帧——丢一帧 IDR 就要等下一个 GOP）。仅缺片帧是关键帧时触发。
+         */
+        fun onKeyframeFrameTimeout(frameId: Int, fragCount: Int, missingFrags: IntArray) {}
         fun onDuplicateFragment()
     }
 
@@ -65,6 +71,7 @@ class FrameAssembler(private val fragSize: Int, private val callback: Callback) 
                     if (f != null) {
                         val missing = f.received.indices.filter { i -> !f.received[i] }
                         callback.onFrameTimeout(f.frameId, f.fragCount, missing.toIntArray())
+                        if (f.keyframe) callback.onKeyframeFrameTimeout(f.frameId, f.fragCount, missing.toIntArray())
                     }
                 }
             }
@@ -106,21 +113,25 @@ class FrameAssembler(private val fragSize: Int, private val callback: Callback) 
     }
 
     /** 周期调用（每 10ms）：触发缺片帧的 NACK 超时 */
+    private class TimedOutFrame(val frameId: Int, val fragCount: Int, val missing: IntArray, val keyframe: Boolean)
+
     @Synchronized
     fun checkTimeouts() {
         val now = System.currentTimeMillis()
         val it = pending.entries.iterator()
-        val timeouts = mutableListOf<Triple<Int, Int, IntArray>>()
+        val timeouts = mutableListOf<TimedOutFrame>()
         while (it.hasNext()) {
             val (frameId, frame) = it.next()
             if (now - frame.createdAt > timeoutMs) {
                 val missing = frame.received.indices.filter { i -> !frame.received[i] }
                 it.remove()
-                timeouts.add(Triple(frameId, frame.fragCount, missing.toIntArray()))
+                timeouts.add(TimedOutFrame(frameId, frame.fragCount, missing.toIntArray(), frame.keyframe))
             }
         }
-        for ((frameId, fragCount, missing) in timeouts) {
-            callback.onFrameTimeout(frameId, fragCount, missing)
+        for (f in timeouts) {
+            callback.onFrameTimeout(f.frameId, f.fragCount, f.missing)
+            // 关键帧缺片：紧随常规 NACK 超时回调（携带 frameId，供按帧限流的关键帧请求）
+            if (f.keyframe) callback.onKeyframeFrameTimeout(f.frameId, f.fragCount, f.missing)
         }
     }
 

@@ -3,11 +3,14 @@
 //
 // - 编码器在收到第一帧时才打开（此时才能拿到采集线程的 D3D11 device）；
 // - 帧队列上限 3，满时丢最旧（背压，架构 §5）；
-// - 输出经信号直接 fan-out 到各会话的 StreamSender。
+// - 输出经信号直接 fan-out 到各会话的 StreamSender；
+// - 关键帧调度（KeyframePolicy）：KEYFRAME_REQ 请求、会话开始后的首帧冗余突发、
+//   以及按墙钟的时间驱动 IDR（与 fps 解耦，静止画面也能每秒恢复）。
 
 #include "capture/CaptureTypes.h"
 #include "encode/EncoderManager.h"
 #include "encode/IEncoder.h"
+#include "encode/KeyframePolicy.h"
 
 #include <QMutex>
 #include <QQueue>
@@ -27,7 +30,11 @@ public:
 
     void enqueue(const CapturedFrame& frame);
     void setBitrate(quint32 kbps);
+    // 下一次编码帧强制 IDR（KEYFRAME_REQ / QoS / 会话加入）。
     void requestKeyframe();
+    // 首帧冗余：会话开始后连续 count 个 IDR，相邻间隔 ≥ KeyframePolicy 的 burstSpacingMs。
+    // count<0 用默认（3）。突发与 requestKeyframe 一样会立刻生效。
+    void requestKeyframeBurst(int count = -1);
     void stopWorker();
 
     bool isOpened() const;
@@ -55,6 +62,7 @@ private:
     quint32 m_bitrateKbps = 16000;
     bool m_keyframeRequested = true;
     bool m_running = true;
+    KeyframePolicy m_keyframePolicy;   // 时间驱动 IDR + 首帧冗余（受 m_mutex 保护）
     qint64 m_lastKeyframeLogMs = 0;   // lsc.tx 关键帧日志节流（请求本身不节流）
     DevicePtr m_device;
     std::unique_ptr<IEncoder> m_encoder;

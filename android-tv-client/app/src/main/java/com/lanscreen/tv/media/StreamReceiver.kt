@@ -32,6 +32,17 @@ class StreamReceiver(
         private const val TAG = "StreamReceiver"
         private const val STATS_INTERVAL_MS = 2000L
         private const val MAX_LOGGED_FAILURES = 3
+
+        /**
+         * 关键帧缺片（黑屏根治）：KEYFRAME_REQ reason（protocol.md §7.2：
+         * 1 启动 / 2 丢包 / 3 解码错误 / 4 配置变更 / 5 恢复）。缺片属于丢包。
+         */
+        const val KEYFRAME_REASON_PACKET_LOSS = 2
+        /** 同一缺片关键帧最多请求 2 次，间隔 100ms（避免风暴；之后由解码器/心跳路径兜底） */
+        const val KEYFRAME_REQUEST_MAX_ATTEMPTS = 2
+        const val KEYFRAME_REQUEST_RETRY_MS = 100L
+        /** 缺片请求记录的 TTL（组帧窗口仅 64 帧 ≈ 1s，超时即视为新事件） */
+        const val KEYFRAME_REQUEST_TTL_MS = 1000L
     }
 
     /** 接收统计（STATS_REPORT 用） */
@@ -56,6 +67,12 @@ class StreamReceiver(
         fun onVideoConfig(configData: ByteArray)
         fun onAudioFrame(frameId: Int, data: ByteArray)
         fun onVideoFrameLost(frameId: Int, fragCount: Int, missingFrags: IntArray)
+
+        /**
+         * 关键帧缺片超时（黑屏根治）：缺片帧是关键帧 → 请求方应立即发 KEYFRAME_REQ（reason=2 丢包）。
+         * 同一帧最多 2 次/间隔 100ms 由 StreamReceiver 限流；frameId 供诊断关联。
+         */
+        fun onKeyframeMissing(frameId: Int, missingCount: Int) {}
         fun onStats(stats: Stats)
     }
 
@@ -132,10 +149,38 @@ class StreamReceiver(
             }
             listener?.onVideoFrameLost(frameId, fragCount, missingFrags)
         }
+        override fun onKeyframeFrameTimeout(frameId: Int, fragCount: Int, missingFrags: IntArray) {
+            onKeyframeMissingTimeout(frameId, missingFrags)
+        }
         override fun onDuplicateFragment() {
             recoveredCount.incrementAndGet()
         }
     })
+
+    /** 关键帧缺片请求节流：同一帧最多 2 次/间隔 100ms */
+    private val keyframeGate = KeyframeRequestGate(
+        maxAttempts = KEYFRAME_REQUEST_MAX_ATTEMPTS,
+        retryIntervalMs = KEYFRAME_REQUEST_RETRY_MS,
+        ttlMs = KEYFRAME_REQUEST_TTL_MS,
+    )
+
+    /**
+     * 关键帧缺片超时（黑屏根治）：缺片帧是关键帧时立即请求 IDR——
+     * 丢一帧 IDR 只能等下一个 GOP（桌面静止时编码器可能 30s 才有新 IDR）。
+     * 同一 frameId 最多 2 次、间隔 100ms（keyframeGate），避免缺片风暴。
+     */
+    private fun onKeyframeMissingTimeout(frameId: Int, missingFrags: IntArray, nowMs: Long = System.currentTimeMillis()) {
+        val attempt = keyframeGate.acquire(frameId, nowMs)
+        if (attempt <= 0) return
+        Log.i(TAG, "lsc.rx: 关键帧缺片请求 IDR frameId=$frameId missing=${missingFrags.size} " +
+            "attempt=$attempt/$KEYFRAME_REQUEST_MAX_ATTEMPTS")
+        listener?.onKeyframeMissing(frameId, missingFrags.size)
+    }
+
+    /** 仅供单元测试：直接驱动关键帧缺片路径，可注入时钟（生产代码不得调用） */
+    fun onKeyframeMissingTimeoutForTest(frameId: Int, missingFrags: IntArray, nowMs: Long) {
+        onKeyframeMissingTimeout(frameId, missingFrags, nowMs)
+    }
 
     /** 绑定 socket；端口冲突时按 ports.md 回退尝试 +1、+2。 */
     private fun bindSocket(preferred: Int): DatagramSocket? {
@@ -190,6 +235,8 @@ class StreamReceiver(
             while (running.get()) {
                 try { Thread.sleep(STATS_INTERVAL_MS) } catch (_: InterruptedException) { break }
                 if (running.get()) logStats()
+                // 缺片请求节流记录清理（组帧窗口仅 64 帧，超过 TTL 的记录不会再命中）
+                try { keyframeGate.sweepExpired(System.currentTimeMillis()) } catch (_: Exception) {}
             }
         }.also { it.isDaemon = true; it.start() }
         return actualVideoPort
@@ -197,6 +244,7 @@ class StreamReceiver(
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        keyframeGate.reset()
         try { videoSocket?.close() } catch (_: Exception) {}
         try { audioSocket?.close() } catch (_: Exception) {}
         videoThread?.join(500)
@@ -213,9 +261,10 @@ class StreamReceiver(
         videoSalt = keys.videoSalt
         audioKey = keys.audioKey
         audioSalt = keys.audioSalt
-        // 新 sessionTag 是新 epoch：清空重放窗口与组帧状态
+        // 新 sessionTag 是新 epoch：清空重放窗口、组帧状态与缺片请求节流
         videoReplay.reset()
         audioReplay.reset()
+        keyframeGate.reset()
         sessionTag = tag
         // 只打印长度，绝不打印密钥内容：用于判断"密钥没注入"导致的解密失败
         Log.i(TAG, "lsc.rx: 注入会话 tag=${hex32(tag)} videoKey=${keys.videoKey.size}B " +
@@ -229,6 +278,7 @@ class StreamReceiver(
         videoKey = ByteArray(0); videoSalt = ByteArray(0)
         audioKey = ByteArray(0); audioSalt = ByteArray(0)
         videoReplay.reset(); audioReplay.reset()
+        keyframeGate.reset()
     }
 
     private fun threadLoop(

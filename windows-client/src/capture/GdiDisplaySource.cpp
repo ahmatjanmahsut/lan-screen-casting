@@ -360,10 +360,15 @@ bool GdiWorker::createSurfaces() {
     desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DYNAMIC;
-    desc.BindFlags = 0;
+    // DYNAMIC 纹理必须至少有一个 bind flag：BindFlags=0 时 D3D11 返回 E_INVALIDARG
+    // （本机 AMD 驱动实测 0x80070057），GDI 回退后端会一帧都出不来（电视黑屏）。
+    // 用 SHADER_RESOURCE 而不是 0，上传/复制语义（Map WRITE_DISCARD + CopySubresourceRegion）不变。
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &m_bgra)) || !m_bgra) {
-        qCWarning(lcGdi) << "GDI 采集：创建 BGRA 上传纹理失败";
+    const HRESULT texHr = m_device->CreateTexture2D(&desc, nullptr, &m_bgra);
+    if (FAILED(texHr) || !m_bgra) {
+        qCWarning(lcGdi) << "GDI 采集：创建 BGRA 上传纹理失败" << Qt::hex << quint32(texHr)
+                         << Qt::dec << m_regionW << "x" << m_regionH;
         releaseSurfaces();
         return false;
     }

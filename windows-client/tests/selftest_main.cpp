@@ -13,12 +13,15 @@
 #include "core/LayoutModel.h"
 #include "encode/AnnexB.h"
 #include "encode/EncoderManager.h"
+#include "encode/EncoderWorker.h"
+#include "encode/KeyframePolicy.h"
 #include "encode/MfEncoder.h"
 #if LSC_WITH_FFMPEG
 #include "encode/FfmpegEncoder.h"
 #endif
 #include "net/ControlServer.h"
 #include "net/DiscoveryResponder.h"
+#include "net/FeedbackReceiver.h"
 #include "net/StreamSender.h"
 #include "protocol/Protocol.h"
 #include "security/Crypto.h"
@@ -748,7 +751,10 @@ void testCaptureFallback(bool skip) {
           QStringLiteral("后端摘要可用于状态栏（%1）").arg(summary));
     check(afterStop == QLatin1String("NONE"), QStringLiteral("停止采集后后端为 NONE"),
           afterStop);
-    if (CaptureEngine::isRemoteSession()) {
+    if (CaptureEngine::isRemoteSession() && backend != QLatin1String("DXGI")) {
+        // 该断言本意：RDP 会话下 DuplicateOutput 返回 E_ACCESSDENIED 时，回退链必须落到 GDI。
+        // Win11 24H2+ 的 RDP 会话也支持 DXGI 桌面复制（本机 25H2 实测可用，后端=DXGI），
+        // 此时根本不走回退分支；条件收窄到"DXGI 不可用"的情形，断言仍有意义。
         check(backend == QLatin1String("GDI"), QStringLiteral("RDP 会话下已回退 GDI"), backend);
     }
 }
@@ -778,6 +784,185 @@ void testEncoderPresets() {
           QStringLiteral("h264_mf 不设置 preset"));
 }
 #endif
+
+// ---------------------------------------------------------------- 关键帧策略
+// 黑屏根因回归：GOP 按帧数配置，静止画面 fps 降到 2 时 60 帧 GOP = 30s。
+// 策略只看墙钟：1s 到期强制 IDR + 会话开始后连发 3 个 IDR（间隔 100ms）。
+void testKeyframePolicy() {
+    std::printf("\n== 关键帧策略（时间驱动 IDR + 首帧三连） ==\n");
+    KeyframePolicy p;  // 默认 1000ms / 3 帧 / 100ms
+    check(p.intervalMs() == 1000, QStringLiteral("默认时间驱动间隔 1000ms"));
+    check(p.timeDue(1000) && p.msSinceLastIdr(1000) < 0,
+          QStringLiteral("从未出过 IDR 时视为到期"));
+    p.onIdr(1000);
+    check(p.idrCount() == 1, QStringLiteral("记录已发出的 IDR 计数"));
+    // 静止画面 fps=2（帧间隔 500ms）：1s 内不该再插 IDR，1s 后必须插入
+    check(!p.timeDue(1500), QStringLiteral("距上次 500ms 不强制 IDR（fps=2 场景）"));
+    check(p.timeDue(2000), QStringLiteral("距上次 1000ms 强制 IDR（与 fps 解耦）"));
+    check(p.timeDue(31000), QStringLiteral("30s 无 IDR（静止）也按时间到期"));
+
+    KeyframePolicy burst;
+    check(!burst.burstPending(), QStringLiteral("未请求时不突发"));
+    burst.requestBurst(0);
+    check(burst.burstPending() && burst.burstDue(0), QStringLiteral("会话开始立刻突发 IDR"));
+    burst.onIdr(0);
+    check(burst.burstRemaining() == 2, QStringLiteral("突发剩余 2 帧"));
+    check(!burst.burstDue(99), QStringLiteral("突发间隔内（99ms）不重复插 IDR"));
+    check(burst.burstDue(100), QStringLiteral("100ms 后补第 2 个突发 IDR"));
+    burst.onIdr(100);
+    check(burst.burstRemaining() == 1 && burst.burstDue(200),
+          QStringLiteral("200ms 后补第 3 个突发 IDR"));
+    burst.onIdr(200);
+    check(!burst.burstPending() && !burst.burstDue(5000),
+          QStringLiteral("三连 IDR 发完不再突发"));
+
+    KeyframePolicy fast(300);
+    fast.onIdr(0);
+    check(!fast.timeDue(299) && fast.timeDue(300), QStringLiteral("间隔可配（300ms）"));
+    check(fast.msSinceLastIdr(450) == 450, QStringLiteral("距上次 IDR 毫秒数可用于日志"));
+}
+
+// ---------------------------------------------------------------- 编码线程关键帧调度（端到端）
+// 验证 EncoderWorker 的接线：requestKeyframeBurst → submit(frame, forceKeyframe=true)，
+// 以及时间驱动 IDR。GOP 故意拉到 900 帧（30s，模拟静止画面 fps 降到 2 的现场），
+// 1s 之后还能出现的关键帧只可能来自本逻辑。
+void testEncoderKeyframeSchedule(bool skip) {
+    std::printf("\n== 编码线程关键帧调度（端到端） ==\n");
+    if (skip) {
+        std::printf("  [SKIP] 按要求跳过\n");
+        return;
+    }
+
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
+        std::printf("  [SKIP] 创建 DXGI 工厂失败\n");
+        ++g_environmentUnavailable;
+        return;
+    }
+    IDXGIAdapter1* adapter = nullptr;
+    factory->EnumAdapters1(0, &adapter);
+    ID3D11Device* device = nullptr;
+    D3D_FEATURE_LEVEL level{};
+    const HRESULT devHr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                                            D3D11_SDK_VERSION, &device, &level, nullptr);
+    if (adapter) adapter->Release();
+    factory->Release();
+    if (FAILED(devHr) || !device) {
+        std::printf("  [SKIP] 创建 D3D11 设备失败\n");
+        ++g_environmentUnavailable;
+        return;
+    }
+
+    EncoderConfig cfg;
+    cfg.codec = Codec::H264;
+    cfg.width = 320;
+    cfg.height = 240;
+    cfg.fps = 30;
+    cfg.bitrateKbps = 1000;
+    cfg.gopMs = 30000;  // 900 帧 GOP：排除 GOP 自身产生 IDR
+    cfg.keyframeIntervalMs = 1000;
+
+    EncoderManager manager;
+    EncoderWorker worker(cfg, EncoderBackend::Auto, &manager);
+    const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
+    QVector<QPair<qint64, bool>> produced;  // (到达时刻 ms, 是否关键帧)
+    QString backendName;
+    bool openFailed = false;
+    QString openError;
+    QObject::connect(&worker, &EncoderWorker::opened, &worker,
+                     [&](const EncoderInfo& info, const EncoderCapacity&) {
+                         backendName = info.backend;
+                     });
+    QObject::connect(&worker, &EncoderWorker::encoded, &worker,
+                     [&](const EncodedPacket& p) {
+                         if (p.configPacket) return;
+                         produced.append({QDateTime::currentMSecsSinceEpoch() - t0, p.keyframe});
+                     });
+    QObject::connect(&worker, &EncoderWorker::openFailed, &worker,
+                     [&](quint16, const QString& text) {
+                         openFailed = true;
+                         openError = text;
+                     });
+
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = UINT(cfg.width);
+    desc.Height = UINT(cfg.height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ID3D11Texture2D* texture = nullptr;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture)) || !texture) {
+        std::printf("  [SKIP] 创建 NV12 纹理失败\n");
+        device->Release();
+        ++g_environmentUnavailable;
+        return;
+    }
+
+    worker.start();
+    // 模拟 STREAM_START：会话开始请求首帧三连 IDR
+    worker.requestKeyframeBurst();
+
+    CapturedFrame frame;
+    frame.texture = makeTexturePtr(texture);  // 引用移交给 frame.texture
+    frame.device = makeDevicePtr(device);
+    device->AddRef();
+    frame.width = cfg.width;
+    frame.height = cfg.height;
+
+    // 400ms 一帧（≈2.5fps，静止画面场景），共 8 帧 ≈ 2.8s
+    for (int i = 0; i < 8 && !openFailed; ++i) {
+        frame.frameId = quint64(i + 1);
+        frame.ptsUs = qint64(i) * 400000;
+        worker.enqueue(frame);
+        const qint64 waitUntil = QDateTime::currentMSecsSinceEpoch() + 400;
+        while (QDateTime::currentMSecsSinceEpoch() < waitUntil) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            QThread::msleep(2);
+        }
+    }
+    // 收尾：给编码器 800ms 把缓冲吐完
+    {
+        const qint64 drainUntil = QDateTime::currentMSecsSinceEpoch() + 800;
+        while (QDateTime::currentMSecsSinceEpoch() < drainUntil) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            QThread::msleep(2);
+        }
+    }
+    worker.stopWorker();
+
+    if (openFailed) {
+        std::printf("  [SKIP] 编码器打开失败：%s\n", openError.toUtf8().constData());
+        ++g_environmentUnavailable;
+        return;
+    }
+
+    int keyframes = 0;
+    int keyframesAfter1500 = 0;
+    QString stamps;
+    for (const auto& p : produced) {
+        if (!p.second) continue;
+        ++keyframes;
+        if (p.first >= 1500) ++keyframesAfter1500;
+        if (!stamps.isEmpty()) stamps.append(QLatin1Char(','));
+        stamps.append(QString::number(p.first));
+    }
+    std::printf("        后端 %s，输出 %d 包，关键帧 %d 个（%s ms，总时长 %lld ms）\n",
+                backendName.toUtf8().constData(), int(produced.size()), keyframes,
+                stamps.toUtf8().constData(),
+                static_cast<long long>(QDateTime::currentMSecsSinceEpoch() - t0));
+    check(produced.size() >= 6, QStringLiteral("编码输出包（%1）").arg(produced.size()));
+    check(keyframes >= 3, QStringLiteral("首帧冗余：至少 3 个 IDR（%1）").arg(keyframes));
+    check(keyframes < produced.size(),
+          QStringLiteral("P 帧仍在：不是每帧都强制 IDR（%1/%2）")
+              .arg(keyframes)
+              .arg(produced.size()));
+    check(keyframesAfter1500 >= 1,
+          QStringLiteral("时间驱动 IDR：1.5s 后仍有关键帧（900 帧 GOP 下只能来自本逻辑）"));
+}
 
 // ---------------------------------------------------------------- 编码
 void testEncode(bool skip) {
@@ -1606,6 +1791,91 @@ void testStreamSender() {
           QStringLiteral("%1/%2").arg(assembled.size()).arg(payload.size()));
 }
 
+// ---------------------------------------------------------------- 反馈通道 KEYFRAME_REQ
+// 现场证据：TV 端 FeedbackSender 有 KEYFRAME_REQ（UDP 47824，100ms×3 + TCP 回退），
+// 服务端必须回一个 IDR，否则丢一次 IDR 就要黑屏到下一个 GOP。
+void testFeedbackKeyframe() {
+    std::printf("\n== 反馈通道 KEYFRAME_REQ（UDP 47824） ==\n");
+    FeedbackReceiver receiver;
+    QString error;
+    // 用测试端口，避免和正在运行的 lanscreen.exe（47824）抢端口
+    if (!receiver.startReceiver(quint16(proto::kFeedbackPort + 20), &error)) {
+        std::printf("  [SKIP] %s\n", error.toUtf8().constData());
+        ++g_environmentUnavailable;
+        return;
+    }
+    std::printf("        反馈端口 %u\n", receiver.port());
+
+    crypto::SessionKeyMaterial keys;
+    keys.ctrlKeyC2S = crypto::randomBytes(32);
+    const quint32 sessionTag = 0x5A5A0001;
+    receiver.registerSession(sessionTag, keys);
+
+    std::atomic<int> keyframeSignals{0};
+    int lastReason = 0;
+    QObject::connect(&receiver, &FeedbackReceiver::keyframeRequested, &receiver,
+                     [&](quint32 tag, quint8 reason) {
+                         Q_UNUSED(tag)
+                         lastReason = int(reason);
+                         keyframeSignals.fetch_add(1);
+                     });
+
+    QUdpSocket tx;
+    tx.bind(QHostAddress::LocalHost, 0);
+    auto sendRequest = [&](quint32 seq, quint8 reason, bool validHmac) {
+        proto::FeedbackPacket p;
+        p.type = proto::FeedbackPacket::KeyframeReq;
+        p.sessionTag = sessionTag;
+        p.feedbackSeq = seq;
+        p.frameId = 0;
+        p.reason = reason;
+        QByteArray datagram = proto::buildFeedbackPacket(p);
+        QByteArray mac = crypto::hmacSha256(keys.ctrlKeyC2S, datagram).left(8);
+        if (!validHmac) mac[0] = char(mac.at(0) ^ 0xFF);
+        datagram.append(mac);
+        tx.writeDatagram(datagram, QHostAddress::LocalHost, receiver.port());
+    };
+    auto waitForCount = [&](int target, int timeoutMs) {
+        const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + timeoutMs;
+        while (keyframeSignals.load() < target &&
+               QDateTime::currentMSecsSinceEpoch() < deadline) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(2);
+        }
+        return keyframeSignals.load();
+    };
+
+    // 1) HMAC 非法：必须丢弃，且不能占用合并窗口
+    sendRequest(1, 2, false);
+    const int afterBadHmac = waitForCount(1, 300);
+    check(afterBadHmac == 0, QStringLiteral("HMAC 非法的 KEYFRAME_REQ 被丢弃"),
+          QStringLiteral("收到 %1 个回调").arg(afterBadHmac));
+
+    // 2) 合法请求：回调一次，reason 透传
+    sendRequest(2, 2, true);
+    const int afterFirst = waitForCount(1, 1500);
+    check(afterFirst == 1, QStringLiteral("合法 KEYFRAME_REQ 触发一次回调"),
+          QStringLiteral("收到 %1 个回调").arg(afterFirst));
+    check(lastReason == 2, QStringLiteral("reason 透传到编排层"), QString::number(lastReason));
+
+    // 3) 同一秒内的重发（TV 100ms×3）：合并成一次
+    sendRequest(3, 2, true);
+    sendRequest(4, 2, true);
+    const int afterRetries = waitForCount(2, 400);
+    check(afterRetries == 1, QStringLiteral("1s 内的重复请求被合并"),
+          QStringLiteral("收到 %1 个回调").arg(afterRetries));
+
+    // 4) 合并窗口过后：再次响应（TV 每 1s 请求也能恢复）
+    QThread::msleep(1050);
+    sendRequest(5, 3, true);
+    const int afterWindow = waitForCount(2, 1500);
+    check(afterWindow == 2, QStringLiteral("合并窗口（1s）后的新请求再次响应"),
+          QStringLiteral("收到 %1 个回调").arg(afterWindow));
+    check(lastReason == 3, QStringLiteral("新请求的 reason 更新"), QString::number(lastReason));
+
+    receiver.stopReceiver();
+}
+
 // ---------------------------------------------------------------- 发现服务
 void testDiscovery() {
     std::printf("\n== 发现服务（UDP 47820 + mDNS） ==\n");
@@ -1919,9 +2189,12 @@ int main(int argc, char* argv[]) {
 #if LSC_WITH_FFMPEG
     testEncoderPresets();
 #endif
+    testKeyframePolicy();
+    testEncoderKeyframeSchedule(skipEncode);
     testEncode(skipEncode);
     testDiscovery();
     testStreamSender();
+    testFeedbackKeyframe();
     if (!skipControl) testControlLoopback();
     if (!skipControl) testControlPairDuringConsent();
 

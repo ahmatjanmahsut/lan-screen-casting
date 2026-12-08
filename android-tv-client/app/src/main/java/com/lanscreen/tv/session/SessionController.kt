@@ -49,6 +49,13 @@ class SessionController(
     /** 视频接收端口：媒体 socket 实际绑定后再更新（可能因端口冲突回退） */
     @Volatile var videoPort: Int = videoPort
 
+    /**
+     * 服务端 STREAM_CONFIG_ACK 实际生效的编码格式。
+     * 客户端请求里可能偏好 H.265，但服务端可能协商为 H.264；解码器必须按此值配置，
+     * 否则会用错解码器（真机复现：请求 H.265、服务端发 H.264 → HEVC 解码器报错 → 黑屏）。
+     */
+    @Volatile var negotiatedCodec: com.lanscreen.tv.proto.Codec = com.lanscreen.tv.proto.Codec.AUTO
+
     private val _state = MutableStateFlow(SessionState.IDLE)
     val state: StateFlow<SessionState> get() = _state
 
@@ -207,6 +214,7 @@ class SessionController(
                         onSessionReady?.invoke(ev.sessionTag, ev.feedbackPort)
                     }
                     is ControlEvent.StreamConfigAck -> {
+                        negotiatedCodec = com.lanscreen.tv.proto.Codec.from(ev.codec)
                         _stateText.value = "画质已生效 ${ev.width}x${ev.height}@${ev.fps}"
                     }
                     is ControlEvent.StreamStart -> {

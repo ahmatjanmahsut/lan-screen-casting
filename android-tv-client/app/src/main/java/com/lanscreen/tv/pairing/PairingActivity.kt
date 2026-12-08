@@ -179,6 +179,19 @@ class PairingActivity : AppCompatActivity() {
                 setResult(RESULT_OK)
                 finish()
             }
+            // 已信任设备重连时服务端不会再回 PAIR_RESULT，而是直接 AUTH_OK/STREAM_START。
+            // 若不在这里收尾，配对页会一直盖在播放页上面（真机复现：流已在推、页面卡在 SAS 码）。
+            is com.lanscreen.tv.control.ControlEvent.AuthOk -> {
+                Log.i(TAG, "认证成功（已信任设备），关闭配对页")
+                pill.setState(PillView.State.CONNECTED, getString(R.string.pill_connected))
+                setResult(RESULT_OK)
+                finish()
+            }
+            is com.lanscreen.tv.control.ControlEvent.StreamStart -> {
+                Log.i(TAG, "收到 STREAM_START，关闭配对页")
+                setResult(RESULT_OK)
+                finish()
+            }
             is com.lanscreen.tv.control.ControlEvent.Error -> {
                 Log.e(TAG, "配对失败事件 code=0x${Integer.toHexString(ev.code)}: ${ev.text}")
                 status.text = when (ev.code) {

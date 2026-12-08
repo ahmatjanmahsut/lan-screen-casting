@@ -4,6 +4,7 @@ import android.app.AlertDialog
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
@@ -49,6 +50,7 @@ import java.util.concurrent.Executors
 class PlaybackActivity : AppCompatActivity() {
 
     companion object {
+        private const val TAG = "PlaybackActivity"
         const val EXTRA_DEVICE_HOST = "host"
         const val EXTRA_DEVICE_PORT = "port"
         const val EXTRA_DEVICE_NAME = "name"
@@ -59,7 +61,8 @@ class PlaybackActivity : AppCompatActivity() {
         private const val STATS_AUTO_HIDE_MS = 5000L
         /** 顶部 lsc.rx 状态条刷新周期 */
         private const val RX_STATUS_INTERVAL_MS = 1000L
-        /** KEYFRAME_REQ reason（protocol.md §7：1 用户动作/2 丢包/3 解码错误/4 配置变更/5 恢复） */
+        /** KEYFRAME_REQ reason（protocol.md §7.2：1 启动/2 丢包/3 解码错误/4 配置变更/5 恢复） */
+        private const val KEYFRAME_REASON_STARTUP = 1
         private const val KEYFRAME_REASON_DECODE_ERROR = 3
     }
 
@@ -266,7 +269,11 @@ class PlaybackActivity : AppCompatActivity() {
         override fun onVideoConfig(configData: ByteArray) {
             lastCsd = configData
             try {
-                lastConfig = currentConfig()
+                // 以服务端 STREAM_CONFIG_ACK 的编码格式为准；未收到 ACK 时才退回本地请求值。
+                // 真机复现：客户端偏好 H.265、服务端实际发 H.264，若按请求值配置会创建 HEVC 解码器 → 黑屏。
+                val acked = session.negotiatedCodec
+                val requested = currentConfig()
+                lastConfig = if (acked != Codec.AUTO) requested.copy(codec = acked) else requested
             } catch (_: Exception) {}
             decodeExecutor.execute {
                 val d = decoder ?: return@execute
@@ -284,6 +291,11 @@ class PlaybackActivity : AppCompatActivity() {
         override fun onVideoFrameLost(frameId: Int, fragCount: Int, missingFrags: IntArray) {
             // UDP NACK 优先；超长帧自动转 KEYFRAME_REQ；UDP 连发 3 次仍无 IDR 由 FeedbackSender 回调 TCP 回退
             feedback?.sendNack(frameId, fragCount, missingFrags)
+        }
+
+        override fun onKeyframeMissing(frameId: Int, missingCount: Int) {
+            // 关键帧缺片（黑屏根治）：StreamReceiver 已按帧限流（同帧 2 次/100ms），这里立即发 KEYFRAME_REQ
+            feedback?.requestKeyframe(StreamReceiver.KEYFRAME_REASON_PACKET_LOSS)
         }
 
         override fun onStats(stats: StreamReceiver.Stats) {}
@@ -415,6 +427,10 @@ class PlaybackActivity : AppCompatActivity() {
                 r.applySession(tag, keys)
                 feedback?.setSession(tag, keys.ctrlKeyC2S)
                 feedback?.retarget(session.currentHost(), feedbackPort)
+                // 注入会话后立即主动请求一次 IDR（黑屏根治）：
+                // 首帧可能在 socket/密钥就绪前发出，缺片或漏收后只能等下一个 GOP；
+                // 等 KEYFRAME_REQ 立即发，100ms/200ms 无 IDR 自动回退 TCP（覆盖该竞态）。
+                requestInitialKeyframe()
                 // 绑定输入并进入控制模式（此前从未调用 bind/enterControl → 输入链路实际不存在）
                 session.controlClient()?.let { c ->
                     handler.post {
@@ -440,6 +456,17 @@ class PlaybackActivity : AppCompatActivity() {
                 session.setQuality(currentConfig())
             }
         }
+    }
+
+    /**
+     * 播放开始时的主动关键帧请求（黑屏根治）：
+     * 进入播放页并注入会话后立即发 KEYFRAME_REQ（reason=1 启动），不等解码器报错——
+     * 覆盖"首帧在 socket/密钥就绪前发出"的竞态：即使 PC 首个 IDR 已丢，服务端也会立即补发一个。
+     * 非流式会话（尚未认证/已断开）下 feedback 未注入 sessionTag，服务端校验后直接丢弃，无副作用。
+     */
+    private fun requestInitialKeyframe() {
+        Log.i(TAG, "lsc.rx: 播放开始，主动请求 IDR")
+        feedback?.requestKeyframe(KEYFRAME_REASON_STARTUP)
     }
 
     private fun maybePromptPin() {

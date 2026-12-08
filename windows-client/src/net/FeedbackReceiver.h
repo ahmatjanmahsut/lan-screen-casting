@@ -21,6 +21,10 @@ namespace lsc {
 class FeedbackReceiver : public QThread {
     Q_OBJECT
 public:
+    // KEYFRAME_REQ 合并窗口：TV 端 100ms 重发 3 次 + TCP 回退（协议 §10），
+    // 服务端一次 IDR 就够；同一会话 1s 内的重复请求合并成一次。
+    static constexpr qint64 kKeyframeMergeMs = 1000;
+
     explicit FeedbackReceiver(QObject* parent = nullptr);
     ~FeedbackReceiver() override;
 
@@ -35,6 +39,7 @@ public:
 
 signals:
     void nackReceived(quint32 sessionTag, quint32 frameId, const QByteArray& bitmap);
+    // KEYFRAME_REQ 已通过 HMAC 校验，且通过了 1s 合并窗口
     void keyframeRequested(quint32 sessionTag, quint8 reason);
     void statsFastReceived(quint32 sessionTag, quint32 frameId);
     void receiveError(const QString& text);
@@ -47,6 +52,8 @@ private:
         QByteArray hmacKey;
         quint32 lastSeq = 0;
         qint64 lastSeqMs = 0;
+        qint64 lastKeyframeReqMs = 0;    // KEYFRAME_REQ 合并窗口起点
+        quint32 mergedKeyframeReqs = 0;  // 被合并掉的重复请求数（诊断）
     };
     void handleDatagram(const QByteArray& datagram);
 

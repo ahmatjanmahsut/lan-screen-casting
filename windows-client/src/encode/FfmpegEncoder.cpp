@@ -199,6 +199,14 @@ bool FfmpegEncoder::openCodec(const QString& name, ID3D11Device* device) {
     av_opt_set(m_ctx->priv_data, "rc", m_config.rc == RateControl::CBR ? "cbr" : "vbr", 0);
     av_opt_set(m_ctx->priv_data, "zerolatency", "1", 0);
     av_opt_set(m_ctx->priv_data, "delay", "0", 0);
+    // 强制 IDR：硬件编码器的“强制 I 帧”默认往往只是非 IDR 的 I 帧
+    // （AMF forced_idr=0、NVENC forced-idr=0），没有 SPS/PPS 的前导 IDR，TV 无法从该帧起解码，
+    // 表现为 KEYFRAME_REQ 之后依然黑屏。按后端打开 forced IDR；未知键名忽略，不影响软件编码器。
+    for (const char* key : {"forced_idr", "forced-idr"}) {
+        if (av_opt_set(m_ctx->priv_data, key, "1", 0) >= 0) {
+            qCDebug(lcFfmpeg) << "编码器" << name << "启用强制 IDR 选项" << key;
+        }
+    }
 
     if (device && setupHardwareFrames(device)) {
         m_useHwFrames = true;

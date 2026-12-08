@@ -116,14 +116,33 @@ bool SessionOrchestrator::init(const QString& layoutPath, QString* error) {
                 });
         connect(m_feedback.get(), &FeedbackReceiver::keyframeRequested, this,
                 [this](quint32 sessionTag, quint8 reason) {
-                    Q_UNUSED(reason)
-                    QMutexLocker lock(&m_groupsMutex);
-                    for (Group* g : m_groups) {
-                        if (g->senders.contains(sessionTag)) {
-                            g->encoder->requestKeyframe();
-                            return;
+                    // TV 的 KEYFRAME_REQ（UDP 47824，100ms 重发 3 次 + TCP 回退）：
+                    // 服务端必须回一个 IDR，否则丢一次 IDR 就要等下一个 GOP——
+                    // 桌面静止时 fps 降到 2，60 帧 GOP 就是 30 秒黑屏。
+                    EncoderWorker* encoder = nullptr;
+                    {
+                        QMutexLocker lock(&m_groupsMutex);
+                        for (Group* g : m_groups) {
+                            if (g->senders.contains(sessionTag)) {
+                                encoder = g->encoder;
+                                break;
+                            }
                         }
                     }
+                    if (!encoder) {
+                        // 未开始串流 / 会话已关闭：忽略但留痕（接收侧已做 1s 合并）
+                        qCInfo(lcOrchestrator).noquote()
+                            << QStringLiteral(
+                                   "lsc.tx: 收到 KEYFRAME_REQ reason=%1 sessionTag=%2，"
+                                   "当前没有编码器（未开始串流），忽略")
+                                   .arg(reason)
+                                   .arg(sessionTag);
+                        return;
+                    }
+                    encoder->requestKeyframe();
+                    qCInfo(lcOrchestrator).noquote()
+                        << QStringLiteral("lsc.tx: 收到 KEYFRAME_REQ reason=%1 → 强制 IDR")
+                               .arg(reason);
                 });
     }
 
@@ -482,9 +501,11 @@ void SessionOrchestrator::onInputEvent(ControlSession* session, const proto::Inp
 }
 
 void SessionOrchestrator::onKeyframeRequest(ControlSession* session, quint8 reason) {
-    Q_UNUSED(reason)
     Group* g = groupOfSession(session ? session->sessionId() : 0);
-    if (g) g->encoder->requestKeyframe();
+    if (!g || !g->encoder) return;
+    g->encoder->requestKeyframe();
+    qCInfo(lcOrchestrator).noquote()
+        << QStringLiteral("lsc.tx: 收到 KEYFRAME_REQ reason=%1 → 强制 IDR").arg(reason);
 }
 
 void SessionOrchestrator::onNack(ControlSession* session, quint32 frameId,
@@ -551,6 +572,15 @@ SessionOrchestrator::Group* SessionOrchestrator::createGroup(const ScreenTarget&
     encCfg.gopMs = target.config.gopMs;
     encCfg.rc = target.config.rc;
     encCfg.quality = target.config.quality;
+    // 时间驱动 IDR 间隔（默认 1000ms，见 EncoderConfig::keyframeIntervalMs）。
+    // 现场排障可用 LSC_KEYFRAME_INTERVAL_MS 覆盖，不必改协议/UI。
+    {
+        bool ok = false;
+        const int overrideMs = qEnvironmentVariableIntValue("LSC_KEYFRAME_INTERVAL_MS", &ok);
+        if (ok && overrideMs >= 100 && overrideMs <= 10000) {
+            encCfg.keyframeIntervalMs = quint16(overrideMs);
+        }
+    }
 
     group->encoder = new EncoderWorker(encCfg, EncoderBackend::Auto, m_encoderManager.get(), this);
 
@@ -560,7 +590,27 @@ SessionOrchestrator::Group* SessionOrchestrator::createGroup(const ScreenTarget&
                 // 在编码线程直接 fan-out（StreamSender::enqueue 线程安全）
                 QMutexLocker lock(&group->mutex);
                 if (packet.configPacket) group->lastConfig = packet.config;
-                for (StreamSender* s : group->senders) s->enqueue(packet);
+                // 关键帧前补发参数集（VPS/SPS/PPS）：
+                // 会话刚建立时接收端 UDP 可能尚未就绪，首包 config 丢失会让解码器
+                // 永远拿不到 csd（真机复现：rx 有包、decryptFail=0、fps 恒为 0）。
+                // 参数集很小（约 50-100B），随每个 IDR 重发一次，代价可忽略。
+                EncodedPacket cfg;
+                const bool withConfig = !packet.configPacket && packet.keyframe &&
+                                        !group->lastConfig.isEmpty();
+                if (withConfig) {
+                    cfg.config = group->lastConfig;
+                    cfg.configPacket = true;
+                    cfg.keyframe = true;
+                    cfg.frameId = packet.frameId;
+                    cfg.ptsUs = packet.ptsUs;
+                    cfg.width = packet.width;
+                    cfg.height = packet.height;
+                    cfg.codec = packet.codec;
+                }
+                for (StreamSender* s : group->senders) {
+                    if (withConfig) s->enqueue(cfg);
+                    s->enqueue(packet);
+                }
             },
             Qt::DirectConnection);
     connect(group->encoder, &EncoderWorker::opened, this,
@@ -677,7 +727,10 @@ void SessionOrchestrator::attachSession(Group* group, ControlSession* session) {
         cfgPacket.height = int(group->config.height);
         sender->enqueue(cfgPacket);
     }
-    group->encoder->requestKeyframe();
+    // 首帧冗余：会话开始后连续 3 个 IDR（间隔 100ms）。现场证据显示首包到达时
+    // 服务端已发出 frag=47/198 —— 首个 IDR 在 TV 接收端就绪前就丢了；
+    // 连发三个 IDR，前两个丢了第 3 个仍能解码，黑屏窗口从秒级压到 ~200ms。
+    group->encoder->requestKeyframeBurst();
     qCInfo(lcOrchestrator) << "会话加入 StreamGroup session" << session->sessionId();
 }
 

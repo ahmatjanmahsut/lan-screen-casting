@@ -30,6 +30,10 @@ struct EncoderConfig {
     RateControl rc = RateControl::CBR;
     quint8 quality = 3;
     bool lowLatency = true;
+    // 时间驱动 IDR 间隔（墙钟，与 fps 无关）：桌面静止时 fps 会降到 2，
+    // 帧数 GOP（gopFrames）会拉长到几十秒，丢一个 IDR 就长时间黑屏。
+    // EncoderWorker 按此间隔强制 IDR；0 或未设置时取默认 1000ms。
+    quint16 keyframeIntervalMs = 1000;
 
     int gopFrames() const { return std::max(1, int((quint64(fps) * gopMs) / 1000)); }
 };
