@@ -12,6 +12,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.lanscreen.tv.R
 import com.lanscreen.tv.control.ControlClient
@@ -70,7 +71,7 @@ class PairingActivity : AppCompatActivity() {
         pill = findViewById(R.id.pairing_pill)
         osdPrompt = findViewById(R.id.osd_prompt)
 
-        val store = KeystoreAeadStore(applicationContext)
+        val store = KeystoreAeadStore.getInstance(applicationContext)
         pinStore = ServerPinStore(store)
 
         device = DeviceInfo(
@@ -129,22 +130,27 @@ class PairingActivity : AppCompatActivity() {
         scope.launch {
             try {
                 c.start(dev)
+                runOnUiThread { showEphemeralNoticeIfNeeded() }
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce   // 页面销毁导致的正常取消，不算配对失败
-            } catch (e: Exception) {
-                // 配对链路异常必须留痕：类名 + message + 完整堆栈（见 logcat 标签 PairingActivity）
-                Log.e(TAG, "pairing start failed: ${e.javaClass.name}: ${e.message}", e)
+            } catch (t: Throwable) {
+                // 配对链路任何失败（含 Error）都必须留痕：类名 + message + 完整堆栈。
+                // 不再把 Error 重新抛出：否则 TCL 上会 FATAL 直接回桌面，连失败原因都看不到。
+                Log.e(TAG, "pairing start failed: ${t.javaClass.name}: ${t.message}", t)
                 runOnUiThread {
                     status.text = getString(R.string.pairing_pc_unreachable)
                     pill.setState(PillView.State.FAILED, getString(R.string.pill_failed))
+                    showEphemeralNoticeIfNeeded()
                 }
-            } catch (t: Throwable) {
-                // Error（NoClassDefFoundError / ExceptionInInitializerError 等）不是 Exception，
-                // 原先会直接漏成 FATAL EXCEPTION；这里先留痕，再按原语义抛出。
-                Log.e(TAG, "pairing start failed (Error): ${t.javaClass.name}: ${t.message}", t)
-                throw t
             }
         }
+    }
+
+    /** “本次配对不持久”提示：身份密钥/凭据只存在于内存时，UI 必须告知用户 */
+    private fun showEphemeralNoticeIfNeeded() {
+        if (!pinStore.isEphemeral()) return
+        Log.w(TAG, "本次配对不持久：身份密钥/凭据仅保存在内存中")
+        Toast.makeText(this, R.string.pairing_ephemeral_notice, Toast.LENGTH_LONG).show()
     }
 
     private fun onEvent(ev: com.lanscreen.tv.control.ControlEvent) {

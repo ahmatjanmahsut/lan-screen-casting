@@ -26,7 +26,7 @@ class SettingsActivity : AppCompatActivity(), com.lanscreen.tv.ui.DangerConfirmD
         // TV 强制深色由 LanApp（Application）统一处理（G14 收敛 1 处）
         setContentView(FormResolver.layoutId(this, "page_settings"))
         settings = SettingsStore(this)
-        pinStore = ServerPinStore(KeystoreAeadStore(applicationContext))
+        pinStore = ServerPinStore(KeystoreAeadStore.getInstance(applicationContext))
 
         // 导航（rail/tv 变体含 SideRail；§7.3）
         val sideRail = findViewById<com.lanscreen.tv.ui.SideRail?>(R.id.side_rail)

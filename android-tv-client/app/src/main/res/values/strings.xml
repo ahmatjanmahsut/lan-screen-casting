@@ -56,6 +56,7 @@
     <string name="pairing_identity_mismatch">电脑指纹与已保存的不一致，已阻止连接</string>
     <string name="pairing_failed">配对失败</string>
     <string name="pairing_pc_unreachable">电脑未解锁或未响应</string>
+    <string name="pairing_ephemeral_notice">本次配对不持久：设备身份无法保存，重启后需重新配对</string>
 
     <!-- 播放页 -->
     <string name="playback_connecting">正在连接 %1$s…</string>

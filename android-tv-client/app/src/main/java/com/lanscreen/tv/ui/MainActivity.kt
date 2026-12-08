@@ -74,7 +74,7 @@ class MainActivity : AppCompatActivity() {
         // 晚初始化（见字段注释）：此处 Activity 已 attach，Context.getResources() 可用
         adapter = DeviceAdapter()
 
-        val store = KeystoreAeadStore(applicationContext)
+        val store = KeystoreAeadStore.getInstance(applicationContext)
         pinStore = ServerPinStore(store)
         settings = SettingsStore(this)
         discovery = DiscoveryRepository(applicationContext, pinStore)

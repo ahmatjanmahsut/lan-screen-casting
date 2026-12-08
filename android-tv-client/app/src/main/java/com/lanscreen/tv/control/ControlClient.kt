@@ -122,7 +122,7 @@ class ControlClient(
         // --- HELLO（明文帧 seq=0，与规范/向量一致）---
         Log.i(TAG, "start: identityKeyPair 前")
         val identityPair = pinStore.identityKeyPair()
-        Log.i(TAG, "start: identityKeyPair 后 privAlg=${identityPair.private.algorithm}")
+        Log.i(TAG, "start: identityKeyPair 后 privAlg=${identityPair.private.algorithm} ephemeral=${pinStore.isEphemeral()}")
         // 公钥 65B 非压缩编码同时用于日志与 HELLO，避免二次推导
         val identityPub65 = Crypto.encodePublicKey(EcKeys.publicFromPrivate(identityPair.private))
         Log.i(TAG, "start: 身份公钥编码后 pubLen=${identityPub65.size}")

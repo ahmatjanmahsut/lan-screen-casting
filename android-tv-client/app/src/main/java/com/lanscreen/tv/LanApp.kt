@@ -1,6 +1,7 @@
 package com.lanscreen.tv
 
 import android.app.Application
+import android.util.Log
 import androidx.appcompat.app.AppCompatDelegate
 
 /**
@@ -10,11 +11,32 @@ import androidx.appcompat.app.AppCompatDelegate
 class LanApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        installCrashLogger()
         val uiMode = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK
         val isTv = uiMode == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
             packageManager.hasSystemFeature("android.software.leanback")
         if (isTv) {
             AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES)
+        }
+    }
+
+    /**
+     * 兜底崩溃日志：Activity/协程之外的异常（例如 Handler 线程里的 Error）原先只会
+     * 在 TCL 上“直接回桌面”且无 ANR 对话框。这里保证 AndroidRuntime FATAL 之前
+     * 先留一条带完整堆栈的 LanApp 日志，便于 logcat 归因。
+     */
+    private fun installCrashLogger() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                Log.e(
+                    "LanApp",
+                    "FATAL uncaught in thread=${thread.name}: " +
+                        "${throwable.javaClass.name}: ${throwable.message}",
+                    throwable
+                )
+            } catch (_: Throwable) {}
+            previous?.uncaughtException(thread, throwable)
         }
     }
 }

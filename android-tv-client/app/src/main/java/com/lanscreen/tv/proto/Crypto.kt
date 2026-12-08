@@ -123,10 +123,64 @@ object Crypto {
     }
 
     // ---- P-256 身份密钥 ----
+
+    /** 最近一次生成实际走过的路径（诊断日志用；无法在纯 JVM 测试里用 android.util.Log） */
+    @Volatile
+    var lastGenerationPath: String = ""
+        private set
+
+    /**
+     * 生成 P-256 EC 密钥对。绝不因单个 Provider 异常而直接失败：
+     * 1) 默认 Provider；
+     * 2) 逐个尝试其它 JCA Provider（跳过 AndroidKeyStore —— 其密钥不可导出、encoded 为 null）；
+     * 3) 纯标量兜底：随机 d，Q = d·G（EcKeys 纯 BigInteger 实现），再用 KeyFactory 构造。
+     * 某些 ROM 上 KeyPairGenerator("EC") 可能抛 NoSuchAlgorithm/ProviderException，
+     * 甚至 ExceptionInInitializerError/NoClassDefFoundError（Throwable）。
+     */
     fun generateIdentityKeyPair(): KeyPair {
-        val gen = KeyPairGenerator.getInstance("EC")
-        gen.initialize(ECGenParameterSpec("secp256r1"))
-        return gen.generateKeyPair()
+        val failures = StringBuilder()
+        // 1) 默认 Provider
+        try {
+            val gen = KeyPairGenerator.getInstance("EC")
+            gen.initialize(ECGenParameterSpec("secp256r1"))
+            val kp = gen.generateKeyPair()
+            lastGenerationPath = "default(EC)"
+            return kp
+        } catch (t: Throwable) {
+            failures.append("default=").append(t.javaClass.simpleName).append(':').append(t.message).append("; ")
+        }
+        // 2) 其它 Provider（AndroidKeyStore 密钥不可导出，必须跳过）
+        for (p in java.security.Security.getProviders()) {
+            if (p.name.equals("AndroidKeyStore", ignoreCase = true)) continue
+            try {
+                val gen = KeyPairGenerator.getInstance("EC", p)
+                gen.initialize(ECGenParameterSpec("secp256r1"))
+                val kp = gen.generateKeyPair()
+                lastGenerationPath = "provider(${p.name})"
+                return kp
+            } catch (t: Throwable) {
+                failures.append(p.name).append('=').append(t.javaClass.simpleName).append("; ")
+            }
+        }
+        // 3) 纯标量兜底：不依赖 KeyPairGenerator
+        try {
+            val params = ecParams()
+            val order = params.order
+            var d: java.math.BigInteger
+            do {
+                val raw = ByteArray(32)
+                java.security.SecureRandom().nextBytes(raw)
+                d = java.math.BigInteger(1, raw)
+            } while (d.signum() == 0 || d >= order)
+            val priv = KeyFactory.getInstance("EC")
+                .generatePrivate(java.security.spec.ECPrivateKeySpec(d, params))
+            val pub = EcKeys.publicFromPrivate(priv)
+            lastGenerationPath = "scalar-fallback"
+            return KeyPair(pub, priv)
+        } catch (t: Throwable) {
+            failures.append("scalar=").append(t.javaClass.name).append(':').append(t.message)
+            throw IllegalStateException("P-256 EC 密钥生成失败（所有回退均失败）: $failures", t)
+        }
     }
 
     /** 公钥 → 65B 非压缩（0x04||X||Y），与 C++ CNG 格式一致 */
@@ -161,6 +215,16 @@ object Crypto {
 
     private fun ecParams(): java.security.spec.ECParameterSpec {
         cachedParams?.let { return it }
+        // 优先 AlgorithmParameters（不生成密钥，避免与 KeyPairGenerator 同一故障点耦合）
+        try {
+            val ap = java.security.AlgorithmParameters.getInstance("EC")
+            ap.init(ECGenParameterSpec("secp256r1"))
+            val spec = ap.getParameterSpec(java.security.spec.ECParameterSpec::class.java)
+            cachedParams = spec
+            return spec
+        } catch (_: Throwable) {
+            // 回退：从一次生成的密钥里取参数
+        }
         val gen = KeyPairGenerator.getInstance("EC")
         gen.initialize(ECGenParameterSpec("secp256r1"))
         val kp = gen.generateKeyPair()
@@ -231,7 +295,9 @@ object Crypto {
     }
 
     // ---- 密钥持久化辅助（PKCS8/X509 → Base64 存储用）----
-    fun encodePrivateKeyPkcs8(priv: PrivateKey): ByteArray = priv.encoded
+    /** 私钥 PKCS8 编码；无编码能力（如 AndroidKeyStore 不可导出密钥）时抛 IllegalStateException */
+    fun encodePrivateKeyPkcs8(priv: PrivateKey): ByteArray =
+        priv.encoded ?: throw IllegalStateException("私钥不支持 PKCS8 导出（${priv.algorithm}）")
     fun decodePrivateKeyPkcs8(bytes: ByteArray): PrivateKey {
         val kf = KeyFactory.getInstance("EC")
         return kf.generatePrivate(PKCS8EncodedKeySpec(bytes))

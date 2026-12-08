@@ -131,7 +131,7 @@ class PlaybackActivity : AppCompatActivity() {
         osdPrompt = findViewById(R.id.osd_prompt)
         controlIndicator = findViewById(R.id.control_indicator)
 
-        val store = KeystoreAeadStore(applicationContext)
+        val store = KeystoreAeadStore.getInstance(applicationContext)
         pinStore = ServerPinStore(store)
         settings = SettingsStore(this)
         val device = DeviceInfo(
