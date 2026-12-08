@@ -106,6 +106,26 @@ void EncoderWorker::run() {
             continue;
         }
 
+        // 采集后端切换（DXGI↔GDI）会带来不同的 D3D11 device；零拷贝要求编码器与帧同设备，
+        // 因此设备变化时关闭旧编码器并用新设备重建（强制关键帧，TV 可立即恢复）。
+        if (m_encoder && frame.device) {
+            DevicePtr current;
+            {
+                QMutexLocker lock(&m_mutex);
+                current = m_device;
+            }
+            if (current && current.get() != frame.device.get()) {
+                qCInfo(lcWorker) << "采集设备已更换，重建编码器";
+                m_encoder->close();
+                m_encoder.reset();
+                {
+                    QMutexLocker lock(&m_mutex);
+                    m_device.reset();
+                }
+                keyframe = true;
+            }
+        }
+
         if (!m_encoder) {
             if (!frame.device) {
                 continue;

@@ -4,6 +4,7 @@
 
 #include <d3d11_1.h>
 #include <d3d11_4.h>
+#include <dwmapi.h>
 #include <dxgi1_2.h>
 
 #include <QDebug>
@@ -29,6 +30,24 @@ void safeRelease(T*& p) {
 }
 
 quint32 g_displayCounter = 0;
+
+// 连续帧超时判定：AcquireNextFrame 连续超时，且桌面确实在更新（LastPresentTime 前进）。
+// 3 帧 + 至少 300ms，避免瞬时调度抖动误触发。
+constexpr int kTimeoutStreak = 3;
+constexpr qint64 kTimeoutStreakMinUs = 300000;
+
+QString dupFailureText(HRESULT hr) {
+    switch (quint32(hr)) {
+        case quint32(E_ACCESSDENIED):
+            return QStringLiteral("DuplicateOutput E_ACCESSDENIED（RDP 会话或受保护桌面）");
+        case quint32(DXGI_ERROR_UNSUPPORTED):
+            return QStringLiteral("DuplicateOutput DXGI_ERROR_UNSUPPORTED");
+        case quint32(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE):
+            return QStringLiteral("DuplicateOutput DXGI_ERROR_NOT_CURRENTLY_AVAILABLE");
+        default:
+            return QStringLiteral("DuplicateOutput 失败 0x%1").arg(quint32(hr), 8, 16, QLatin1Char('0'));
+    }
+}
 
 }  // namespace
 
@@ -74,6 +93,7 @@ signals:
     void stateChanged(lsc::SourceState state, const QString& reason);
     void captureError(quint16 code, const QString& text);
     void statsUpdated(quint32 captureUs, quint32 processUs);
+    void fallbackRequired(quint32 reasonCode, const QString& reason);
 
 protected:
     void run() override;
@@ -118,6 +138,18 @@ private:
     DXGI_OUTDUPL_POINTER_SHAPE_INFO m_cursorShape{};
     QByteArray m_cursorShapeData;
     bool m_initialized = false;
+
+    // 回退链：DuplicateOutput 结果与连续帧超时统计
+    HRESULT m_lastDupHr = S_OK;
+    bool m_fallbackEmitted = false;
+    int m_consecutiveTimeouts = 0;
+    qint64 m_firstTimeoutUs = 0;
+    quint64 m_lastPresentCount = 0;
+    bool m_havePresent = false;
+    quint8 m_presentSource = 0;  // 1=DXGI output 统计，2=DWM 合成计数
+
+    bool desktopIsAdvancing();
+    void requestFallback(quint32 reasonCode, const QString& reason);
 };
 
 DxgiWorker::DxgiWorker(const DxgiDisplaySource::Config& cfg,
@@ -226,11 +258,45 @@ bool DxgiWorker::createDevice() {
 bool DxgiWorker::createDuplication() {
     if (!m_output1 || !m_device) return false;
     HRESULT hr = m_output1->DuplicateOutput(m_device, &m_duplication);
+    m_lastDupHr = hr;
     if (FAILED(hr)) {
         qCWarning(lcDxgi) << "DuplicateOutput 失败" << Qt::hex << quint32(hr);
         return false;
     }
+    // 新建 duplication 后重置连续超时统计
+    m_consecutiveTimeouts = 0;
+    m_firstTimeoutUs = 0;
+    m_havePresent = false;
+    m_lastPresentCount = 0;
+    m_presentSource = 0;
     return true;
+}
+
+// 桌面是否在更新：DXGI output 的 PresentCount 前进，或（回退）DWM 合成计数前进。
+// 都拿不到时返回 false —— 宁可认为画面静止，也不基于不可靠信号触发回退。
+bool DxgiWorker::desktopIsAdvancing() {
+    DXGI_FRAME_STATISTICS stats{};
+    if (m_output && SUCCEEDED(m_output->GetFrameStatistics(&stats))) {
+        const quint64 count = stats.PresentCount;
+        const bool sourceChanged = m_presentSource != 1;
+        const bool advanced = !sourceChanged && m_havePresent && count != m_lastPresentCount;
+        m_presentSource = 1;
+        m_havePresent = true;
+        m_lastPresentCount = count;
+        return advanced;
+    }
+    DWM_TIMING_INFO info{};
+    info.cbSize = sizeof(info);
+    if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &info))) {
+        const quint64 count = quint64(info.cFramesDisplayed);
+        const bool sourceChanged = m_presentSource != 2;
+        const bool advanced = !sourceChanged && m_havePresent && count != m_lastPresentCount;
+        m_presentSource = 2;
+        m_havePresent = true;
+        m_lastPresentCount = count;
+        return advanced;
+    }
+    return false;
 }
 
 void DxgiWorker::teardown() {
@@ -280,14 +346,43 @@ void DxgiWorker::applyPending() {
     }
 }
 
+void DxgiWorker::requestFallback(quint32 reasonCode, const QString& reason) {
+    if (m_fallbackEmitted) return;
+    m_fallbackEmitted = true;
+    qCInfo(lcDxgi) << "DXGI 采集不可用，请求回退后端；原因码" << Qt::hex << reasonCode << reason;
+    emit fallbackRequired(reasonCode, reason);
+}
+
 void DxgiWorker::run() {
     // 线程内 COM 初始化（多线程套间）
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
-    if (!resolveOutput() || !createDevice() || !createDuplication()) {
+    if (!resolveOutput()) {
         m_state = SourceState::Lost;
-        emit stateChanged(m_state, QStringLiteral("显示器不可用或采集初始化失败"));
-        emit captureError(proto::ErrCaptureFailed, QStringLiteral("Desktop Duplication 初始化失败"));
+        const QString reason = QStringLiteral("未找到目标显示器输出（DXGI 枚举为空）");
+        emit stateChanged(m_state, reason);
+        emit captureError(proto::ErrSourceLost, reason);
+        requestFallback(quint32(DXGI_ERROR_NOT_FOUND), reason);
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        return;
+    }
+    if (!createDevice()) {
+        m_state = SourceState::Lost;
+        const QString reason = QStringLiteral("D3D11 设备创建失败");
+        emit stateChanged(m_state, reason);
+        emit captureError(proto::ErrCaptureFailed, reason);
+        requestFallback(quint32(E_FAIL), reason);
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        return;
+    }
+    if (!createDuplication()) {
+        // DuplicateOutput 失败即无法出帧：上报原因码，交由 CaptureEngine 回退 GDI。
+        const HRESULT dupHr = m_lastDupHr;
+        m_state = SourceState::Lost;
+        const QString reason = dupFailureText(dupHr);
+        emit stateChanged(m_state, reason);
+        emit captureError(proto::ErrCaptureFailed, reason);
+        requestFallback(quint32(dupHr), reason);
         if (SUCCEEDED(comHr)) CoUninitialize();
         return;
     }
@@ -333,6 +428,16 @@ void DxgiWorker::run() {
                 wasActive = true;
                 emit stateChanged(m_state, QString());
             } else {
+                // E_ACCESSDENIED / UNSUPPORTED 重试也不会自愈（RDP 会话、受保护桌面），
+                // 直接上报回退，避免每 500ms 刷一条 WARN。
+                const HRESULT dupHr = m_lastDupHr;
+                if (dupHr == E_ACCESSDENIED || dupHr == DXGI_ERROR_UNSUPPORTED) {
+                    m_state = SourceState::Lost;
+                    const QString reason = dupFailureText(dupHr);
+                    emit stateChanged(m_state, reason);
+                    requestFallback(quint32(dupHr), reason);
+                    break;
+                }
                 m_state = SourceState::Suspended;
                 emit stateChanged(m_state, QStringLiteral("采集暂时不可用（锁屏或显卡模式切换）"));
             }
@@ -344,7 +449,26 @@ void DxgiWorker::run() {
         const HRESULT hr = m_duplication->AcquireNextFrame(8, &frameInfo, &resource);
 
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-            continue;  // 静止画面：不产生新帧
+            // 静止画面属正常；只有「桌面在更新却连续取不到帧」才判定为卡死。
+            if (!desktopIsAdvancing()) {
+                m_consecutiveTimeouts = 0;
+                continue;
+            }
+            const qint64 now = nowUs();
+            if (m_consecutiveTimeouts == 0) m_firstTimeoutUs = now;
+            ++m_consecutiveTimeouts;
+            if (m_consecutiveTimeouts >= kTimeoutStreak &&
+                now - m_firstTimeoutUs >= kTimeoutStreakMinUs) {
+                const QString reason =
+                    QStringLiteral("连续 %1 帧超时（桌面在更新但 DXGI 取不到帧）")
+                        .arg(m_consecutiveTimeouts);
+                m_state = SourceState::Lost;
+                emit stateChanged(m_state, reason);
+                requestFallback(capture_reason::FrameTimeout, reason);
+                safeRelease(m_duplication);
+                break;
+            }
+            continue;
         }
         if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
             safeRelease(m_duplication);
@@ -358,13 +482,16 @@ void DxgiWorker::run() {
             teardown();
             m_state = SourceState::Lost;
             emit stateChanged(m_state, QStringLiteral("D3D11 设备丢失"));
-            continue;
+            requestFallback(capture_reason::DeviceLost,
+                            QStringLiteral("D3D11 设备丢失（DXGI_ERROR_DEVICE_REMOVED）"));
+            break;
         }
         if (FAILED(hr) || !resource) {
             if (resource) resource->Release();
             QThread::msleep(10);
             continue;
         }
+        m_consecutiveTimeouts = 0;  // 成功取帧：清除连续超时统计
 
         ID3D11Texture2D* desktop = nullptr;
         resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&desktop));
@@ -482,6 +609,10 @@ void DxgiDisplaySource::start() {
             [this](quint16 code, const QString& text) { emit captureError(code, text); });
     connect(m_worker.data(), &DxgiWorker::statsUpdated, this,
             [this](quint32 a, quint32 b) { emit statsUpdated(a, b); });
+    connect(m_worker.data(), &DxgiWorker::fallbackRequired, this,
+            [this](quint32 code, const QString& reason) {
+                emit fallbackRequired(code, reason);
+            });
     m_worker->start();
 }
 

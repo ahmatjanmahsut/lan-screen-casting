@@ -39,8 +39,8 @@ QIcon buildIcon(bool active) {
 TrayController::TrayController(SessionOrchestrator* orchestrator, QWidget* window, QObject* parent)
     : QObject(parent), m_orchestrator(orchestrator), m_window(window) {
     m_tray = new QSystemTrayIcon(buildIcon(false), this);
-    m_tray->setToolTip(QStringLiteral("LanScreen — 局域网副屏"));
     buildMenu();
+    updateTooltip();
     connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
         if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
             emit showWindowRequested();
@@ -58,6 +58,9 @@ void TrayController::buildMenu() {
 
     m_status = menu->addAction(QStringLiteral("状态：未连接"));
     m_status->setEnabled(false);
+
+    m_captureStatus = menu->addAction(m_captureSummary);
+    m_captureStatus->setEnabled(false);
 
     menu->addSeparator();
     m_discover = menu->addAction(QStringLiteral("允许被发现"));
@@ -111,16 +114,29 @@ void TrayController::setInputPaused(bool paused) {
 
 void TrayController::setInputActive(bool active, const QString& deviceName) {
     m_inputActive = active;
+    m_inputDeviceName = deviceName;
     if (!m_tray) return;
     m_tray->setIcon(buildIcon(active));
-    const QString text = active
-                             ? QStringLiteral("LanScreen — 正在接受来自 %1 的输入").arg(deviceName)
-                             : QStringLiteral("LanScreen — 局域网副屏");
-    m_tray->setToolTip(text);
     if (m_status) {
         m_status->setText(active ? QStringLiteral("正在接受来自 %1 的输入").arg(deviceName)
                                  : QStringLiteral("状态：空闲"));
     }
+    updateTooltip();
+}
+
+void TrayController::setCaptureBackend(const QString& summary) {
+    m_captureSummary = summary;
+    if (m_captureStatus) m_captureStatus->setText(summary);
+    updateTooltip();
+}
+
+void TrayController::updateTooltip() {
+    if (!m_tray) return;
+    QString text = m_inputActive
+                       ? QStringLiteral("LanScreen — 正在接受来自 %1 的输入").arg(m_inputDeviceName)
+                       : QStringLiteral("LanScreen — 局域网副屏");
+    if (!m_captureSummary.isEmpty()) text += QStringLiteral("｜") + m_captureSummary;
+    m_tray->setToolTip(text);
 }
 
 }  // namespace lsc

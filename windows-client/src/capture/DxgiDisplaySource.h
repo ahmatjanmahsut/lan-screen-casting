@@ -63,6 +63,11 @@ signals:
     void frameDropped(quint64 frameId);
     void statsUpdated(quint32 captureUs, quint32 processUs);
 
+    // DXGI 无法继续采集，请求上层切换到回退后端（GDI）。
+    // reasonCode 为 HRESULT（高位置位）或 capture_reason::FrameTimeout。
+    // 只在采集线程发出一次；发出后线程自行退出，调用方应 stop() 并换后端。
+    void fallbackRequired(quint32 reasonCode, const QString& reason);
+
 private:
     Config m_config;
     QScopedPointer<DxgiWorker> m_worker;

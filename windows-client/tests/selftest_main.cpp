@@ -9,10 +9,14 @@
 #include "capture/CaptureEngine.h"
 #include "capture/DxgiDisplaySource.h"
 #include "capture/FramePipeline.h"
+#include "capture/GdiDisplaySource.h"
 #include "core/LayoutModel.h"
 #include "encode/AnnexB.h"
 #include "encode/EncoderManager.h"
 #include "encode/MfEncoder.h"
+#if LSC_WITH_FFMPEG
+#include "encode/FfmpegEncoder.h"
+#endif
 #include "net/ControlServer.h"
 #include "net/DiscoveryResponder.h"
 #include "net/StreamSender.h"
@@ -25,12 +29,15 @@
 #include <mfidl.h>
 #include <mfobjects.h>
 #include <mftransform.h>
+#include <windows.h>
 
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QEventLoop>
 #include <QHostAddress>
 #include <QLoggingCategory>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QNetworkDatagram>
 #include <QSet>
 #include <QSysInfo>
@@ -39,6 +46,8 @@
 #include <QTimer>
 #include <QUdpSocket>
 #include <cstdio>
+#include <algorithm>
+#include <atomic>
 #include <functional>
 #include <memory>
 
@@ -508,11 +517,267 @@ void testCapture(bool skip) {
     loop.exec();
     source.stop();
 
-    check(frames > 0, QStringLiteral("采集到桌面帧（%1 帧）").arg(frames));
-    check(lastWidth == 640 && lastHeight == 360,
-          QStringLiteral("NV12 输出尺寸 640x360（区域/缩放生效）"));
-    if (frames == 0) ++g_environmentUnavailable;
+    if (frames > 0) {
+        check(true, QStringLiteral("采集到桌面帧（%1 帧）").arg(frames));
+        check(lastWidth == 640 && lastHeight == 360,
+              QStringLiteral("NV12 输出尺寸 640x360（区域/缩放生效）"));
+    } else if (CaptureEngine::isRemoteSession()) {
+        // RDP 会话下 DuplicateOutput 返回 E_ACCESSDENIED 属预期：
+        // DXGI 直连无法采集，由「采集回退链」用例（GDI）覆盖，不记为失败。
+        std::printf("  [SKIP] RDP 会话：DXGI Desktop Duplication 不可用（E_ACCESSDENIED），"
+                    "由回退链用例覆盖\n");
+        ++g_environmentUnavailable;
+    } else {
+        check(false, QStringLiteral("采集到桌面帧（0 帧）"));
+        check(false, QStringLiteral("NV12 输出尺寸 640x360（区域/缩放生效）"));
+    }
 }
+
+// 读取 NV12 纹理 Y 平面，按网格采样求和（用于判断是否全黑）
+static quint64 sampleLumaSum(const CapturedFrame& frame, int* sampledPixels) {
+    if (sampledPixels) *sampledPixels = 0;
+    if (!frame.texture || !frame.device) return 0;
+    ID3D11DeviceContext* context = nullptr;
+    frame.device->GetImmediateContext(&context);
+    if (!context) return 0;
+
+    D3D11_TEXTURE2D_DESC desc{};
+    frame.texture->GetDesc(&desc);
+    D3D11_TEXTURE2D_DESC stagingDesc = desc;
+    stagingDesc.Usage = D3D11_USAGE_STAGING;
+    stagingDesc.BindFlags = 0;
+    stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    stagingDesc.MiscFlags = 0;
+
+    quint64 sum = 0;
+    int count = 0;
+    ID3D11Texture2D* staging = nullptr;
+    if (SUCCEEDED(frame.device->CreateTexture2D(&stagingDesc, nullptr, &staging)) && staging) {
+        context->CopyResource(staging, frame.texture.get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (SUCCEEDED(context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped))) {
+            const uchar* y = static_cast<const uchar*>(mapped.pData);
+            const int cols = 16;
+            const int rows = 9;
+            for (int r = 0; r < rows; ++r) {
+                const UINT py = std::min<UINT>(desc.Height - 1,
+                                               UINT((r + 0.5) * desc.Height / rows));
+                for (int c = 0; c < cols; ++c) {
+                    const UINT px = std::min<UINT>(desc.Width - 1,
+                                                   UINT((c + 0.5) * desc.Width / cols));
+                    sum += y[size_t(py) * mapped.RowPitch + px];
+                    ++count;
+                }
+            }
+            context->Unmap(staging, 0);
+        }
+        staging->Release();
+    }
+    context->Release();
+    if (sampledPixels) *sampledPixels = count;
+    return sum;
+}
+
+// 桌面是否可被 GDI 捕获：断开/无头的 RDP 会话没有显示表面（BitBlt 报无效句柄），
+// 此时捕获类用例记为环境跳过，而不是失败。
+static bool desktopCaptureAvailable() {
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    bool ok = false;
+    HDC mem = CreateCompatibleDC(screen);
+    if (mem) {
+        HBITMAP bmp = CreateCompatibleBitmap(screen, 2, 2);
+        if (bmp) {
+            HGDIOBJ old = SelectObject(mem, bmp);
+            ok = BitBlt(mem, 0, 0, 2, 2, screen, 0, 0, SRCCOPY) != FALSE;
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+        }
+        DeleteDC(mem);
+    }
+    ReleaseDC(nullptr, screen);
+    return ok;
+}
+
+// ---------------------------------------------------------------- GDI 采集
+void testGdiCapture(bool skip) {
+    std::printf("\n== GDI 采集（回退后端） ==\n");
+    if (skip) {
+        std::printf("  [SKIP] 按要求跳过\n");
+        return;
+    }
+    if (!desktopCaptureAvailable()) {
+        std::printf("  [SKIP] 当前会话无可用桌面表面（RDP 已断开/无头会话），无法执行 GDI 采集\n");
+        ++g_environmentUnavailable;
+        return;
+    }
+    QString error;
+    const QVector<MonitorInfo> monitors = CaptureEngine::enumerateMonitors(&error);
+
+    GdiDisplaySource::Config cfg;
+    cfg.sourceKey = QStringLiteral("selftest-gdi");
+    cfg.outWidth = 320;
+    cfg.outHeight = 180;
+    cfg.fps = 10;
+    cfg.drawCursor = true;
+    if (!monitors.isEmpty()) {
+        MonitorInfo primary = monitors.first();
+        for (const MonitorInfo& m : monitors) {
+            if (m.primary) {
+                primary = m;
+                break;
+            }
+        }
+        cfg.displayId = primary.id;
+        cfg.monitorPath = primary.deviceName;
+    }
+    // monitors 为空时 monitorPath 留空、displayId=0：GdiDisplaySource 用 EnumDisplayMonitors
+    // 直接定位主屏（GDI 路径不依赖 DXGI）。
+
+    GdiDisplaySource source(cfg);
+    QEventLoop loop;
+    QMutex frameMutex;
+    CapturedFrame captured;
+    std::atomic<int> frames{0};
+    QObject::connect(&source, &GdiDisplaySource::stateChanged, &loop,
+                     [&](SourceState s, const QString& reason) {
+                         std::printf("         GDI 状态: %d %s\n", int(s),
+                                     reason.toUtf8().constData());
+                         if (s == SourceState::Lost) loop.quit();
+                     });
+    source.setFrameCallback([&](const CapturedFrame& f) {
+        {
+            QMutexLocker lock(&frameMutex);
+            captured = f;
+        }
+        if (++frames >= 2) loop.quit();
+    });
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    source.start();
+    timeout.start(5000);
+    loop.exec();
+    source.stop();
+
+    CapturedFrame last;
+    {
+        QMutexLocker lock(&frameMutex);
+        last = captured;
+    }
+    check(frames.load() > 0, QStringLiteral("GDI 采集到桌面帧（%1 帧）").arg(frames.load()));
+    check(last.width == 320 && last.height == 180,
+          QStringLiteral("GDI NV12 输出尺寸 320x180（缩放生效）"),
+          QStringLiteral("实际 %1x%2").arg(last.width).arg(last.height));
+
+    int sampled = 0;
+    const quint64 sum = sampleLumaSum(last, &sampled);
+    check(sampled > 0 && sum > 0,
+          QStringLiteral("GDI 帧非全黑（采样 %1 点，Y 总和 %2）").arg(sampled).arg(sum),
+          QStringLiteral("采样点 %1，Y 总和 %2").arg(sampled).arg(sum));
+}
+
+// ---------------------------------------------------------------- 回退链
+void testCaptureFallback(bool skip) {
+    std::printf("\n== 采集回退链（DXGI→GDI） ==\n");
+    if (skip) {
+        std::printf("  [SKIP] 按要求跳过\n");
+        return;
+    }
+    if (!desktopCaptureAvailable()) {
+        std::printf("  [SKIP] 当前会话无可用桌面表面（RDP 已断开/无头会话），无法执行采集回退链\n");
+        ++g_environmentUnavailable;
+        return;
+    }
+    QString error;
+    const QVector<MonitorInfo> monitors = CaptureEngine::enumerateMonitors(&error);
+
+    DxgiDisplaySource::Config cfg;
+    cfg.outWidth = 640;
+    cfg.outHeight = 360;
+    cfg.fps = 15;
+    cfg.drawCursor = true;
+    if (!monitors.isEmpty()) {
+        MonitorInfo primary = monitors.first();
+        for (const MonitorInfo& m : monitors) {
+            if (m.primary) {
+                primary = m;
+                break;
+            }
+        }
+        cfg.displayId = primary.id;
+        cfg.monitorPath = primary.deviceName;
+    }
+    // monitors 为空（例如 RDP 下 DXGI 无输出）时：monitorPath 留空、displayId=0，
+    // DXGI 侧会失败并触发回退，GDI 侧按主屏采集。
+
+    CaptureEngine engine;
+    QEventLoop loop;
+    std::atomic<int> frames{0};
+    QStringList transitions;
+    QObject::connect(&engine, &CaptureEngine::backendChanged, &loop,
+                     [&](const QString& backend, const QString& summary) {
+                         transitions << backend;
+                         std::printf("         后端事件: %s（%s）\n",
+                                     backend.toUtf8().constData(),
+                                     summary.toUtf8().constData());
+                     });
+    engine.setFrameSink([&](const CapturedFrame&) {
+        if (++frames >= 3) loop.quit();
+    });
+    engine.startMonitor(cfg);
+
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timeout.start(8000);
+    loop.exec();
+
+    const QString backend = engine.currentBackend();
+    const QString summary = engine.backendSummary();
+    engine.stopAll();
+    const QString afterStop = engine.currentBackend();
+
+    std::printf("         当前后端: %s（%s），后端序列: %s\n", backend.toUtf8().constData(),
+                summary.toUtf8().constData(),
+                transitions.join(QStringLiteral("→")).toUtf8().constData());
+    check(frames.load() > 0, QStringLiteral("回退链采集到桌面帧（%1 帧）").arg(frames.load()));
+    check(backend == QLatin1String("DXGI") || backend == QLatin1String("GDI"),
+          QStringLiteral("当前后端为 DXGI/GDI（%1）").arg(backend), summary);
+    check(summary.startsWith(QStringLiteral("采集：")),
+          QStringLiteral("后端摘要可用于状态栏（%1）").arg(summary));
+    check(afterStop == QLatin1String("NONE"), QStringLiteral("停止采集后后端为 NONE"),
+          afterStop);
+    if (CaptureEngine::isRemoteSession()) {
+        check(backend == QLatin1String("GDI"), QStringLiteral("RDP 会话下已回退 GDI"), backend);
+    }
+}
+
+// ---------------------------------------------------------------- 编码器预设
+#if LSC_WITH_FFMPEG
+void testEncoderPresets() {
+    std::printf("\n== FFmpeg 编码器预设（按后端分支） ==\n");
+    check(FfmpegEncoder::presetForEncoder(QStringLiteral("h264_nvenc"), 3) == QStringLiteral("p1"),
+          QStringLiteral("NVENC 使用 p1"));
+    check(FfmpegEncoder::presetForEncoder(QStringLiteral("h264_amf"), 1) == QStringLiteral("speed"),
+          QStringLiteral("AMF 低画质使用 speed"));
+    check(FfmpegEncoder::presetForEncoder(QStringLiteral("h264_amf"), 3) ==
+              QStringLiteral("balanced"),
+          QStringLiteral("AMF 默认画质使用 balanced"));
+    check(FfmpegEncoder::presetForEncoder(QStringLiteral("hevc_amf"), 4) ==
+              QStringLiteral("quality"),
+          QStringLiteral("AMF 高画质使用 quality"));
+    check(FfmpegEncoder::presetForEncoder(QStringLiteral("h264_amf"), 3) != QStringLiteral("p1"),
+          QStringLiteral("AMF 不再套用 NVENC 的 p1"));
+    check(FfmpegEncoder::presetForEncoder(QStringLiteral("h264_qsv"), 3) ==
+              QStringLiteral("veryfast"),
+          QStringLiteral("QSV 使用 veryfast"));
+    check(FfmpegEncoder::presetForEncoder(QStringLiteral("libopenh264"), 3).isEmpty(),
+          QStringLiteral("libopenh264 不设置 preset"));
+    check(FfmpegEncoder::presetForEncoder(QStringLiteral("h264_mf"), 3).isEmpty(),
+          QStringLiteral("h264_mf 不设置 preset"));
+}
+#endif
 
 // ---------------------------------------------------------------- 编码
 void testEncode(bool skip) {
@@ -1649,6 +1914,11 @@ int main(int argc, char* argv[]) {
     testCrypto();
     testLayout();
     testCapture(skipCapture);
+    testGdiCapture(skipCapture);
+    testCaptureFallback(skipCapture);
+#if LSC_WITH_FFMPEG
+    testEncoderPresets();
+#endif
     testEncode(skipEncode);
     testDiscovery();
     testStreamSender();

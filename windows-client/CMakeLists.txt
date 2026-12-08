@@ -48,6 +48,7 @@ set(LSC_CORE_SOURCES
 
     src/capture/CaptureEngine.cpp
     src/capture/DxgiDisplaySource.cpp
+    src/capture/GdiDisplaySource.cpp
     src/capture/FramePipeline.cpp
 
     src/encode/AnnexB.cpp
