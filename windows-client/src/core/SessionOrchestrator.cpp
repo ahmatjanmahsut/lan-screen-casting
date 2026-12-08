@@ -270,6 +270,17 @@ bool SessionOrchestrator::storePairing(const DeviceInfo& device, const QByteArra
 ConsentDecision SessionOrchestrator::requestConsent(const DeviceInfo& device,
                                                     const QString& pcFingerprint,
                                                     const QString& sixDigitCode, int timeoutMs) {
+    // 测试钩子（默认关闭）：LSC_TEST_AUTO_ALLOW=1 时跳过人工确认，便于
+    // 无人值守的端到端联调；生产环境不设置该环境变量。
+    if (qEnvironmentVariable("LSC_TEST_AUTO_ALLOW") == QLatin1String("1")) {
+        qCWarning(lcOrchestrator) << "LSC_TEST_AUTO_ALLOW=1：跳过人工确认（测试模式）设备"
+                                  << device.name;
+        ConsentDecision autoAllow;
+        autoAllow.allow = true;
+        autoAllow.always = true;
+        autoAllow.allowInput = true;
+        return autoAllow;
+    }
     if (!m_consentGate) {
         qCWarning(lcOrchestrator) << "没有 UI 确认门，拒绝未知设备";
         return ConsentDecision{};

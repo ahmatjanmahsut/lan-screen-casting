@@ -937,8 +937,9 @@ void testControlLoopback() {
     QByteArray proofInput("LSPAIR1/client");
     proofInput.append(transcript);
     proofInput.append(char(0x03));
-    proofInput.append(char((pairBody.size() >> 8) & 0xFF));
+    // 规范 §6.6：u16 长度小端
     proofInput.append(char(pairBody.size() & 0xFF));
+    proofInput.append(char((pairBody.size() >> 8) & 0xFF));
     proofInput.append(pairBody);
     const QByteArray proofC = crypto::hmacSha256(pairingSecret, proofInput);
     {
@@ -969,8 +970,9 @@ void testControlLoopback() {
         QByteArray input("LSPAIR1/server");
         input.append(transcript);
         input.append(char(0x04));
-        input.append(char((without.size() >> 8) & 0xFF));
+        // 规范 §6.6：u16 长度小端
         input.append(char(without.size() & 0xFF));
+        input.append(char((without.size() >> 8) & 0xFF));
         input.append(without);
         check(crypto::constantTimeEquals(serverProof, crypto::hmacSha256(pairingSecret, input)),
               QStringLiteral("服务器 proofS 校验通过（HMAC 覆盖整条 body）"));
@@ -1185,8 +1187,9 @@ void testControlPairDuringConsent() {
         QByteArray proofInput("LSPAIR1/client");
         proofInput.append(transcript);
         proofInput.append(char(0x03));
-        proofInput.append(char((pairBody.size() >> 8) & 0xFF));
+        // 规范 §6.6：u16 长度小端
         proofInput.append(char(pairBody.size() & 0xFF));
+        proofInput.append(char((pairBody.size() >> 8) & 0xFF));
         proofInput.append(pairBody);
         {
             proto::TlvWriter w;

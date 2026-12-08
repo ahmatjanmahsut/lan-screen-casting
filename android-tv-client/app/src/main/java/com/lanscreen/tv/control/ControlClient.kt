@@ -194,6 +194,7 @@ class ControlClient(
                         conn.readFrame()
                     } catch (e: Exception) {
                         if (!closedByUs) {
+                            Log.w(TAG, "接收循环读帧失败: ${e.javaClass.name}: ${e.message}")
                             _events.emit(ControlEvent.Disconnected)
                         }
                         break
@@ -230,9 +231,22 @@ class ControlClient(
             Protocol.MSG_PONG -> onPong(frame)
             Protocol.MSG_RESUME_OK -> onResumeOk(frame)
             Protocol.MSG_ERROR -> {
-                val m = parsePlain(plainOf(frame))
+                // 错误帧可能出现在任意相位：AUTH_OK 前用配对密钥加密，之后用会话密钥。
+                // 不能一律走 plainOf（会话密钥），否则配对阶段的服务端错误无法解出，只剩 Disconnected。
+                val plain = try {
+                    when {
+                        !frame.isEncrypted() -> frame.body
+                        hs.sessionKeys == null -> crypto.decryptPair(frame)
+                        else -> crypto.decryptCtrl(frame)
+                    }
+                } catch (t: Exception) {
+                    Log.w(TAG, "ERROR 帧解密失败（相位=${hs.sessionKeys != null}）: ${t.javaClass.name}: ${t.message}")
+                    frame.body
+                }
+                val m = parsePlain(plain)
                 val code = m[Protocol.TAG_ERROR_CODE]?.asInt() ?: 0
                 val text = m[Protocol.TAG_ERROR_TEXT]?.asString() ?: ""
+                Log.e(TAG, "收到服务器 ERROR code=0x${Integer.toHexString(code)}: $text")
                 _events.emit(ControlEvent.Error(code, text))
             }
             else -> {
@@ -365,7 +379,9 @@ class ControlClient(
         }
 
         // 首次连接（或首次连接这台 PC）：发事件等用户确认（继续流程由 confirmTrust 驱动）
-        _events.emit(ControlEvent.TrustPrompt(Crypto.fingerprintShort(fpComputed), currentDevice!!))
+        // 注意：配对页 C13 需要 FP-FULL（64 位 hex，8 组×8），不能传 fingerprintShort。
+        _events.emit(ControlEvent.TrustPrompt(Crypto.toHex(fpComputed), currentDevice!!))
+        Log.i(TAG, "HELLO_ACK 验签通过 → TrustPrompt fp=${Crypto.toHex(fpComputed).take(8)}…")
         pendingTrustFp = fpComputed
         pendingTrustServerId = serverId
         pendingTrustServerIdHex = serverIdHex
