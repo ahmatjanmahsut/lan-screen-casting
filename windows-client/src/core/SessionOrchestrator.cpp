@@ -350,6 +350,22 @@ StreamConfig SessionOrchestrator::applyStreamConfig(ControlSession* session,
                                                     const StreamConfig& requested,
                                                     quint16* errorCode, QString* errorText) {
     StreamConfig actual = clampConfig(requested, maxBitrateKbps());
+    // GDI 回退后端是 CPU 采集（BitBlt + BGRA→NV12 + 缩放），1080p 实测只有 ~2fps。
+    // 预览阶段对 GDI 会话钳制到 720p30 / 8Mbps，优先保证"跟手"而不是分辨率。
+    // 注意：applyStreamConfig 早于采集启动，backend 尚未确定；RDP 会话必然走 GDI
+    // （DXGI DuplicateOutput 返回 E_ACCESSDENIED），因此同时用会话类型判断。
+    const QString backend = m_capture ? m_capture->currentBackend() : QString();
+    const bool cpuCapture = backend.compare(QStringLiteral("GDI"), Qt::CaseInsensitive) == 0 ||
+                            GetSystemMetrics(SM_REMOTESESSION) != 0;
+    if (cpuCapture) {
+        actual.width = quint16(std::min<int>(actual.width, 1280));
+        actual.height = quint16(std::min<int>(actual.height, 720));
+        actual.fps = quint8(std::min<int>(actual.fps, 30));
+        actual.bitrateKbps = std::min<quint32>(actual.bitrateKbps, 8000);
+        qCInfo(lcOrchestrator) << "CPU 采集后端：流配置钳制为"
+                               << actual.width << "x" << actual.height << "@" << actual.fps
+                               << actual.bitrateKbps << "kbps";
+    }
     if (errorCode) *errorCode = 0;
     if (session) m_sessionConfig.insert(session->sessionId(), actual);
     if (errorText) errorText->clear();
