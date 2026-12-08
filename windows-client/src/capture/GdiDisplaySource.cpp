@@ -579,6 +579,20 @@ void GdiWorker::run() {
             m_frameCb(frame);
         }
         emit statsUpdated(quint32(captureUs), quint32(processUs));
+        // 每 2 秒输出一次采集/处理耗时，用于定位 RDP(WARP) 下的瓶颈
+        {
+            static qint64 lastStatLogUs = 0;
+            const qint64 n = nowUs();
+            if (n - lastStatLogUs > 2000000) {
+                lastStatLogUs = n;
+                qCInfo(lcGdi).noquote()
+                    << QStringLiteral("lsc.cap: capture=%1ms process=%2ms out=%3x%4")
+                           .arg(captureUs / 1000)
+                           .arg(processUs / 1000)
+                           .arg(m_pipeline->outputWidth())
+                           .arg(m_pipeline->outputHeight());
+            }
+        }
 
         // 固定帧率节流：落后时丢弃积压，不做补帧
         nextDueUs += periodUs;

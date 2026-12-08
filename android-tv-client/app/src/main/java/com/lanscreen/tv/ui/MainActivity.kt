@@ -1,4 +1,4 @@
-package com.lanscreen.tv.ui
+﻿package com.lanscreen.tv.ui
 
 import android.content.Intent
 import android.app.AlertDialog
@@ -281,7 +281,8 @@ class MainActivity : AppCompatActivity() {
         val ctx = this
         val ip = EditText(ctx).apply {
             hint = getString(R.string.add_manual_ip_hint)
-            inputType = InputType.TYPE_CLASS_PHONE
+            // 文本类型：TV 输入法的数字键盘会把 . 吞掉，必须允许文本输入
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             // 点号/数字输入：TYPE_CLASS_PHONE 在 TV 上允许数字与 .；限长防误输
             filters = arrayOf(android.text.InputFilter.LengthFilter(15))
             setText(settings.lastManualHost() ?: "")
@@ -307,7 +308,10 @@ class MainActivity : AppCompatActivity() {
             .also { dialog ->
                 // setPositiveButton 的回调里拿不到 Dialog：用手动 listener 才能 dismiss
                 dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
-                    val host = ip.text.toString().trim()
+                    val raw = ip.text.toString().trim()
+                    // 容错：纯 12 位数字自动插点（电视遥控器输入不含 .）
+                    val host = if (raw.length == 12 && raw.all { it.isDigit() })
+                        raw.chunked(3).joinToString(".") else raw
                     val portNum = port.text.toString().trim().toIntOrNull() ?: Protocol.PORT_CONTROL
                     if (host.isEmpty() || !isValidIpv4(host)) {
                         ip.error = getString(R.string.net_error_hint)

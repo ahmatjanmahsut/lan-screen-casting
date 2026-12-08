@@ -11,6 +11,7 @@
 #include <QDebug>
 #include <QLoggingCategory>
 #include <QMutexLocker>
+#include <QRegularExpression>
 
 #include <algorithm>
 
@@ -350,6 +351,20 @@ StreamConfig SessionOrchestrator::applyStreamConfig(ControlSession* session,
                                                     const StreamConfig& requested,
                                                     quint16* errorCode, QString* errorText) {
     StreamConfig actual = clampConfig(requested, maxBitrateKbps());
+    // 测试用强制档位：LSC_FORCE_SPEC="1280x720@30/4000"（宽x高@fps/码率kbps）
+    // 仅用于性能采样，未设置时完全不影响正常协商。
+    const QString forced = qEnvironmentVariable("LSC_FORCE_SPEC");
+    if (!forced.isEmpty()) {
+        const QRegularExpression re(QStringLiteral("^(\\d+)x(\\d+)@(\\d+)/(\\d+)$"));
+        const auto m = re.match(forced);
+        if (m.hasMatch()) {
+            actual.width = quint16(m.captured(1).toInt());
+            actual.height = quint16(m.captured(2).toInt());
+            actual.fps = quint8(m.captured(3).toInt());
+            actual.bitrateKbps = quint32(m.captured(4).toInt());
+            qCInfo(lcOrchestrator) << "LSC_FORCE_SPEC 生效：" << forced;
+        }
+    }
     // GDI 回退后端是 CPU 采集（BitBlt + BGRA→NV12 + 缩放），1080p 实测只有 ~2fps。
     // 预览阶段对 GDI 会话钳制到 720p30 / 8Mbps，优先保证"跟手"而不是分辨率。
     // 注意：applyStreamConfig 早于采集启动，backend 尚未确定；RDP 会话必然走 GDI
