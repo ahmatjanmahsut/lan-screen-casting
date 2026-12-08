@@ -82,7 +82,15 @@
                     android:focusable="true" />
             </LinearLayout>
 
-            <!-- C08 primary 扫描按钮（§6.8） -->
+            <!-- 扫描进度胶囊（issue #1 问题 2）：显示网段扫描进度/结果数 -->
+            <com.lanscreen.tv.ui.PillView
+                android:id="@+id/scan_progress_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/content_top"
+                android:visibility="gone" />
+
+            <!-- C08 primary 扫描按钮（§6.8）+ 重新扫描（含网段）+ 手动添加 -->
             <Button
                 android:id="@+id/btn_scan"
                 android:layout_width="match_parent"
@@ -94,6 +102,39 @@
                 android:textSize="@dimen/font_button"
                 android:textStyle="bold"
                 android:focusable="true" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_rescan_full"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_height="@dimen/button_h"
+                    android:layout_marginTop="@dimen/space_2"
+                    android:background="@drawable/bg_button_secondary"
+                    android:text="@string/action_scan_full"
+                    android:textColor="@color/text_primary"
+                    android:textSize="@dimen/font_button"
+                    android:textStyle="bold"
+                    android:focusable="true" />
+
+                <Button
+                    android:id="@+id/btn_add_manual"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_height="@dimen/button_h"
+                    android:layout_marginStart="@dimen/space_2"
+                    android:layout_marginTop="@dimen/space_2"
+                    android:background="@drawable/bg_button_secondary"
+                    android:text="@string/action_add_manual"
+                    android:textColor="@color/text_primary"
+                    android:textSize="@dimen/font_button"
+                    android:textStyle="bold"
+                    android:focusable="true" />
+            </LinearLayout>
 
             <!-- C16 空态（§6.16）：插画 → 16 → 标题 → 8 → 说明 -->
             <LinearLayout

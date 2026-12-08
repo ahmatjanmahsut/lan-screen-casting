@@ -106,8 +106,10 @@ pip install aqtinstall; aqt install-qt windows desktop 6.7.2 win64_msvc2019_64 -
 ### 3.2 构建命令
 
 ```bat
-:: Windows（Release）
-set PATH=D:\本机项目\dev-tools\cmake\bin;%PATH%
+:: Windows（Release）——必须先在 VS 环境中，否则找不到 d3d11.h
+call D:\本机项目\dev-tools\vs-build-tools\VC\Auxiliary\Build\vcvars64.bat
+taskkill /IM lanscreen.exe /F
+set PATH=D:\build-staging;D:\本机项目\dev-tools\cmake\bin;%PATH%
 cmake --build D:\build-staging\win-build --config Release
 D:\build-staging\win-build\lsc_selftest.exe        :: 必须 0 失败
 
@@ -115,6 +117,11 @@ D:\build-staging\win-build\lsc_selftest.exe        :: 必须 0 失败
 set "JAVA_HOME=C:\Program Files\Eclipse Adoptium\jdk-21.0.13.9-hotspot"
 cd lan-screen-casting\android-tv-client
 gradlew.bat assembleDebug
+
+:: 跑单元测试：项目路径含非 ASCII（D:\本机项目）时必须指定 ASCII 构建目录，
+:: 否则 test worker 的 argfile 被系统代码页破坏，全部测试报 ClassNotFoundException
+gradlew.bat -Plsc.buildDir=D:\lsc-build-android :app:testDebugUnitTest :app:assembleDebug
+:: APK 输出到 D:\lsc-build-android\outputs\apk\debug\app-debug.apk
 ```
 
 首次配置 CMake 需要指定 Qt 与 vcpkg 路径（见 `windows-client/CMakeLists.txt` 的 `CMAKE_PREFIX_PATH` / `CMAKE_TOOLCHAIN_FILE`）。

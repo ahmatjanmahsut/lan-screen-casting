@@ -81,6 +81,12 @@ class VideoDecoder(private val surface: Surface) {
         fun onDecodeTime(ms: Int)
         fun onError(attempt: Int)
         fun onReconfigured(codec: Codec)
+
+        /**
+         * MediaCodec.CodecException（解码异常）。宿主据此请求关键帧；
+         * errorCode 见 MediaCodec.CodecException.ERROR_*。
+         */
+        fun onCodecException(errorCode: Int, recoverable: Boolean) {}
     }
 
     var listener: Listener? = null
@@ -105,6 +111,9 @@ class VideoDecoder(private val surface: Surface) {
     @Volatile private var firstFrameEmitted = false
 
     private val rebuildAttempts = AtomicInteger(0)
+
+    /** 解码异常触发关键帧请求的节流（≥1s 才再次请求，避免错误风暴刷爆反馈通道） */
+    private var lastKeyframeReqMs = 0L
 
     private fun hardwareDecoders(mime: String): List<MediaCodecInfo> {
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
@@ -168,11 +177,13 @@ class VideoDecoder(private val surface: Surface) {
                 running.set(true)
                 firstFrameEmitted = false
                 rebuildAttempts.set(0)   // 成功后计数归零，避免长会话累计误判
-                Log.i(TAG, "解码器就绪: ${info.name} mime=$mime ${width}x${height}")
+                // lsc.rx：codec 名 / 宽高 / csd 长度，一眼确认"解码器是否真的配起来了"
+                Log.i(TAG, "lsc.rx: 解码器就绪 codec=${info.name} mime=$mime ${width}x${height} " +
+                    "csd0=${csd0?.size ?: 0}B fps=$fps")
                 listener?.onReconfigured(currentCodec)
                 return true
             } catch (e: Exception) {
-                Log.w(TAG, "configure 失败 ${info.name}", e)
+                Log.w(TAG, "lsc.rx: configure 失败 ${info.name}", e)
             }
         }
         return false
@@ -238,7 +249,7 @@ class VideoDecoder(private val surface: Surface) {
                 buf.put(frame)
                 c.queueInputBuffer(idx, 0, frame.size, SystemClock.elapsedRealtimeNanos() / 1000, 0)
             } catch (e: Exception) {
-                Log.w(TAG, "queueInput 异常", e)
+                Log.w(TAG, "lsc.rx: queueInput 异常", e)
             }
         }
     }
@@ -257,6 +268,10 @@ class VideoDecoder(private val surface: Surface) {
                 frameCount.incrementAndGet()
                 if (!firstFrameEmitted) {
                     firstFrameEmitted = true
+                    // lsc.rx：首个 output buffer —— 证明解码器确实出帧（画面是否可见另说）
+                    Log.i(TAG, "lsc.rx: 首帧解码输出 size=${info.size} " +
+                        "flags=0x${Integer.toHexString(info.flags)} ptsUs=${info.presentationTimeUs} " +
+                        "codec=${currentMime ?: "-"}")
                     listener?.onFirstFrame()
                 }
                 // 真实解码耗时：从输入 PTS（单调时钟 us）到输出时刻
@@ -269,18 +284,35 @@ class VideoDecoder(private val surface: Surface) {
                     listener?.onDecodeTime(ms)
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "output 异常", e)
+                Log.w(TAG, "lsc.rx: output 异常", e)
             }
         }
 
         override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
-            Log.i(TAG, "输出格式变化: $format")
+            Log.i(TAG, "lsc.rx: 输出格式变化 $format")
         }
 
         override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
-            Log.w(TAG, "解码器错误", e)
+            val code = e.errorCode
+            val recoverable = e.isRecoverable
+            // lsc.rx：errorCode + recoverable —— 区分"解码器坏了"与"参数/码流不兼容"
+            Log.e(TAG, "lsc.rx: 解码异常 errorCode=$code(${codecErrorName(code)}) " +
+                "recoverable=$recoverable transient=${e.isTransient} " +
+                "diagnostic=${e.diagnosticInfo}")
+            // 通知宿主触发一次关键帧请求（codec 重建后需要新的 IDR 才能出画面）
+            val nowMs = SystemClock.elapsedRealtime()
+            if (nowMs - lastKeyframeReqMs >= 1000L) {
+                lastKeyframeReqMs = nowMs
+                listener?.onCodecException(code, recoverable)
+            }
             handler.post { rebuildOrDegrade() }
         }
+    }
+
+    private fun codecErrorName(code: Int): String = when (code) {
+        MediaCodec.CodecException.ERROR_INSUFFICIENT_RESOURCE -> "INSUFFICIENT_RESOURCE"
+        MediaCodec.CodecException.ERROR_RECLAIMED -> "RECLAIMED"
+        else -> "UNKNOWN"
     }
 
     /** 错误处理：最多重建 3 次，之后降级（调用方通过 onError 决定） */

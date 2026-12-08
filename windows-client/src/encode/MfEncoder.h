@@ -14,6 +14,7 @@
 #include <QString>
 #include <QVector>
 
+struct IMFActivate;
 struct IMFTransform;
 struct IMFMediaEventGenerator;
 struct IMFSample;
@@ -58,6 +59,15 @@ public:
     QString vendorHint() const { return m_vendorHint; }
 
 private:
+    // 单个候选的完整初始化（ActivateObject → 事件/属性 → D3D 设备管理器 →
+    // configureTransform → applyCodecApi）。函数体内用 SEH 把厂商运行库的访问冲突
+    // 降级为失败返回值；MSVC 禁止在含 C++ 析构对象的函数里用 __try，故只用裸指针/POD。
+    // exceptionCode 非 0 表示发生 SEH 异常；failStage 带回失败阶段；
+    // d3dManagerRejected 表示 SET_D3D_MANAGER 被驱动拒绝；resetDeviceHr 带回 ResetDevice 错误。
+    __declspec(noinline) HRESULT tryInitCandidate(IMFActivate* activate, ID3D11Device* device,
+                                                 bool async, bool d3d11Aware, DWORD* exceptionCode,
+                                                 int* failStage, bool* d3dManagerRejected,
+                                                 DWORD* resetDeviceHr);
     bool configureTransform();
     bool applyCodecApi();
     bool pumpOnce(int waitMs);

@@ -55,6 +55,7 @@ private:
     quint32 m_bitrateKbps = 16000;
     bool m_keyframeRequested = true;
     bool m_running = true;
+    qint64 m_lastKeyframeLogMs = 0;   // lsc.tx 关键帧日志节流（请求本身不节流）
     DevicePtr m_device;
     std::unique_ptr<IEncoder> m_encoder;
     EncoderInfo m_info;

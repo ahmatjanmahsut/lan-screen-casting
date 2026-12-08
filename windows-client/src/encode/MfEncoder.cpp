@@ -53,19 +53,8 @@ bool ensureMfStarted() {
 
 // GPU 厂商运行库（如 AMD AMF 的 amfrt64）在特定会话状态下可能在 MFT 激活路径上
 // 直接抛出访问冲突（0xC0000005），而非返回失败的 HRESULT——这会绕过 open() 的
-// 逐候选回退机制并终止整个进程。这里用 SEH 把访问冲突降级为失败返回值，
-// 使既有的"激活失败自动跳过下一个候选"逻辑（见 open() 注释）得以接管。
-// 注意：__try 函数体内不得有需要展开的 C++ 对象，故包装为纯 C 形参的独立函数。
-HRESULT safeActivateObject(IMFActivate* activate, REFIID iid, void** out) {
-    __try {
-        return activate->ActivateObject(iid, out);
-    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
-                    ? EXCEPTION_EXECUTE_HANDLER
-                    : EXCEPTION_CONTINUE_SEARCH) {
-        return E_FAIL;
-    }
-}
-
+// 逐候选回退机制并终止整个进程。ActivateObject 起的整段初始化由 tryInitCandidate
+// 的 SEH 兜底（见该函数），使既有的“激活失败自动跳过下一个候选”逻辑得以接管。
 HRESULT safeSetUINT32(IMFActivate* activate, REFIID guidKey, UINT32 value) {
     __try {
         return activate->SetUINT32(guidKey, value);
@@ -85,6 +74,52 @@ HRESULT safeProcessMessage(IMFTransform* mft, MFT_MESSAGE_TYPE msg, ULONG_PTR pa
                     ? EXCEPTION_EXECUTE_HANDLER
                     : EXCEPTION_CONTINUE_SEARCH) {
         return E_FAIL;
+    }
+}
+
+// MFT 拆除的 SEH 包装：候选初始化中途崩溃后对象状态未知，Shutdown/Release 仍可能
+// 再次访问冲突；此时宁可泄漏也不再让进程终止。仅裸指针，满足 __try 的 C2712 约束。
+void releaseMftSafely(IMFTransform* mft, bool started) {
+    if (!mft) return;
+    __try {
+        if (started) {
+            mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+        IMFShutdown* shutdown = nullptr;
+        if (SUCCEEDED(mft->QueryInterface(__uuidof(IMFShutdown),
+                                          reinterpret_cast<void**>(&shutdown))) &&
+            shutdown) {
+            shutdown->Shutdown();
+            shutdown->Release();
+        }
+        mft->Release();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // 驱动库在拆除阶段再次崩溃：放弃该对象（泄漏优于进程终止）
+    }
+}
+
+// tryInitCandidate 的失败阶段，用于外层还原原有的分类日志。
+enum CandidateInitStage {
+    kInitStageActivate = 0,
+    kInitStageEvents,
+    kInitStageAttributes,
+    kInitStageD3DManager,
+    kInitStageConfigure,
+    kInitStageCodecApi,
+    kInitStageDone
+};
+
+const char* initStageName(int stage) {
+    switch (stage) {
+        case kInitStageActivate: return "ActivateObject";
+        case kInitStageEvents: return "QueryInterface(IMFMediaEventGenerator)";
+        case kInitStageAttributes: return "GetAttributes";
+        case kInitStageD3DManager: return "SET_D3D_MANAGER";
+        case kInitStageConfigure: return "configureTransform";
+        case kInitStageCodecApi: return "applyCodecApi";
+        default: return "done";
     }
 }
 
@@ -284,6 +319,86 @@ MfEncoder::MfEncoder() = default;
 
 MfEncoder::~MfEncoder() { close(); }
 
+// 单个候选的完整初始化：ActivateObject → 事件生成器/属性 → D3D 设备管理器 →
+// 媒体类型（configureTransform）→ CodecAPI（applyCodecApi）。
+// 实测 AMD AMF 运行库在无桌面会话等状态下会在其中任一步直接抛访问冲突
+// （0xC0000005）而非返回错误码；SEH 把整段降级为失败返回值，交给 open() 既有的
+// “跳过同厂商候选”逻辑接管，进程不再终止。
+// MSVC 不允许在含 C++ 析构对象的函数里使用 __try（C2712），故本函数只用裸指针与
+// POD；所有需要析构的局部量都留在 configureTransform()/applyCodecApi() 自己的栈帧。
+__declspec(noinline) HRESULT MfEncoder::tryInitCandidate(
+    IMFActivate* activate, ID3D11Device* device, bool async, bool d3d11Aware, DWORD* exceptionCode,
+    int* failStage, bool* d3dManagerRejected, DWORD* resetDeviceHr) {
+    if (exceptionCode) *exceptionCode = 0;
+    if (failStage) *failStage = kInitStageActivate;
+    if (d3dManagerRejected) *d3dManagerRejected = false;
+    if (resetDeviceHr) *resetDeviceHr = 0;
+
+    __try {
+        IMFTransform* transform = nullptr;
+        HRESULT hr = activate->ActivateObject(__uuidof(IMFTransform),
+                                              reinterpret_cast<void**>(&transform));
+        if (FAILED(hr) || !transform) {
+            if (transform) transform->Release();
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        m_mft = transform;
+        m_async = async;
+        m_useD3DSurface = d3d11Aware;
+        m_cpuFallback = false;
+        // 始终保留设备/上下文：非 D3D-aware 或 D3D surface 被拒时回退 CPU NV12 上传
+        m_device = device;
+        device->AddRef();
+        device->GetImmediateContext(&m_context);
+
+        if (async) {
+            if (failStage) *failStage = kInitStageEvents;
+            m_mft->QueryInterface(__uuidof(IMFMediaEventGenerator),
+                                  reinterpret_cast<void**>(&m_events));
+        }
+
+        if (failStage) *failStage = kInitStageAttributes;
+        IMFAttributes* attrs = nullptr;
+        if (SUCCEEDED(m_mft->GetAttributes(&attrs)) && attrs) {
+            if (async) attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+            attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+            attrs->Release();
+        }
+
+        if (d3d11Aware) {
+            if (failStage) *failStage = kInitStageD3DManager;
+            IMFDXGIDeviceManager* manager = nullptr;
+            UINT32 token = 0;
+            if (SUCCEEDED(MFCreateDXGIDeviceManager(&token, &manager)) && manager) {
+                const HRESULT resetHr = manager->ResetDevice(device, token);
+                if (SUCCEEDED(resetHr)) {
+                    m_mftToken = token;
+                    // 部分厂商运行库（AMD AMF）在特定进程状态下对 SET_D3D_MANAGER
+                    // 直接抛访问冲突而非返回错误码；SEH 兜底转为失败后跳过该候选。
+                    if (FAILED(safeProcessMessage(m_mft, MFT_MESSAGE_SET_D3D_MANAGER, token))) {
+                        manager->Release();
+                        if (d3dManagerRejected) *d3dManagerRejected = true;
+                        return E_FAIL;
+                    }
+                } else if (resetDeviceHr) {
+                    *resetDeviceHr = DWORD(resetHr);
+                }
+                manager->Release();
+            }
+        }
+
+        if (failStage) *failStage = kInitStageConfigure;
+        if (!configureTransform()) return E_FAIL;
+        if (failStage) *failStage = kInitStageCodecApi;
+        if (!applyCodecApi()) return E_FAIL;
+        if (failStage) *failStage = kInitStageDone;
+        return S_OK;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (exceptionCode) *exceptionCode = DWORD(GetExceptionCode());
+        return E_FAIL;
+    }
+}
+
 bool MfEncoder::open(const EncoderConfig& config, ID3D11Device* device) {
     close();
     m_config = config;
@@ -350,77 +465,66 @@ bool MfEncoder::open(const EncoderConfig& config, ID3D11Device* device) {
         if (cand.async) safeSetUINT32(cand.activate, MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
         safeSetUINT32(cand.activate, MF_LOW_LATENCY, TRUE);
 
-        IMFTransform* transform = nullptr;
-        const HRESULT activateHr =
-            safeActivateObject(cand.activate, __uuidof(IMFTransform),
-                               reinterpret_cast<void**>(&transform));
-        if (FAILED(activateHr) || !transform) {
-            lastActivateError =
-                QStringLiteral("%1: 0x%2").arg(cand.name).arg(quint32(activateHr), 8, 16);
-            qCWarning(lcMf) << "ActivateObject 失败" << cand.name << Qt::hex << quint32(activateHr);
+        // 整段候选初始化（ActivateObject → configureTransform → applyCodecApi）由 SEH 兜底：
+        // 厂商运行库（实测 AMD AMF）在这些步骤里可能直接抛访问冲突而非返回错误码。
+        DWORD sehCode = 0;
+        int failStage = kInitStageActivate;
+        bool d3dRejected = false;
+        DWORD resetDeviceHr = 0;
+        const HRESULT initHr = tryInitCandidate(cand.activate, device, cand.async, cand.d3d11Aware,
+                                                &sehCode, &failStage, &d3dRejected,
+                                                &resetDeviceHr);
+        if (resetDeviceHr != 0) {
+            qCWarning(lcMf) << "ResetDevice 失败" << Qt::hex << quint32(resetDeviceHr);
+        }
+
+        if (initHr != S_OK) {
+            if (sehCode != 0) {
+                // 访问冲突：同一厂商运行库的其它候选无法通过错误码区分，整组跳过。
+                const QString vendorKey = vendorKeyOf(cand.name);
+                qCWarning(lcMf).noquote()
+                    << QStringLiteral("候选初始化访问冲突 vendor=%1 code=0x%2 候选=%3 阶段=%4")
+                           .arg(vendorKey)
+                           .arg(quint32(sehCode), 8, 16)
+                           .arg(cand.name, QLatin1String(initStageName(failStage)));
+                lastActivateError = QStringLiteral("%1: 候选初始化访问冲突 0x%2")
+                                        .arg(cand.name)
+                                        .arg(quint32(sehCode), 8, 16);
+                vendorCrashed = true;
+                crashedVendorKey = vendorKey;
+            } else if (d3dRejected) {
+                qCWarning(lcMf) << "SET_D3D_MANAGER 访问冲突，跳过候选" << cand.name;
+                vendorCrashed = true;
+                crashedVendorKey = vendorKeyOf(cand.name);
+            } else if (failStage == kInitStageActivate) {
+                lastActivateError =
+                    QStringLiteral("%1: 0x%2").arg(cand.name).arg(quint32(initHr), 8, 16);
+                qCWarning(lcMf) << "ActivateObject 失败" << cand.name << Qt::hex << quint32(initHr);
+            } else {
+                lastActivateError =
+                    QStringLiteral("%1: 0x%2").arg(cand.name).arg(quint32(initHr), 8, 16);
+                qCWarning(lcMf) << "编码器配置失败，尝试下一个:" << cand.name << m_error;
+            }
+            close();
             continue;
         }
 
-        m_mft = transform;
-        m_async = cand.async;
-        m_useD3DSurface = cand.d3d11Aware;
-        m_cpuFallback = false;
-        // 始终保留设备/上下文：非 D3D-aware 或 D3D surface 被拒时回退 CPU NV12 上传
-        m_device = device;
-        device->AddRef();
-        device->GetImmediateContext(&m_context);
         m_info.backend = QStringLiteral("MF/") + cand.backend;
         m_info.name = cand.name;
         m_info.hardware = cand.hardware;
         m_info.codec = wanted;
 
-        if (m_async) {
-            m_mft->QueryInterface(__uuidof(IMFMediaEventGenerator),
-                                  reinterpret_cast<void**>(&m_events));
-        }
-
-        IMFAttributes* attrs = nullptr;
-        if (SUCCEEDED(m_mft->GetAttributes(&attrs)) && attrs) {
-            if (m_async) attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
-            attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
-            attrs->Release();
-        }
-
-        if (cand.d3d11Aware) {
-            IMFDXGIDeviceManager* manager = nullptr;
-            UINT32 token = 0;
-            if (SUCCEEDED(MFCreateDXGIDeviceManager(&token, &manager)) && manager) {
-                const HRESULT resetHr = manager->ResetDevice(device, token);
-                if (SUCCEEDED(resetHr)) {
-                    m_mftToken = token;
-                    // 部分厂商运行库（AMD AMF）在特定进程状态下对 SET_D3D_MANAGER
-                    // 直接抛访问冲突而非返回错误码；SEH 兜底转为失败后跳过该候选，
-                    // 避免进程终止，回退到下一个编码器。
-                    const HRESULT d3dHr =
-                        safeProcessMessage(m_mft, MFT_MESSAGE_SET_D3D_MANAGER, token);
-                    if (FAILED(d3dHr)) {
-                        qCWarning(lcMf) << "SET_D3D_MANAGER 访问冲突，跳过候选" << cand.name;
-                        vendorCrashed = true;
-                        crashedVendorKey = vendorKeyOf(cand.name);
-                        close();
-                        continue;
-                    }
-                } else {
-                    qCWarning(lcMf) << "ResetDevice 失败" << Qt::hex << quint32(resetHr);
-                }
-                manager->Release();
-            }
-        }
-
-        if (!configureTransform() || !applyCodecApi()) {
-            qCWarning(lcMf) << "编码器配置失败，尝试下一个:" << cand.name << m_error;
+        // 会话启动消息也可能落在厂商运行库里，同样用 SEH 兜底（成功路径的调用与参数不变）。
+        if (FAILED(safeProcessMessage(m_mft, MFT_MESSAGE_COMMAND_FLUSH, 0)) ||
+            FAILED(safeProcessMessage(m_mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
+            FAILED(safeProcessMessage(m_mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) {
+            qCWarning(lcMf) << "启动编码会话访问冲突，跳过候选" << cand.name;
+            vendorCrashed = true;
+            crashedVendorKey = vendorKeyOf(cand.name);
+            lastActivateError = QStringLiteral("%1: 启动编码会话访问冲突").arg(cand.name);
             close();
             continue;
         }
-
-        m_mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-        m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-        m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         m_started = true;
 
         m_capacity.backend = m_info.backend;
@@ -845,19 +949,9 @@ void MfEncoder::requestKeyframe() { m_needKeyframe = true; }
 
 void MfEncoder::close() {
     if (m_mft) {
-        if (m_started) {
-            m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            m_mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-            m_mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
-        }
-        IMFShutdown* shutdown = nullptr;
-        if (SUCCEEDED(m_mft->QueryInterface(__uuidof(IMFShutdown),
-                                            reinterpret_cast<void**>(&shutdown))) &&
-            shutdown) {
-            shutdown->Shutdown();
-            shutdown->Release();
-        }
-        m_mft->Release();
+        // 初始化中途崩溃后对象状态未知，Shutdown/Release 仍可能再抛访问冲突；
+        // 拆除阶段同样用 SEH 兜底，避免"捕获后清理时二次崩溃"。
+        releaseMftSafely(m_mft, m_started);
         m_mft = nullptr;
     }
     m_events = nullptr;

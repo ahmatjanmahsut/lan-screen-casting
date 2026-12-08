@@ -30,6 +30,20 @@
     <string name="hint_manual_ip">手动输入 IP</string>
     <string name="net_error_hint">网络异常，请检查局域网连接</string>
 
+    <!-- 手动添加 + 网段扫描兜底（issue #1 问题 2） -->
+    <string name="action_scan_full">重新扫描（含网段）</string>
+    <string name="action_add_manual">手动添加</string>
+    <string name="add_manual_title">手动添加电脑</string>
+    <string name="add_manual_ip_hint">电脑 IP，如 192.168.1.193</string>
+    <string name="add_manual_port_hint">端口</string>
+    <string name="add_manual_ok">探测</string>
+    <string name="add_manual_probing">正在探测 %1$s…</string>
+    <string name="add_manual_success">已添加手动设备 %1$s</string>
+    <string name="add_manual_fail">无法连接 %1$s，请检查 IP 与电脑端是否已启动</string>
+    <string name="subnet_progress">网段扫描中… 已发现 %1$d 台</string>
+    <string name="subnet_done">扫描完成，发现 %1$d 台</string>
+    <string name="subnet_failed">网段扫描失败：未获取本机网段</string>
+
     <!-- C07 状态胶囊（7 态唯一枚举，§6.7） -->
     <string name="pill_connected">已连接</string>
     <string name="pill_pending_confirm">待确认</string>
@@ -80,6 +94,10 @@
     <string name="stats_latency">延迟 %1$d ms</string>
     <string name="stats_fps">帧率 %1$d fps</string>
     <string name="stats_bitrate">码率 %1$s Mbps</string>
+
+    <!-- 顶部 lsc.rx 诊断状态条（issue #1 T1）：rx=UDP 包/秒，fps=解码帧/秒 -->
+    <string name="playback_rx_status">rx=%1$d fps=%2$d</string>
+    <string name="playback_rx_status_idle">rx=0 fps=0</string>
 
     <!-- C15 OSD 提示（§6.15，文案固定） -->
     <string name="osd_hint_playback">方向键 移动 · OK 确认 · 返回 退出</string>

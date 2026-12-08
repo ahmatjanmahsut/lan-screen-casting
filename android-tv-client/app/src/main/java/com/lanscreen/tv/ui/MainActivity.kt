@@ -1,11 +1,15 @@
 package com.lanscreen.tv.ui
 
 import android.content.Intent
+import android.app.AlertDialog
 import android.os.Bundle
+import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,6 +30,7 @@ import com.lanscreen.tv.security.ServerPinStore
 import com.lanscreen.tv.settings.QualityActivity
 import com.lanscreen.tv.settings.SettingsActivity
 import com.lanscreen.tv.settings.SettingsStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 /**
@@ -55,6 +60,8 @@ class MainActivity : AppCompatActivity() {
     private var emptyState: View? = null
     private var scanningRow: View? = null
     private var btnStopScan: View? = null
+    private var scanProgressPill: PillView? = null
+    private var subnetJob: kotlinx.coroutines.Job? = null
 
     /** 首次配对：先走 PairingActivity，成功后进入播放页 */
     private val pairLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -107,6 +114,7 @@ class MainActivity : AppCompatActivity() {
         emptyState = findViewById(R.id.empty_state)
         scanningRow = findViewById(R.id.scanning_row)
         btnStopScan = findViewById(R.id.btn_stop_scan)
+        scanProgressPill = findViewById(R.id.scan_progress_pill)
 
         val form = FormResolver.resolve(this)
         deviceList?.apply {
@@ -125,6 +133,10 @@ class MainActivity : AppCompatActivity() {
 
         btnScan?.setOnClickListener { toggleScan() }
         btnStopScan?.setOnClickListener { discovery.stopScan() }
+        // issue #1 问题 2：双通道扫描入口（mDNS/UDP + 网段 TCP 兜底）与手动添加
+        findViewById<View?>(R.id.btn_rescan_full)?.setOnClickListener { rescanWithSubnet() }
+        findViewById<View?>(R.id.btn_add_manual)?.setOnClickListener { showAddManualDialog() }
+        restoreManualEntries()
 
         // 导航（§7.3）：底部 Tab 仅 Compact；rail/tv 由 SideRail
         val bottomTab = findViewById<BottomTabBar?>(R.id.bottom_tab)
@@ -168,6 +180,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        subnetJob?.cancel()
         discovery.close()
         super.onDestroy()
     }
@@ -203,6 +216,153 @@ class MainActivity : AppCompatActivity() {
         } else {
             discovery.clearList()
             discovery.startScan()
+        }
+    }
+
+    // ================= 网段扫描兜底（issue #1 问题 2） =================
+
+    /** 双通道扫描：清列表 → mDNS/UDP + SubnetScanner(TCP 47821) 并行，结束显示「发现 N 台」 */
+    private fun rescanWithSubnet() {
+        if (subnetJob?.isActive == true) return
+        discovery.clearList()
+        discovery.startScan()
+        var hitCount = 0
+        showScanPill(getString(R.string.status_scanning))
+        subnetJob = lifecycleScope.launch {
+            try {
+                // 拿不到本机网段 → 网段通道不可用，直接报告失败（mDNS/UDP 通道已独立运行）
+                if (com.lanscreen.tv.discovery.SubnetScanner.localSubnet24() == null) {
+                    discovery.stopScan()
+                    Toast.makeText(this@MainActivity, R.string.subnet_failed, Toast.LENGTH_SHORT).show()
+                    showScanPill(null)
+                    return@launch
+                }
+                val hits = com.lanscreen.tv.discovery.SubnetScanner.scan24 { hit ->
+                    discovery.addCandidate(hit.host, hit.port)   // 实时入列，名称未知显示 IP
+                    hitCount++
+                    runOnUiThread { showScanPill(getString(R.string.subnet_progress, hitCount)) }
+                }
+                discovery.stopScan()
+                showScanPill(getString(R.string.subnet_done, maxOf(hitCount, hits.size)), resultOnly = true)
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                showScanPill(null)
+            } catch (_: Exception) {
+                discovery.stopScan()
+                Toast.makeText(this@MainActivity, R.string.subnet_failed, Toast.LENGTH_SHORT).show()
+                showScanPill(null)
+            }
+        }
+    }
+
+    /** 进度胶囊：text=null 隐藏；resultOnly=true 表示已完成、短暂展示后自动消失 */
+    private fun showScanPill(text: String?, resultOnly: Boolean = false) {
+        val pill = scanProgressPill ?: return
+        if (text == null) {
+            pill.visibility = View.GONE
+            return
+        }
+        pill.visibility = View.VISIBLE
+        pill.setState(
+            if (resultOnly) PillView.State.CONNECTED else PillView.State.SCANNING,
+            text,
+        )
+        if (resultOnly) {
+            pill.removeCallbacks(hideScanPill)
+            pill.postDelayed(hideScanPill, 4000)
+        }
+    }
+
+    private val hideScanPill = Runnable { scanProgressPill?.visibility = View.GONE }
+
+    // ================= 手动添加（issue #1 问题 2） =================
+
+    /** 手动添加输入框：IP + 端口（默认 47821），探测成功进列表并持久化；遥控器可用 */
+    private fun showAddManualDialog() {
+        val ctx = this
+        val ip = EditText(ctx).apply {
+            hint = getString(R.string.add_manual_ip_hint)
+            inputType = InputType.TYPE_CLASS_PHONE
+            // 点号/数字输入：TYPE_CLASS_PHONE 在 TV 上允许数字与 .；限长防误输
+            filters = arrayOf(android.text.InputFilter.LengthFilter(15))
+            setText(settings.lastManualHost() ?: "")
+        }
+        val port = EditText(ctx).apply {
+            hint = getString(R.string.add_manual_port_hint)
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(android.text.InputFilter.LengthFilter(5))
+            setText(Protocol.PORT_CONTROL.toString())
+        }
+        val box = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 0)
+            addView(ip)
+            addView(port)
+        }
+        AlertDialog.Builder(ctx)
+            .setTitle(getString(R.string.add_manual_title))
+            .setView(box)
+            .setPositiveButton(getString(R.string.add_manual_ok), null)
+            .setNegativeButton(getString(R.string.action_cancel), null)
+            .show()
+            .also { dialog ->
+                // setPositiveButton 的回调里拿不到 Dialog：用手动 listener 才能 dismiss
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+                    val host = ip.text.toString().trim()
+                    val portNum = port.text.toString().trim().toIntOrNull() ?: Protocol.PORT_CONTROL
+                    if (host.isEmpty() || !isValidIpv4(host)) {
+                        ip.error = getString(R.string.net_error_hint)
+                        return@setOnClickListener
+                    }
+                    probeManualAndAdd(dialog, host, portNum)
+                }
+            }
+    }
+
+    private fun probeManualAndAdd(dialog: AlertDialog, host: String, port: Int) {
+        Toast.makeText(this, getString(R.string.add_manual_probing, host), Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch(Dispatchers.IO) {
+            val dev = discovery.probeManualIp(host, port)
+            launch(Dispatchers.Main) {
+                if (dev == null) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.add_manual_fail, host),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } else {
+                    // 持久化（键 = host:port）：下次启动 restoreManualEntries() 一键重连
+                    settings.addManualEntry("$host:$port", dev.name)
+                    Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.add_manual_success, host),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    dialog.dismiss()
+                }
+            }
+        }
+    }
+
+    /** 恢复手动添加过的电脑：列表置顶（trusted 优先已覆盖），供一键重连 */
+    private fun restoreManualEntries() {
+        for ((key, name) in settings.manualEntries()) {
+            val idx = key.lastIndexOf(':')
+            if (idx <= 0) continue
+            val host = key.substring(0, idx)
+            val port = key.substring(idx + 1).toIntOrNull() ?: Protocol.PORT_CONTROL
+            // 已在列表的条目（本轮扫描命中）不覆盖
+            if (discovery.devicesFlow.value.none { it.host == host && it.controlPort == port }) {
+                discovery.addCandidate(host, port, name)
+            }
+        }
+    }
+
+    private fun isValidIpv4(s: String): Boolean {
+        val parts = s.split(".")
+        if (parts.size != 4) return false
+        return parts.all {
+            val n = it.toIntOrNull() ?: return false
+            n in 0..255 && it.length in 1..3 && !(it.length > 1 && it.startsWith("0"))
         }
     }
 

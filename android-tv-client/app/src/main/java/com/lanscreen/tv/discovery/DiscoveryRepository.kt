@@ -67,10 +67,10 @@ class DiscoveryRepository(
     private var scanJob: Job? = null
     private var ttlJob: Job? = null
 
-    /** 刷新列表（TTL 淘汰后发布） */
+    /** 刷新列表（TTL 淘汰后发布）；manual- 前缀（手动添加的持久条目）不受 TTL 淘汰 */
     private fun publish() {
         val now = System.currentTimeMillis()
-        devices.entries.removeIf { now - it.value.lastSeenMs >= TTL_MS }
+        devices.entries.removeIf { !it.key.startsWith("manual-") && now - it.value.lastSeenMs >= TTL_MS }
         val list = devices.values
             .sortedWith(compareByDescending<DeviceInfo> { it.trusted }.thenBy { it.name })
         _devices.value = list
@@ -144,6 +144,21 @@ class DiscoveryRepository(
     fun clearList() {
         devices.clear()
         publish()
+    }
+
+    /** 直播流外置候选入口（issue #1 问题 2）：网段扫描命中、手动 IP 探测的未配对候选直接进列表 */
+    fun addCandidate(host: String, controlPort: Int, name: String? = null) {
+        upsert(
+            DeviceInfo(
+                id = "manual-$host",
+                name = name ?: host,   // 名称未知时直接显示 IP
+                host = host,
+                controlPort = controlPort,
+                needConsent = true,    // 未经发现协议确认身份 → 一律走配对确认
+                viaNsd = false,
+                lastSeenMs = System.currentTimeMillis(),
+            )
+        )
     }
 
     // ================= mDNS（NsdManager）=================

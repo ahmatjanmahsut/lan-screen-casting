@@ -57,6 +57,10 @@ class PlaybackActivity : AppCompatActivity() {
         const val EXTRA_NEED_CONSENT = "consent"
         private const val STATS_INTERVAL_MS = 500L
         private const val STATS_AUTO_HIDE_MS = 5000L
+        /** 顶部 lsc.rx 状态条刷新周期 */
+        private const val RX_STATUS_INTERVAL_MS = 1000L
+        /** KEYFRAME_REQ reason（protocol.md §7：1 用户动作/2 丢包/3 解码错误/4 配置变更/5 恢复） */
+        private const val KEYFRAME_REASON_DECODE_ERROR = 3
     }
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -73,6 +77,7 @@ class PlaybackActivity : AppCompatActivity() {
     private lateinit var statLatency: TextView
     private lateinit var statFps: TextView
     private lateinit var statBitrate: TextView
+    private lateinit var rxStatus: TextView
     private lateinit var osdPrompt: View
     private lateinit var controlIndicator: TextView
 
@@ -103,10 +108,23 @@ class PlaybackActivity : AppCompatActivity() {
     private var pinDialogShown = false
     private var osdShownThisSession = false
 
+    // 顶部 lsc.rx 状态条采样（独立于 C14 统计条，避免互相踩采样窗口）
+    private var rxLastPackets = 0L
+    private var rxLastFrames = 0L
+    private var rxLastSampleMs = 0L
+
     private val statsHandler = object : Runnable {
         override fun run() {
             updateStats()
             handler.postDelayed(this, STATS_INTERVAL_MS)
+        }
+    }
+
+    /** 每秒刷新顶部状态条；没有数据时显示 0（黑屏时这是最直接的证据） */
+    private val rxTicker = object : Runnable {
+        override fun run() {
+            updateRxStatus()
+            handler.postDelayed(this, RX_STATUS_INTERVAL_MS)
         }
     }
 
@@ -128,6 +146,7 @@ class PlaybackActivity : AppCompatActivity() {
         statLatency = findViewById(R.id.stat_latency)
         statFps = findViewById(R.id.stat_fps)
         statBitrate = findViewById(R.id.stat_bitrate)
+        rxStatus = findViewById(R.id.rx_status)
         osdPrompt = findViewById(R.id.osd_prompt)
         controlIndicator = findViewById(R.id.control_indicator)
 
@@ -162,6 +181,9 @@ class PlaybackActivity : AppCompatActivity() {
         fb.start()
         feedback = fb
         r.listener = mediaListener()
+
+        // 顶部 lsc.rx 状态条：立即显示 0，之后每秒刷新
+        handler.post(rxTicker)
 
         inputDispatcher = InputDispatcher()
 
@@ -285,6 +307,10 @@ class PlaybackActivity : AppCompatActivity() {
                     }
                     override fun onError(attempt: Int) {
                         handler.post { showOverlay(getString(R.string.playback_decoder_fail), showRetry = false) }
+                    }
+                    override fun onCodecException(errorCode: Int, recoverable: Boolean) {
+                        // 解码异常（含重建）：立即请求一个 IDR；UDP 反馈 100ms 无响应会自动回退 TCP
+                        feedback?.requestKeyframe(KEYFRAME_REASON_DECODE_ERROR)
                     }
                     override fun onReconfigured(codec: Codec) {}
                 }
@@ -447,6 +473,27 @@ class PlaybackActivity : AppCompatActivity() {
 
     // ================= 统计 =================
 
+    /**
+     * 顶部状态条：rx=UDP 包/秒，fps=解码输出帧/秒。
+     * 只读计数快照，不依赖会话状态；无数据/无解码器时显示 0。
+     */
+    private fun updateRxStatus() {
+        val now = System.currentTimeMillis()
+        val packets = receiver?.rxSnapshot()?.packets ?: 0L
+        val frames = decoder?.frameCount() ?: 0L
+        var pps = 0
+        var fps = 0
+        if (rxLastSampleMs > 0 && now > rxLastSampleMs) {
+            val dt = now - rxLastSampleMs
+            pps = ((packets - rxLastPackets).coerceAtLeast(0) * 1000L / dt).toInt()
+            fps = ((frames - rxLastFrames).coerceAtLeast(0) * 1000L / dt).toInt()
+        }
+        rxLastPackets = packets
+        rxLastFrames = frames
+        rxLastSampleMs = now
+        rxStatus.text = getString(R.string.playback_rx_status, pps, fps)
+    }
+
     private fun updateStats() {
         val r = receiver ?: return
         val d = decoder ?: return
@@ -529,6 +576,7 @@ class PlaybackActivity : AppCompatActivity() {
     override fun onDestroy() {
         handler.removeCallbacks(statsHandler)
         handler.removeCallbacks(statsAutoHide)
+        handler.removeCallbacks(rxTicker)
         session.unregisterNetworkCallback()
         session.disconnect()
         session.close()

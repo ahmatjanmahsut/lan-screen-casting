@@ -84,20 +84,64 @@
                     android:focusable="true" />
             </LinearLayout>
 
-            <Button
-                android:id="@+id/btn_scan"
+            <!-- 扫描进度胶囊（issue #1 问题 2）：显示网段扫描进度/结果数 -->
+            <com.lanscreen.tv.ui.PillView
+                android:id="@+id/scan_progress_pill"
                 android:layout_width="wrap_content"
-                android:layout_height="@dimen/button_h"
-                android:minWidth="@dimen/touch_target"
-                android:paddingStart="@dimen/space_5"
-                android:paddingEnd="@dimen/space_5"
+                android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/content_top"
-                android:background="@drawable/bg_button"
-                android:text="@string/action_scan"
-                android:textColor="@color/text_primary"
-                android:textSize="@dimen/font_button"
-                android:textStyle="bold"
-                android:focusable="true" />
+                android:visibility="gone" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/content_top"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_scan"
+                    android:layout_width="wrap_content"
+                    android:layout_height="@dimen/button_h"
+                    android:minWidth="@dimen/touch_target"
+                    android:paddingStart="@dimen/space_5"
+                    android:paddingEnd="@dimen/space_5"
+                    android:background="@drawable/bg_button"
+                    android:text="@string/action_scan"
+                    android:textColor="@color/text_primary"
+                    android:textSize="@dimen/font_button"
+                    android:textStyle="bold"
+                    android:focusable="true" />
+
+                <Button
+                    android:id="@+id/btn_rescan_full"
+                    android:layout_width="wrap_content"
+                    android:layout_height="@dimen/button_h"
+                    android:minWidth="@dimen/touch_target"
+                    android:paddingStart="@dimen/space_5"
+                    android:paddingEnd="@dimen/space_5"
+                    android:layout_marginStart="@dimen/inline_gap"
+                    android:background="@drawable/bg_button_secondary"
+                    android:text="@string/action_scan_full"
+                    android:textColor="@color/text_primary"
+                    android:textSize="@dimen/font_button"
+                    android:textStyle="bold"
+                    android:focusable="true" />
+
+                <Button
+                    android:id="@+id/btn_add_manual"
+                    android:layout_width="wrap_content"
+                    android:layout_height="@dimen/button_h"
+                    android:minWidth="@dimen/touch_target"
+                    android:paddingStart="@dimen/space_5"
+                    android:paddingEnd="@dimen/space_5"
+                    android:layout_marginStart="@dimen/inline_gap"
+                    android:background="@drawable/bg_button_secondary"
+                    android:text="@string/action_add_manual"
+                    android:textColor="@color/text_primary"
+                    android:textSize="@dimen/font_button"
+                    android:textStyle="bold"
+                    android:focusable="true" />
+            </LinearLayout>
 
             <LinearLayout
                 android:id="@+id/empty_state"

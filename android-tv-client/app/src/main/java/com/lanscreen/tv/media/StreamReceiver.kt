@@ -1,5 +1,6 @@
 package com.lanscreen.tv.media
 
+import android.util.Log
 import com.lanscreen.tv.proto.MediaCodec
 import com.lanscreen.tv.proto.MediaPacket
 import com.lanscreen.tv.proto.Protocol
@@ -16,15 +17,37 @@ import java.util.concurrent.atomic.AtomicLong
  * 媒体接收（A08）：UDP 47822/47823 收包 → sessionTag/payloadType 过滤 → 解密 →
  * 重放窗口去重 → 帧重排。
  * 视频/音频独立 socket + 独立密钥 + 独立 packetSeq。
+ *
+ * 诊断（issue #1 / T1）：所有日志以 `lsc.rx` 前缀输出，测试者可直接 grep：
+ * - 每 2s 一行统计（pkts/bytes/decryptFail/frames/lastSeq/sessionTag）
+ * - 首包来源/包长/payloadType/KEYFRAME
+ * - 解密失败前 3 次、sessionTag 不匹配前 3 次、畸形包前 3 次
+ * - 组帧首帧 + 每 60 帧一行
  */
 class StreamReceiver(
     private val preferredVideoPort: Int,
     private val preferredAudioPort: Int = preferredVideoPort + 1,
 ) {
+    companion object {
+        private const val TAG = "StreamReceiver"
+        private const val STATS_INTERVAL_MS = 2000L
+        private const val MAX_LOGGED_FAILURES = 3
+    }
+
     /** 接收统计（STATS_REPORT 用） */
     data class Stats(
         val recvPackets: Long, val lostPackets: Long, val recoveredPackets: Long,
         val jitterMs: Int, val lastArrivalDeltaUs: Long,
+    )
+
+    /**
+     * lsc.rx 诊断快照（与 Stats 分开，避免改变 STATS_REPORT 的语义）。
+     * packets/bytes 统计**所有**解析成功的视频 UDP 包（在 sessionTag 过滤之前），
+     * 这样才能区分"包没到"与"包到了但被过滤/解不开"。
+     */
+    data class RxSnapshot(
+        val packets: Long, val bytes: Long, val decryptFail: Long,
+        val frames: Long, val lastSeq: Int, val sessionTag: Int,
     )
 
     interface Listener {
@@ -53,6 +76,7 @@ class StreamReceiver(
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
     private var timeoutThread: Thread? = null
+    private var statsThread: Thread? = null
 
     // 重放窗口（按 payloadType 独立）
     private val videoReplay = ReplayWindow(Protocol.VIDEO_REPLAY_WINDOW)
@@ -65,14 +89,47 @@ class StreamReceiver(
     private val lastArrivalUs = AtomicLong(0)
     private val jitterUs = AtomicLong(0)
 
+    // ---- lsc.rx 诊断计数（只读快照，不影响上报语义）----
+    private val rxPackets = AtomicLong(0)
+    private val rxBytes = AtomicLong(0)
+    private val decryptFailures = AtomicLong(0)
+    private val assembledFrames = AtomicLong(0)
+    private val malformedPackets = AtomicLong(0)
+    private val tagDrops = AtomicLong(0)
+    private val typeDrops = AtomicLong(0)
+    private val timeoutLogs = AtomicLong(0)
+    @Volatile private var lastPacketSeq: Int = -1
+    @Volatile private var firstVideoPacketLogged = false
+    @Volatile private var firstConfigLogged = false
+
     /** 帧组装器（视频） */
     private val videoAssembler: FrameAssembler = FrameAssembler(Protocol.FRAG_SIZE, object : FrameAssembler.Callback {
         override fun onFrameComplete(frameId: Int, data: ByteArray, keyframe: Boolean, config: Boolean, sendTsUs: Long) {
+            // 计数与日志不依赖 listener，先做诊断再分发
+            if (config) {
+                if (!firstConfigLogged) {
+                    firstConfigLogged = true
+                    Log.i(TAG, "lsc.rx: 首个 CONFIG 组装完成 frameId=$frameId bytes=${data.size}")
+                }
+            } else {
+                val n = assembledFrames.incrementAndGet()
+                if (n == 1L) {
+                    Log.i(TAG, "lsc.rx: 首帧组装完成 frameId=$frameId bytes=${data.size} " +
+                        "keyframe=$keyframe sendTsUs=$sendTsUs")
+                } else if (n % 60L == 0L) {
+                    Log.i(TAG, "lsc.rx: 已组装 $n 帧 lastFrameId=$frameId lastBytes=${data.size}")
+                }
+            }
             val l = listener ?: return
             if (config) l.onVideoConfig(data) else l.onVideoFrame(frameId, data, keyframe, sendTsUs)
         }
         override fun onFrameTimeout(frameId: Int, fragCount: Int, missingFrags: IntArray) {
             lostCount.addAndGet(missingFrags.size.toLong())
+            val n = timeoutLogs.incrementAndGet()
+            if (n <= MAX_LOGGED_FAILURES) {
+                Log.w(TAG, "lsc.rx: 帧缺片超时 #$n frameId=$frameId fragCount=$fragCount " +
+                    "missing=${missingFrags.size} firstMissing=${missingFrags.firstOrNull() ?: -1}")
+            }
             listener?.onVideoFrameLost(frameId, fragCount, missingFrags)
         }
         override fun onDuplicateFragment() {
@@ -117,14 +174,22 @@ class StreamReceiver(
         actualAudioPort = a.localPort
         videoSocket = v
         audioSocket = a
-        videoThread = threadLoop("lsc-video-recv", v) { pkt -> handleVideo(pkt) }
-        audioThread = threadLoop("lsc-audio-recv", a) { pkt -> handleAudio(pkt) }
+        videoThread = threadLoop("lsc-video-recv", v, isVideo = true) { pkt -> handleVideo(pkt) }
+        audioThread = threadLoop("lsc-audio-recv", a, isVideo = false) { pkt -> handleAudio(pkt) }
         // 帧超时/NACK 主路径：每 10ms 触发 checkTimeouts（否则缺片帧永不超时）
         timeoutThread = Thread {
             Thread.currentThread().name = "lsc-frame-timeout"
             while (running.get()) {
                 try { Thread.sleep(10) } catch (_: InterruptedException) { break }
                 try { videoAssembler.checkTimeouts() } catch (_: Exception) {}
+            }
+        }.also { it.isDaemon = true; it.start() }
+        // lsc.rx 每 2s 一行统计：测试者 grep 一行即可判断"包有没有到"
+        statsThread = Thread {
+            Thread.currentThread().name = "lsc-rx-stats"
+            while (running.get()) {
+                try { Thread.sleep(STATS_INTERVAL_MS) } catch (_: InterruptedException) { break }
+                if (running.get()) logStats()
             }
         }.also { it.isDaemon = true; it.start() }
         return actualVideoPort
@@ -137,8 +202,9 @@ class StreamReceiver(
         videoThread?.join(500)
         audioThread?.join(500)
         timeoutThread?.join(200)
+        statsThread?.join(200)
         videoSocket = null; audioSocket = null
-        videoThread = null; audioThread = null; timeoutThread = null
+        videoThread = null; audioThread = null; timeoutThread = null; statsThread = null
     }
 
     /** AUTH_OK/RESUME_OK 后注入会话标签与密钥；surface 重建后调用可恢复解码。 */
@@ -151,6 +217,10 @@ class StreamReceiver(
         videoReplay.reset()
         audioReplay.reset()
         sessionTag = tag
+        // 只打印长度，绝不打印密钥内容：用于判断"密钥没注入"导致的解密失败
+        Log.i(TAG, "lsc.rx: 注入会话 tag=${hex32(tag)} videoKey=${keys.videoKey.size}B " +
+            "videoSalt=${keys.videoSalt.size}B audioKey=${keys.audioKey.size}B " +
+            "videoPort=$actualVideoPort")
     }
 
     /** 会话结束：清空标签与密钥，避免旧包被误收 */
@@ -161,7 +231,12 @@ class StreamReceiver(
         videoReplay.reset(); audioReplay.reset()
     }
 
-    private fun threadLoop(name: String, socket: DatagramSocket, handler: (MediaPacket) -> Unit): Thread {
+    private fun threadLoop(
+        name: String,
+        socket: DatagramSocket,
+        isVideo: Boolean,
+        handler: (MediaPacket) -> Unit,
+    ): Thread {
         return Thread {
             Thread.currentThread().name = name
             val buf = ByteArray(1500)
@@ -174,7 +249,30 @@ class StreamReceiver(
                     val pkt = try {
                         MediaCodec.parse(data, len)
                     } catch (e: Exception) {
-                        continue    // 畸形包
+                        // 畸形包：前 3 次打印长度与原因，避免"包到了但被 parse 丢掉"被误判成没网
+                        if (isVideo) {
+                            val n = malformedPackets.incrementAndGet()
+                            if (n <= MAX_LOGGED_FAILURES) {
+                                Log.w(TAG, "lsc.rx: 畸形视频包 #$n len=$len " +
+                                    "src=${packet.address?.hostAddress}:${packet.port} " +
+                                    "reason=${e.javaClass.simpleName}: ${e.message}")
+                            }
+                        }
+                        continue
+                    }
+                    if (isVideo) {
+                        // pkts/bytes 在过滤前统计：用于区分"包没到"与"包到了被丢"
+                        rxPackets.incrementAndGet()
+                        rxBytes.addAndGet(len.toLong())
+                        lastPacketSeq = pkt.packetSeq
+                        if (!firstVideoPacketLogged) {
+                            firstVideoPacketLogged = true
+                            Log.i(TAG, "lsc.rx: 首包到达 src=${packet.address?.hostAddress}:${packet.port} " +
+                                "len=$len payloadType=${pkt.payloadType}(${payloadTypeName(pkt.payloadType)}) " +
+                                "keyframe=${pkt.keyframe} config=${pkt.config} frameId=${pkt.frameId} " +
+                                "frag=${pkt.fragIndex}/${pkt.fragCount} seq=${pkt.packetSeq} " +
+                                "sessionTag=${hex32(pkt.sessionTag)} rxSessionTag=${hex32(sessionTag)}")
+                        }
                     }
                     handler(pkt)
                 } catch (e: SocketTimeoutException) {
@@ -191,8 +289,23 @@ class StreamReceiver(
 
     // ---- 视频处理：过滤 tag → 解密 → 重放窗口 → 组帧 ----
     private fun handleVideo(pkt: MediaPacket) {
-        if (sessionTag == 0 || pkt.sessionTag != sessionTag) return   // 无会话/旧 sessionTag 直接丢弃
-        if (pkt.payloadType != Protocol.PAYLOAD_H264 && pkt.payloadType != Protocol.PAYLOAD_H265) return
+        if (sessionTag == 0 || pkt.sessionTag != sessionTag) {
+            // 无会话/旧 sessionTag：包已到达但被过滤（黑屏常见原因之一）
+            val n = tagDrops.incrementAndGet()
+            if (n <= MAX_LOGGED_FAILURES) {
+                Log.w(TAG, "lsc.rx: 丢弃 sessionTag 不匹配 #$n seq=${pkt.packetSeq} " +
+                    "pktTag=${hex32(pkt.sessionTag)} rxTag=${hex32(sessionTag)}")
+            }
+            return
+        }
+        if (pkt.payloadType != Protocol.PAYLOAD_H264 && pkt.payloadType != Protocol.PAYLOAD_H265) {
+            val n = typeDrops.incrementAndGet()
+            if (n <= MAX_LOGGED_FAILURES) {
+                Log.w(TAG, "lsc.rx: 丢弃非视频 payloadType #$n seq=${pkt.packetSeq} " +
+                    "payloadType=${pkt.payloadType}")
+            }
+            return
+        }
         // 抖动统计
         val now = System.nanoTime() / 1000
         val last = lastArrivalUs.getAndSet(now)
@@ -214,8 +327,15 @@ class StreamReceiver(
         try {
             plain = MediaCodec.decryptPayload(pkt, videoKey, videoSalt)
         } catch (e: Exception) {
-            // GCM 失败：丢弃并计数
+            // GCM 失败：丢弃并计数；前 3 次打印 seq 与原因（密钥错/包损坏都会走到这里）
             lostCount.incrementAndGet()
+            val n = decryptFailures.incrementAndGet()
+            if (n <= MAX_LOGGED_FAILURES) {
+                Log.w(TAG, "lsc.rx: 解密失败 #$n seq=${pkt.packetSeq} frameId=${pkt.frameId} " +
+                    "frag=${pkt.fragIndex}/${pkt.fragCount} cipherLen=${pkt.payload.size} " +
+                    "keyLen=${videoKey.size} saltLen=${videoSalt.size} " +
+                    "reason=${e.javaClass.simpleName}: ${e.message}")
+            }
             return
         }
         val payload = plain
@@ -260,4 +380,30 @@ class StreamReceiver(
 
     /** 通过 Listener 周期回调统计（由调用方定时触发） */
     fun emitStats() = listener?.onStats(currentStats())
+
+    /** lsc.rx 诊断快照（播放页状态条按两次采样差算 rx= pkts/s） */
+    fun rxSnapshot(): RxSnapshot = RxSnapshot(
+        packets = rxPackets.get(),
+        bytes = rxBytes.get(),
+        decryptFail = decryptFailures.get(),
+        frames = assembledFrames.get(),
+        lastSeq = lastPacketSeq,
+        sessionTag = sessionTag,
+    )
+
+    /** 每 2s 一行；格式固定，方便测试者 grep `lsc.rx: pkts=` */
+    private fun logStats() {
+        Log.i(TAG, "lsc.rx: pkts=${rxPackets.get()} bytes=${rxBytes.get()} " +
+            "decryptFail=${decryptFailures.get()} frames=${assembledFrames.get()} " +
+            "lastSeq=$lastPacketSeq sessionTag=${hex32(sessionTag)}")
+    }
+
+    private fun hex32(v: Int): String = String.format("%08x", v)
+
+    private fun payloadTypeName(t: Int): String = when (t) {
+        Protocol.PAYLOAD_H264 -> "H264"
+        Protocol.PAYLOAD_H265 -> "H265"
+        Protocol.PAYLOAD_OPUS -> "OPUS"
+        else -> "UNKNOWN"
+    }
 }

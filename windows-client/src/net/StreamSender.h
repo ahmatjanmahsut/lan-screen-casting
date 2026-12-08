@@ -49,6 +49,8 @@ public:
         quint64 retransmits = 0;
         quint64 droppedFrames = 0;
         quint64 configPackets = 0;
+        quint64 keyframes = 0;     // 已分片的 KEYFRAME 帧数（lsc.tx 诊断）
+        quint64 sendErrors = 0;    // sendto 失败次数（前 3 次打印错误码）
         quint32 currentKbps = 0;
     };
 
@@ -83,6 +85,8 @@ private:
 
     QByteArray buildDatagram(const proto::MediaHeader& header, const QByteArray& payload,
                              bool retransmit, bool* ok);
+    /** UDP 发送 + 失败计数（前 3 次打印错误码）；调用方需持有 m_mutex。 */
+    bool writeDatagram(QUdpSocket& socket, const QByteArray& bytes);
     void fragmentAndSeal(const EncodedPacket& packet);
     void processNacks();
     void pruneCache();
@@ -102,6 +106,9 @@ private:
     qint64 m_lastPruneMs = 0;
     qint64 m_lastStatsMs = 0;
     quint64 m_lastStatsBytes = 0;
+    // lsc.tx 每 2s 统计
+    qint64 m_lastTxLogMs = 0;
+    quint64 m_lastTxFrames = 0;
     QWaitCondition m_waitCondition;
     bool m_running = true;
     bool m_stop = false;

@@ -1,6 +1,7 @@
 #include "EncoderWorker.h"
 #include "protocol/Protocol.h"
 
+#include <QDateTime>
 #include <QLoggingCategory>
 #include <QMutexLocker>
 
@@ -95,7 +96,9 @@ void EncoderWorker::run() {
                 haveFrame = true;
             }
             keyframe = m_keyframeRequested;
-            m_keyframeRequested = false;
+            // 只有真的消费到一帧才清除请求：否则"编码器还没建/采集还没出帧"时
+            // STREAM_START 触发的关键帧请求会被空转吞掉，首帧就可能是 P 帧（黑屏）
+            if (haveFrame) m_keyframeRequested = false;
             bitrate = m_bitrateKbps;
             if (!haveFrame) {
                 m_wait.wait(&m_mutex, 10);
@@ -146,10 +149,24 @@ void EncoderWorker::run() {
             emit opened(m_info, m_capacity);
             qCInfo(lcWorker) << "编码器就绪" << m_info.backend << m_config.width << "x"
                              << m_config.height << "@" << m_config.fps;
+            // 新编码器第一帧必须是 IDR：否则 TV 在收到下一个 GOP 前一直黑屏
+            keyframe = true;
         }
 
         if (bitrate != 0 && m_encoder) m_encoder->setBitrate(bitrate);
-        if (keyframe) m_encoder->requestKeyframe();
+        if (keyframe && m_encoder) {
+            m_encoder->requestKeyframe();
+            // 日志最多 1s 一条：请求本身每次都生效，避免恢复期刷屏
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            if (nowMs - m_lastKeyframeLogMs >= 1000) {
+                m_lastKeyframeLogMs = nowMs;
+                qCInfo(lcWorker).noquote()
+                    << QStringLiteral("lsc.tx: 强制关键帧 encoder=%1 size=%2x%3")
+                           .arg(m_info.backend)
+                           .arg(m_config.width)
+                           .arg(m_config.height);
+            }
+        }
         m_encoder->submit(frame, keyframe);
         m_encoder->pump();
     }

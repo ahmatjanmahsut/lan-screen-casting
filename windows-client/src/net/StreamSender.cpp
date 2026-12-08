@@ -91,6 +91,24 @@ QByteArray StreamSender::buildDatagram(const proto::MediaHeader& inHeader,
     return proto::buildMediaDatagram(header, body);
 }
 
+// sendto 失败：计数并打印前 3 次的错误码（Qt 把底层 WSA 错误映射到 socket.error()）。
+bool StreamSender::writeDatagram(QUdpSocket& socket, const QByteArray& bytes) {
+    const qint64 sent = socket.writeDatagram(bytes, m_config.address, m_config.port);
+    if (sent >= 0) return true;
+    ++m_stats.sendErrors;
+    if (m_stats.sendErrors <= 3) {
+        qCWarning(lcSender).noquote()
+            << QStringLiteral("lsc.tx: 发送失败 #%1 code=%2 (%3) bytes=%4 target=%5:%6")
+                   .arg(m_stats.sendErrors)
+                   .arg(int(socket.error()))
+                   .arg(socket.errorString())
+                   .arg(bytes.size())
+                   .arg(m_config.address.toString())
+                   .arg(m_config.port);
+    }
+    return false;
+}
+
 void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
     const QByteArray payload = packet.data;
     if (payload.isEmpty()) return;
@@ -99,6 +117,7 @@ void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
         qCWarning(lcSender) << "帧过大，丢弃" << payload.size();
         return;
     }
+    if (packet.keyframe) ++m_stats.keyframes;
 
     const quint32 frameId = quint32(packet.frameId);
     for (int i = 0; i < plan.fragCount; ++i) {
@@ -201,6 +220,10 @@ void StreamSender::run() {
     socket.setSocketOption(QAbstractSocket::LowDelayOption, 1);
     socket.setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 1024 * 1024);
 
+    // STREAM_START 后 sender 才启动：启动即请求一个 IDR，保证新会话第一帧可解码
+    // （attachSession 也会请求一次；这里保证 sender 自身启动路径也覆盖）
+    emit keyframeRequested();
+
     bool first = true;
     for (;;) {
         bool empty = false;
@@ -212,6 +235,7 @@ void StreamSender::run() {
                 m_lastRefillMs = QDateTime::currentMSecsSinceEpoch();
                 m_lastStatsMs = m_lastRefillMs;
                 m_lastPruneMs = m_lastRefillMs;
+                m_lastTxLogMs = m_lastRefillMs;
                 first = false;
             }
 
@@ -234,10 +258,12 @@ void StreamSender::run() {
             while (!m_pending.empty()) {
                 const QueuedDatagram& head = m_pending.front();
                 if (double(head.bytes.size()) > m_tokens) break;
-                socket.writeDatagram(head.bytes, m_config.address, m_config.port);
+                // 发送失败只计数/打日志；包照常出队（避免永久堵住发送队列）
+                if (writeDatagram(socket, head.bytes)) {
+                    m_stats.bytes += quint64(head.bytes.size());
+                    ++m_stats.packets;
+                }
                 m_tokens -= double(head.bytes.size());
-                m_stats.bytes += quint64(head.bytes.size());
-                ++m_stats.packets;
                 m_pending.pop_front();
             }
             empty = m_pending.empty() && m_frames.empty() && m_nacks.empty();
@@ -246,10 +272,11 @@ void StreamSender::run() {
                 m_waitCondition.wait(&m_mutex, 4);
             }
         }
-        // 统计在锁外发送，避免槽函数回调 stats() 造成死锁
+        // 统计在锁外发送/打印，避免槽函数回调 stats() 造成死锁
         quint32 kbps = 0;
         quint64 packets = 0;
         quint64 retrans = 0;
+        QString txLine;
         {
             QMutexLocker lock(&m_mutex);
             const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
@@ -262,7 +289,26 @@ void StreamSender::run() {
                 packets = m_stats.packets;
                 retrans = m_stats.retransmits;
             }
+            // lsc.tx：每 2s 一行（frames/pkts/bytes/keyframe 为累计值，fps/kbps 为区间值）
+            if (nowMs - m_lastTxLogMs >= 2000) {
+                const qint64 elapsedMs = nowMs - m_lastTxLogMs;
+                const quint64 framesDelta = m_stats.frames - m_lastTxFrames;
+                const quint32 fps = elapsedMs > 0
+                                        ? quint32((framesDelta * 1000) / quint64(elapsedMs))
+                                        : 0;
+                txLine = QStringLiteral(
+                             "lsc.tx: frames=%1 pkts=%2 bytes=%3 fps=%4 kbps=%5 keyframe=%6")
+                             .arg(m_stats.frames)
+                             .arg(m_stats.packets)
+                             .arg(m_stats.bytes)
+                             .arg(fps)
+                             .arg(m_stats.currentKbps)
+                             .arg(m_stats.keyframes);
+                m_lastTxFrames = m_stats.frames;
+                m_lastTxLogMs = nowMs;
+            }
         }
+        if (!txLine.isEmpty()) qCInfo(lcSender).noquote() << txLine;
         if (kbps > 0 || packets > 0) emit statsUpdated(kbps, packets, retrans);
     }
 
@@ -270,7 +316,7 @@ void StreamSender::run() {
     {
         QMutexLocker lock(&m_mutex);
         for (const auto& q : m_pending) {
-            socket.writeDatagram(q.bytes, m_config.address, m_config.port);
+            writeDatagram(socket, q.bytes);
         }
         m_pending.clear();
     }
