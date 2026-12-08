@@ -248,3 +248,4 @@ ADB 路径：`C:\Users\ahmatjan\android-platform-tools\adb.exe`（工作区内�
 | 2026-12-08 下午 | 打通当贝安装通道；UI 改版为 Apple 风格（深浅双色 + 三形态） |
 | 2026-12-08 晚 | 修复 Activity 构造期 Context NPE；配对仍失败，定位到 HELLO 未发出 → 加日志诊断中 |
 | 2026-12-08 17:xx | 换机重建环境（JDK21/Android SDK/Qt6.7.2/vcpkg/NSIS/CMake/Ninja 全部就绪，MSVC 待提权安装）；**定位配对卡点真根因：AndroidKeyStore 的 KeyFactory SPI 拦截普通 EC spec**，新增 `proto/Jce.kt` Provider 解析层并改造 `Crypto`/`EcKeys`/`Ecdh`，新增 9 项单测（含源码级门禁）；Windows 侧修 AMF `preset` 取值 |
+| 2026-12-08 18:20 | 合并远端 c4054c0（proof 长度小端、CNG 坐标大端、ECDSA 按消息语义、LSC_TEST_AUTO_ALLOW 测试钩子、MainActivity debug_host 直达入口）；**小米电视 192.168.1.15（MiTV-MFTP0 / Android 9）真机验证通过**：debug 包经 `--es debug_host` 直达配对页 → `identityKeyPair [2/3] 生成新对成功 path=software(EC) jce=KeyFactory=AndroidOpenSSL` → `HELLO 已发送`，fake_pc_server.py 完整解析出 PROTO_MIN/MAX=1、DEVICE_ID、EPH_PUB(65B, 0x04 前缀)、NONCE(16B)、MEDIA_PORT=47822、IDENTITY_PUB(65B)、CAPS=0xD23。"HELLO 未发出"阻塞确认解除 |
