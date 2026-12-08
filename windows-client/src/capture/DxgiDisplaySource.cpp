@@ -400,6 +400,16 @@ void DxgiWorker::run() {
     qint64 lastEmitUs = 0;
     qint64 lastReconnectAttempt = 0;
     bool wasActive = true;
+    // 诊断计数：每 2 秒输出一次取帧/超时/处理耗时，用于定位"1fps"类卡顿
+    qint64 lastStatLogUs = 0;
+    int statFrames = 0;
+    int statTimeouts = 0;
+    // "3 秒无帧"回退判据的基准：workerStartUs 为循环起点，gotAnyFrame 标记是否交付过帧
+    const qint64 workerStartUs = nowUs();
+    bool gotAnyFrame = false;
+    // 累计计数：偶发 1-2 帧也会让 gotAnyFrame 为真，需用"超时密度"判定空转
+    qint64 totalFrames = 0;
+    qint64 totalTimeouts = 0;
 
     while (true) {
         {
@@ -449,6 +459,34 @@ void DxgiWorker::run() {
         const HRESULT hr = m_duplication->AcquireNextFrame(8, &frameInfo, &resource);
 
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            ++statTimeouts;
+            ++totalTimeouts;
+            // 关键：某些会话（RDP/虚拟显示适配器/无头）DuplicateOutput 能创建成功但几乎
+            // 不交付帧，LastPresentTime 也不前进，"桌面在更新"判定永远为假 → 饿死在 DXGI。
+            // 判据：运行 3 秒后，累计超时 > 300 次且累计帧 < 10（约 <3fps）→ 判定空转，回退 GDI。
+            const qint64 lifeUs = nowUs() - workerStartUs;
+            if (lifeUs > 3000000 && totalFrames < 10) {
+                const QString reason =
+                    QStringLiteral("DXGI 空转（%1s 内超时 %2 次、仅 %3 帧），回退 GDI")
+                        .arg(lifeUs / 1000000).arg(totalTimeouts).arg(totalFrames);
+                qCWarning(lcDxgi).noquote() << "lsc.cap:" << reason;
+                m_state = SourceState::Lost;
+                emit stateChanged(m_state, reason);
+                requestFallback(capture_reason::FrameTimeout, reason);
+                safeRelease(m_duplication);
+                break;
+            }
+            {
+                const qint64 nowT = nowUs();
+                if (nowT - lastStatLogUs > 2000000) {
+                    qCInfo(lcDxgi).noquote()
+                        << QStringLiteral("lsc.cap: dxgi frames=%1 timeouts=%2")
+                               .arg(statFrames).arg(statTimeouts);
+                    lastStatLogUs = nowT;
+                    statFrames = 0;
+                    statTimeouts = 0;
+                }
+            }
             // 静止画面属正常；只有「桌面在更新却连续取不到帧」才判定为卡死。
             if (!desktopIsAdvancing()) {
                 m_consecutiveTimeouts = 0;
@@ -578,6 +616,21 @@ void DxgiWorker::run() {
             emit frameReady(frame);
         }
         emit statsUpdated(0, quint32(nowUs() - processStart));
+        gotAnyFrame = true;
+        ++totalFrames;
+        ++statFrames;
+        {
+            const qint64 nowS = nowUs();
+            if (nowS - lastStatLogUs > 2000000) {
+                qCInfo(lcDxgi).noquote()
+                    << QStringLiteral("lsc.cap: dxgi frames=%1 timeouts=%2 process=%3ms")
+                           .arg(statFrames).arg(statTimeouts)
+                           .arg((nowS - processStart) / 1000);
+                lastStatLogUs = nowS;
+                statFrames = 0;
+                statTimeouts = 0;
+            }
+        }
     }
 
     teardown();

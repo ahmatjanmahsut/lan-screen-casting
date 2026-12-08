@@ -1154,6 +1154,7 @@ public:
         return false;  // 首次配对
     }
     QByteArray storedPsk(const QByteArray&) override { return {}; }
+    void forgetPairing(const QByteArray&) override {}
     bool storePairing(const DeviceInfo& device, const QByteArray& psk,
                       const ConsentDecision&) override {
         pairedDeviceId = QByteArray::fromHex(device.id.toLatin1());

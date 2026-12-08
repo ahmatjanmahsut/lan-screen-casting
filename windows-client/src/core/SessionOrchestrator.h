@@ -68,6 +68,7 @@ public:
     bool lookupDevice(const QByteArray& deviceId, bool* blocked, bool* autoAllow, QString* name,
                       QByteArray* identityPub) override;
     QByteArray storedPsk(const QByteArray& deviceId) override;
+    void forgetPairing(const QByteArray& deviceId) override;
     bool storePairing(const DeviceInfo& device, const QByteArray& psk,
                       const ConsentDecision& consent) override;
     ConsentDecision requestConsent(const DeviceInfo& device, const QString& pcFingerprint,

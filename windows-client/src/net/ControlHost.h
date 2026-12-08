@@ -22,6 +22,10 @@ public:
     virtual bool lookupDevice(const QByteArray& deviceId, bool* blocked, bool* autoAllow,
                               QString* name, QByteArray* identityPub) = 0;
     virtual QByteArray storedPsk(const QByteArray& deviceId) = 0;
+    /// 清除该设备的配对凭据（PSK + 信任记录）。
+    /// 用途：双方密钥/凭据不一致（重装、清数据、旧 resume）时自愈——
+    /// 下次握手退回"未配对 → 人工确认"，而不是一轮轮解密失败死循环。
+    virtual void forgetPairing(const QByteArray& deviceId) = 0;
     virtual bool storePairing(const DeviceInfo& device, const QByteArray& psk,
                               const ConsentDecision& consent) = 0;
     virtual ConsentDecision requestConsent(const DeviceInfo& device, const QString& pcFingerprint,

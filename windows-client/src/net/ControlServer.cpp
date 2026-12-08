@@ -1,4 +1,4 @@
-#include "ControlServer.h"
+﻿#include "ControlServer.h"
 
 #include <QDebug>
 #include <QHostAddress>
@@ -188,11 +188,19 @@ void ControlSession::handleEncryptedMessage(proto::ControlFrame& frame) {
     }
     if (!ok) {
         qCWarning(lcControl) << "控制帧解密/校验失败 type=" << int(frame.type);
+        // 自愈：同一连接连续两次解密失败 → 双方 PSK/会话密钥已不一致
+        // （典型场景：TV 重装/清数据、残留 resume token）。
+        // 清除该设备配对信息，使下一次握手退回"未配对 → 人工确认"，
+        // 而不是让客户端在"以为已配对"和"服务端解不开"之间无限重连。
+        if (++m_decryptFailures >= 2 && m_server && m_server->host() && !m_deviceId.isEmpty()) {
+            m_server->host()->forgetPairing(m_deviceId);
+        }
         sendError(proto::ErrAuthFailed, QStringLiteral("消息解密失败"));
         m_server->noteAuthFailure(peerAddress().toString());
         closeSession(proto::ErrAuthFailed, QStringLiteral("消息解密失败"));
         return;
     }
+    m_decryptFailures = 0;
 
     switch (frame.msgType()) {
         case proto::MsgType::PairConfirm:
@@ -1077,6 +1085,23 @@ bool ControlServer::isBanned(const QString& ip) const {
 }
 
 QVector<ControlSession*> ControlServer::sessions() const { return m_sessions; }
+
+int ControlServer::closeOtherSessionsForDevice(const QString& deviceIdHex, ControlSession* keep) {
+    int closed = 0;
+    const QVector<ControlSession*> list = m_sessions;   // 复制，避免关闭过程中修改容器
+    for (ControlSession* s : list) {
+        if (!s || s == keep) continue;
+        if (s->deviceIdHex() == deviceIdHex) {
+            s->closeSession(proto::ErrInvalidState, QStringLiteral("同设备新会话接管"));
+            ++closed;
+        }
+    }
+    if (closed > 0) {
+        qCInfo(lcControl) << "关闭同设备旧会话数" << closed
+                          << "保留 sessionId=" << (keep ? keep->sessionId() : 0);
+    }
+    return closed;
+}
 
 int ControlServer::concurrentHandshakes() const {
     int n = 0;

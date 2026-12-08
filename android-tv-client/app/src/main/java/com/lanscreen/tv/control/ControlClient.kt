@@ -243,7 +243,14 @@ class ControlClient(
                     Log.w(TAG, "ERROR 帧解密失败（相位=${hs.sessionKeys != null}）: ${t.javaClass.name}: ${t.message}")
                     frame.body
                 }
-                val m = parsePlain(plain)
+                // 解不开时 plain 是原始密文，TLV 解析会越界；必须容错，
+                // 否则一条畸形/加密的 ERROR 帧会把接收循环整个带崩（真机现象：连接断开）。
+                val m = try {
+                    parsePlain(plain)
+                } catch (t: Exception) {
+                    Log.w(TAG, "ERROR 帧 TLV 解析失败（可能为密文或畸形）: ${t.message}")
+                    emptyMap<Int, com.lanscreen.tv.proto.Tlv.Entry>()
+                }
                 val code = m[Protocol.TAG_ERROR_CODE]?.asInt() ?: 0
                 val text = m[Protocol.TAG_ERROR_TEXT]?.asString() ?: ""
                 Log.e(TAG, "收到服务器 ERROR code=0x${Integer.toHexString(code)}: $text")

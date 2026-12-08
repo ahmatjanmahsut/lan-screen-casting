@@ -1,4 +1,4 @@
-#include "SessionOrchestrator.h"
+﻿#include "SessionOrchestrator.h"
 
 #include "encode/EncoderWorker.h"
 #include "encode/MfEncoder.h"
@@ -278,6 +278,16 @@ QByteArray SessionOrchestrator::storedPsk(const QByteArray& deviceId) {
     return m_trust->psk(QString::fromLatin1(deviceId.toHex()));
 }
 
+void SessionOrchestrator::forgetPairing(const QByteArray& deviceId) {
+    if (deviceId.isEmpty()) return;
+    const QString hex = QString::fromLatin1(deviceId.toHex());
+    if (m_trust) m_trust->removePsk(hex);
+    if (m_registry) m_registry->forget(hex);
+    qCWarning(lcOrchestrator) << "密钥/凭据不一致：已清除该设备配对信息，下次握手将重新人工确认 device="
+                              << hex.left(8);
+    emit devicesChanged();
+}
+
 bool SessionOrchestrator::storePairing(const DeviceInfo& device, const QByteArray& psk,
                                        const ConsentDecision& consent) {
     if (!m_registry || !m_trust) return false;
@@ -310,6 +320,10 @@ ConsentDecision SessionOrchestrator::requestConsent(const DeviceInfo& device,
 
 void SessionOrchestrator::onSessionAuthenticated(ControlSession* session) {
     if (!session) return;
+    // 同设备新会话接管：关闭旧会话，避免多路推流 + KEYFRAME_REQ 风暴
+    if (session->server()) {
+        session->server()->closeOtherSessionsForDevice(session->deviceIdHex(), session);
+    }
     if (m_registry) m_registry->touch(session->deviceIdHex(), session->peerAddress().toString());
     // 预绑定 Target：同一设备复用上次的布局
     if (session->layoutTarget().isEmpty()) {

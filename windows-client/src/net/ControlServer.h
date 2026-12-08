@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // TCP 控制服务器（47821，冲突回退 47825-47830）
 //
 // 协议 §4/§7/§13 的落地：
@@ -38,7 +38,7 @@ struct ControlServerOptions {
     bool allowFallback = true;
     int maxSessions = 8;
     int maxConcurrentHandshakes = 8;
-    int handshakeTimeoutMs = 10000;
+    int handshakeTimeoutMs = 60000;   // 首次配对需等用户在两端确认，10s 过短
     int consentTimeoutMs = 60000;
     QByteArray serverId;   // 16B
     QString alias;
@@ -63,6 +63,7 @@ public:
 
     quint32 sessionId() const { return m_sessionId; }
     QString deviceIdHex() const { return QString::fromLatin1(m_deviceId.toHex()); }
+    ControlServer* server() const { return m_server; }
     QByteArray deviceId() const { return m_deviceId; }
     QHostAddress peerAddress() const;
     quint16 mediaPort() const { return m_mediaPort; }
@@ -150,6 +151,8 @@ private:
     quint32 m_sessionTag = 0;
     QByteArray m_resumeToken;
     bool m_pskEstablished = false;
+    /// 解密连续失败计数：达到 2 次判定为"双方密钥不一致"，清除该设备配对以便重新配对
+    int m_decryptFailures = 0;
 
     QByteArray m_deviceId;
     QString m_deviceName;
@@ -180,6 +183,8 @@ public:
     quint16 port() const { return m_port; }
     bool isListening() const { return m_port != 0; }
     QVector<ControlSession*> sessions() const;
+    /// 关闭同一设备的其它会话（新会话认证后接管，避免多路推流与 KEYFRAME_REQ 风暴）
+    int closeOtherSessionsForDevice(const QString& deviceIdHex, ControlSession* keep);
     int sessionCount() const { return sessions().size(); }
     QString serverIdHex() const { return QString::fromLatin1(m_serverId.toHex()); }
     QByteArray serverId() const { return m_serverId; }

@@ -1,4 +1,4 @@
-package com.lanscreen.tv.session
+﻿package com.lanscreen.tv.session
 
 import android.content.Context
 import android.net.ConnectivityManager
@@ -240,6 +240,15 @@ class SessionController(
                             Protocol.ERR_RESUME_EXPIRED -> {
                                 // resume 失效 → 回退完整握手
                                 resumeToken = ByteArray(0)
+                                startClient()
+                            }
+                            Protocol.ERR_AUTH_FAILED, Protocol.ERR_PAIRING_TIMEOUT -> {
+                                // 自愈：双方凭据不一致（重装/清数据/残留 resume）。
+                                // 清掉本地 PSK 后走完整配对，避免"以为已配对"死循环。
+                                Log.w(TAG, "认证/配对失败，清除本地凭据后重新配对: ${ev.text}")
+                                try { pinStore.forgetPc() } catch (_: Exception) {}
+                                resumeToken = ByteArray(0)
+                                _state.value = SessionState.RECONNECTING
                                 startClient()
                             }
                             else -> {
