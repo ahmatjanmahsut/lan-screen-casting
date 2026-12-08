@@ -15,6 +15,17 @@
 
 namespace lsc {
 
+// 采集后端回退原因码（CaptureEngine 日志/诊断使用）。
+// 高位置位（>= 0x80000000）时即 HRESULT；否则为本项目自定义原因。
+namespace capture_reason {
+constexpr quint32 AccessDenied = 0x80070005u;   // E_ACCESSDENIED：RDP/受保护桌面
+constexpr quint32 Unsupported = 0x887A0004u;    // DXGI_ERROR_UNSUPPORTED
+constexpr quint32 DeviceLost = 0x887A0005u;     // DXGI_ERROR_DEVICE_REMOVED
+constexpr quint32 FrameTimeout = 0x4C534331u;   // 'LSC1'：连续帧超时（非 HRESULT）
+}  // namespace capture_reason
+
+inline bool isHresultReason(quint32 code) { return (code & 0x80000000u) != 0; }
+
 struct TextureDeleter {
     void operator()(ID3D11Texture2D* p) const {
         if (p) p->Release();

@@ -32,6 +32,10 @@ public:
     static QStringList candidateNames(Codec codec, const QString& vendorHint);
     static bool isBuilt();
 
+    // 按编码器分支选择 preset 名（NVENC: p1/p3..；AMF: speed/balanced/quality；
+    // QSV: veryfast…；软件编码器返回空，表示不设置）。
+    static QString presetForEncoder(const QString& encoderName, quint8 quality);
+
     bool open(const EncoderConfig& config, ID3D11Device* device) override;
     void close() override;
     bool submit(const CapturedFrame& frame, bool forceKeyframe) override;

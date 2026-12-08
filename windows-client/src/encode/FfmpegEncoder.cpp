@@ -86,6 +86,26 @@ QStringList FfmpegEncoder::candidateNames(Codec codec, const QString& vendorHint
 
 bool FfmpegEncoder::isBuilt() { return true; }
 
+QString FfmpegEncoder::presetForEncoder(const QString& encoderName, quint8 quality) {
+    // 预设必须按编码器分支设置，不能把 NVENC 的 p1..p7 套到 AMF/QSV 上：
+    //   - NVENC：p1（最快）…p7（最慢）；
+    //   - AMF（h264_amf/hevc_amf）：只接受 speed / balanced / quality；
+    //   - QSV（h264_qsv/hevc_qsv）：veryfast/faster/fast/medium/slow/slower/veryslow；
+    //   - 软件编码器（libopenh264、h264_mf 等）没有 preset 选项。
+    if (encoderName.contains(QLatin1String("nvenc"))) {
+        return QStringLiteral("p1");  // 低延迟串流固定用最快预设（与既有行为一致）
+    }
+    if (encoderName.contains(QLatin1String("amf"))) {
+        if (quality >= 4) return QStringLiteral("quality");
+        if (quality >= 2) return QStringLiteral("balanced");
+        return QStringLiteral("speed");
+    }
+    if (encoderName.contains(QLatin1String("qsv"))) {
+        return QStringLiteral("veryfast");
+    }
+    return {};
+}
+
 FfmpegEncoder::FfmpegEncoder() = default;
 FfmpegEncoder::~FfmpegEncoder() { close(); }
 
@@ -168,25 +188,15 @@ bool FfmpegEncoder::openCodec(const QString& name, ID3D11Device* device) {
     m_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     m_ctx->thread_count = 1;
 
-    // 低延迟/码控参数（不同后端接受不同键名与取值，失败不致命但要留痕）
-    //
-    // preset 的合法取值随后端而变，之前统一用 NVENC 的 "p1" 会让 AMF 后端初始化失败：
-    //   - QSV  : veryfast（veryfast/medium/slow/...）
-    //   - NVENC: p1..p7（低延迟取 p1）
-    //   - AMF  : speed / balanced / quality（FFmpeg 的 AMF 编码器用 "speed" 表示低延迟预设，
-    //            传 NVENC 的 "p1" 会被 av_opt_set 拒绝，编码器随后以错误状态打开失败）
-    const char* preset = "p1";
-    if (name.contains("qsv")) {
-        preset = "veryfast";
-    } else if (name.contains("amf")) {
-        preset = "speed";
+    // 低延迟/码控参数（不同后端接受不同键名，失败不致命）
+    const QString preset = presetForEncoder(name, m_config.quality);
+    if (!preset.isEmpty()) {
+        const QByteArray presetUtf8 = preset.toLatin1();
+        if (av_opt_set(m_ctx->priv_data, "preset", presetUtf8.constData(), 0) < 0) {
+            qCDebug(lcFfmpeg) << "编码器" << name << "不接受 preset" << preset;
+        }
     }
-    if (av_opt_set(m_ctx->priv_data, "preset", preset, 0) < 0) {
-        qCWarning(lcFfmpeg) << "设置 preset 失败" << name << preset;
-    }
-    if (av_opt_set(m_ctx->priv_data, "rc", m_config.rc == RateControl::CBR ? "cbr" : "vbr", 0) < 0) {
-        qCWarning(lcFfmpeg) << "设置 rc 失败" << name;
-    }
+    av_opt_set(m_ctx->priv_data, "rc", m_config.rc == RateControl::CBR ? "cbr" : "vbr", 0);
     av_opt_set(m_ctx->priv_data, "zerolatency", "1", 0);
     av_opt_set(m_ctx->priv_data, "delay", "0", 0);
 

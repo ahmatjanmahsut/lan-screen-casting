@@ -1,6 +1,7 @@
 #include "AppShell.h"
 
 #include "app/TrayController.h"
+#include "capture/CaptureEngine.h"
 #include "core/SessionOrchestrator.h"
 #include "ui/Dialogs.h"
 #include "ui/Theme.h"
@@ -304,6 +305,14 @@ void AppShell::connectSignals() {
                 [this](bool active, const QString& device) {
                     if (m_tray) m_tray->setInputActive(active, device);
                 });
+        // 采集后端（DXGI/GDI）提示到托盘
+        if (m_orchestrator->capture() && m_tray) {
+            m_tray->setCaptureBackend(m_orchestrator->capture()->backendSummary());
+            connect(m_orchestrator->capture(), &CaptureEngine::backendChanged, m_tray.get(),
+                    [this](const QString&, const QString& summary) {
+                        if (m_tray) m_tray->setCaptureBackend(summary);
+                    });
+        }
     }
 }
 

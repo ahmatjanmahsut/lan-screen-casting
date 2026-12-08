@@ -26,6 +26,8 @@ public:
     void setDiscoverable(bool on);
     void setInputPaused(bool paused);
     void setInputActive(bool active, const QString& deviceName);
+    // 采集后端提示，如 "采集：GDI（RDP 会话）"
+    void setCaptureBackend(const QString& summary);
 
 signals:
     void showWindowRequested();
@@ -35,6 +37,7 @@ signals:
 
 private:
     void buildMenu();
+    void updateTooltip();
 
     SessionOrchestrator* m_orchestrator = nullptr;
     QWidget* m_window = nullptr;
@@ -42,10 +45,13 @@ private:
     QAction* m_discover = nullptr;
     QAction* m_pause = nullptr;
     QAction* m_status = nullptr;
+    QAction* m_captureStatus = nullptr;
     QAction* m_autoStart = nullptr;
     QAction* m_show = nullptr;
     QAction* m_quit = nullptr;
     bool m_inputActive = false;
+    QString m_inputDeviceName;
+    QString m_captureSummary = QStringLiteral("采集：—");
 };
 
 }  // namespace lsc

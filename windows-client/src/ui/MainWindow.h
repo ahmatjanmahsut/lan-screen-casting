@@ -62,6 +62,7 @@ private:
     void refreshSettingsState();
     void refreshQualityFromSelection();
     void updateDeviceActions();
+    void updateCaptureBackend();
 
     // 动作
     void addMirrorTarget();
@@ -85,6 +86,7 @@ private:
     QCheckBox* m_discoverable = nullptr;
     QCheckBox* m_pauseInput = nullptr;
     QLabel* m_statusText = nullptr;
+    QLabel* m_backendLabel = nullptr;   // 采集后端（DXGI/GDI）状态标识
 
     QListWidget* m_deviceList = nullptr;
     CardListDelegate* m_deviceDelegate = nullptr;

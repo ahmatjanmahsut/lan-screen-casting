@@ -291,6 +291,10 @@ MainWindow::MainWindow(SessionOrchestrator* orchestrator, DeviceRegistry* regist
                 });
         connect(m_orchestrator, &SessionOrchestrator::sourceStateChanged, this,
                 [this](const QString&, SourceState, const QString&) { refreshTargets(); });
+        if (m_orchestrator->capture()) {
+            connect(m_orchestrator->capture(), &CaptureEngine::backendChanged, this,
+                    [this](const QString&, const QString&) { updateCaptureBackend(); });
+        }
     }
     if (m_registry) {
         connect(m_registry, &DeviceRegistry::changed, this, [this]() {
@@ -320,6 +324,12 @@ QWidget* MainWindow::buildToolbar(QWidget* parent) {
     m_pauseInput->setFont(Theme::font(TypeToken::Body));
     layout->addWidget(m_pauseInput);
     layout->addStretch(1);
+
+    // 采集后端标识（DXGI / GDI），RDP 会话回退 GDI 时用户可一眼看到
+    m_backendLabel = new QLabel(QStringLiteral("采集：—"), bar);
+    m_backendLabel->setObjectName(QStringLiteral("Caption"));
+    m_backendLabel->setFont(Theme::font(TypeToken::Caption));
+    layout->addWidget(m_backendLabel, 0);
 
     m_statusText = new QLabel(QStringLiteral("就绪"), bar);
     m_statusText->setObjectName(QStringLiteral("Caption"));
@@ -835,6 +845,17 @@ void MainWindow::refreshAll() {
     refreshDiagnostics();
     refreshSettingsState();
     refreshQualityFromSelection();
+    updateCaptureBackend();
+}
+
+void MainWindow::updateCaptureBackend() {
+    if (!m_backendLabel) return;
+    CaptureEngine* engine = m_orchestrator ? m_orchestrator->capture() : nullptr;
+    const QString summary = engine ? engine->backendSummary() : QStringLiteral("采集：—");
+    m_backendLabel->setText(summary);
+    m_backendLabel->setToolTip(
+        QStringLiteral("当前采集后端：%1").arg(engine ? engine->currentBackend()
+                                                      : QStringLiteral("NONE")));
 }
 
 void MainWindow::refreshDevices() {
@@ -951,6 +972,10 @@ void MainWindow::refreshTargets() {
 void MainWindow::refreshDiagnostics() {
     if (!m_diagnostics || !m_orchestrator) return;
     QString text = m_orchestrator->diagnosticSummary();
+    if (m_orchestrator->capture()) {
+        const CaptureEngine* engine = m_orchestrator->capture();
+        text += QStringLiteral("\n采集后端：%1").arg(engine->currentBackend());
+    }
     text += QStringLiteral("\n\n电脑指纹（FP-FULL）：\n") + Fingerprint::twoLines(pcFingerprint());
     text += QStringLiteral("\n\n活动会话：\n");
     const QStringList sessions = m_orchestrator->activeSessionSummary();
