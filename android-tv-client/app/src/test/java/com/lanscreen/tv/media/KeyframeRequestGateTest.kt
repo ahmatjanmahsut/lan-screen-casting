@@ -1,4 +1,4 @@
-package com.lanscreen.tv.media
+﻿package com.lanscreen.tv.media
 
 import com.lanscreen.tv.proto.Protocol
 import org.junit.Assert.assertEquals
@@ -162,7 +162,7 @@ class KeyframeRequestGateTest {
         val missing = mutableListOf<Int>()
         r.listener = object : StreamReceiver.Listener {
             override fun onVideoFrame(frameId: Int, data: ByteArray, keyframe: Boolean, sendTsUs: Long) {}
-            override fun onVideoConfig(configData: ByteArray) {}
+            override fun onVideoConfig(configData: ByteArray, payloadType: Int) {}
             override fun onAudioFrame(frameId: Int, data: ByteArray) {}
             override fun onVideoFrameLost(frameId: Int, fragCount: Int, missingFrags: IntArray) {}
             override fun onKeyframeMissing(frameId: Int, missingCount: Int) { missing.add(frameId) }

@@ -266,14 +266,24 @@ class PlaybackActivity : AppCompatActivity() {
             }
         }
 
-        override fun onVideoConfig(configData: ByteArray) {
+        override fun onVideoConfig(configData: ByteArray, payloadType: Int) {
             lastCsd = configData
+            // 配置包自带的 payloadType 是唯一权威来源（无时序竞态）：
+            // 客户端设置里的"优先 H.265"只是请求，服务端可能实际发 H.264。
+            val fromPacket = when (payloadType) {
+                Protocol.PAYLOAD_H264 -> Codec.H264
+                Protocol.PAYLOAD_H265 -> Codec.H265
+                else -> Codec.AUTO
+            }
             try {
-                // 以服务端 STREAM_CONFIG_ACK 的编码格式为准；未收到 ACK 时才退回本地请求值。
-                // 真机复现：客户端偏好 H.265、服务端实际发 H.264，若按请求值配置会创建 HEVC 解码器 → 黑屏。
-                val acked = session.negotiatedCodec
                 val requested = currentConfig()
-                lastConfig = if (acked != Codec.AUTO) requested.copy(codec = acked) else requested
+                val effective = when {
+                    fromPacket != Codec.AUTO -> fromPacket
+                    session.negotiatedCodec != Codec.AUTO -> session.negotiatedCodec
+                    else -> requested.codec
+                }
+                lastConfig = requested.copy(codec = effective)
+                Log.i("PlaybackActivity", "lsc.rx: 配置帧 payloadType=$payloadType → 解码 codec=$effective")
             } catch (_: Exception) {}
             decodeExecutor.execute {
                 val d = decoder ?: return@execute

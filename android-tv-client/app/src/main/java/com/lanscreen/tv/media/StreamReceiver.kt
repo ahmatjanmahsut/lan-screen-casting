@@ -64,7 +64,7 @@ class StreamReceiver(
     interface Listener {
         /** 已组装的完整帧（Annex-B：含起始码；CONFIG 包单独回调） */
         fun onVideoFrame(frameId: Int, data: ByteArray, keyframe: Boolean, sendTsUs: Long)
-        fun onVideoConfig(configData: ByteArray)
+        fun onVideoConfig(configData: ByteArray, payloadType: Int)
         fun onAudioFrame(frameId: Int, data: ByteArray)
         fun onVideoFrameLost(frameId: Int, fragCount: Int, missingFrags: IntArray)
 
@@ -118,6 +118,13 @@ class StreamReceiver(
     @Volatile private var lastPacketSeq: Int = -1
     @Volatile private var firstVideoPacketLogged = false
     @Volatile private var firstConfigLogged = false
+    /**
+     * 最近一个 CONFIG 包的 payloadType。
+     * 解码器必须按它选择 mime：客户端设置里的"优先 H.265"只是请求，
+     * 服务端可能实际发 H.264（真机复现：按偏好建 HEVC 解码器解 H.264 → 黑屏）。
+     * 配置包自身携带 payloadType，用它不存在时序竞态。
+     */
+    @Volatile private var lastConfigPayloadType: Int = 0
 
     /** 帧组装器（视频） */
     private val videoAssembler: FrameAssembler = FrameAssembler(Protocol.FRAG_SIZE, object : FrameAssembler.Callback {
@@ -138,7 +145,8 @@ class StreamReceiver(
                 }
             }
             val l = listener ?: return
-            if (config) l.onVideoConfig(data) else l.onVideoFrame(frameId, data, keyframe, sendTsUs)
+            if (config) l.onVideoConfig(data, lastConfigPayloadType)
+            else l.onVideoFrame(frameId, data, keyframe, sendTsUs)
         }
         override fun onFrameTimeout(frameId: Int, fragCount: Int, missingFrags: IntArray) {
             lostCount.addAndGet(missingFrags.size.toLong())
@@ -389,6 +397,8 @@ class StreamReceiver(
             return
         }
         val payload = plain
+        // 记录配置包声明的编码类型（解码器据此选 mime，优先于任何本地偏好）
+        if (pkt.config) lastConfigPayloadType = pkt.payloadType
 
         // 重放窗口判定
         val seq64 = pkt.packetSeq.toLong() and 0xFFFFFFFFL
