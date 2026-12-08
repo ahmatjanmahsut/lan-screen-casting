@@ -1,6 +1,5 @@
 package com.lanscreen.tv.proto
 
-import java.security.KeyFactory
 import java.security.PrivateKey
 import java.security.PublicKey
 import java.security.interfaces.ECPublicKey
@@ -41,7 +40,9 @@ object EcKeys {
             r
         }
         val spec = ECPublicKeySpec(q, params)
-        return KeyFactory.getInstance("EC").generatePublic(spec)
+        // 注意：必须走 Jce 解析的软件 KeyFactory。AndroidKeyStore 的 KeyFactory SPI 对普通
+        // EC spec 一律抛 InvalidKeySpecException，会让身份密钥生成整条链路失败（见 Jce 注释）。
+        return Jce.ecKeyFactory().generatePublic(spec)
     }
 
     private fun ecAdd(p1: ECPoint, p2: ECPoint, a: java.math.BigInteger, p: java.math.BigInteger): ECPoint {

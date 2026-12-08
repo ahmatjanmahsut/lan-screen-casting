@@ -104,6 +104,7 @@ class ServerPinStore(private val store: KeystoreAeadStore) {
                 Log.i(
                     TAG,
                     "identityKeyPair: [2/3] 生成新对成功 path=${Crypto.lastGenerationPath} " +
+                        "jce=${com.lanscreen.tv.proto.Jce.lastResolution} " +
                         "alg=${it.private.algorithm} privEncodedLen=${it.private.encoded?.size ?: -1}"
                 )
             }

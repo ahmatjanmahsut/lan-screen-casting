@@ -67,6 +67,21 @@ lan-screen-casting/
 
 ### 3.1 工具链（本机装在 `D:\本机项目\dev-tools`，**不在仓库里**）
 
+> **2026-12-08 换机重建记录（当前机器）**：工具链统一装在 **`D:\toolchain`**（纯 ASCII 路径，避免中文路径踩 AGP/CMake 的编码坑）：
+> `D:\toolchain\jdk21`（Temurin 21.0.13.1）、`D:\toolchain\android-sdk`（cmdline-tools 12.0 + platform-tools 37.0.3 +
+> build-tools 34.0.0/35.0.0 + platforms android-34/35）、`D:\toolchain\qt\6.7.2\msvc2019_64`（aqtinstall 装的 6.7.2 +
+> qtmultimedia/qtwebsockets/qtimageformats/qt5compat）、`D:\toolchain\vcpkg`（vcpkg.exe 2026-11-30）、
+> `D:\toolchain\nsis`（NSIS 3.10）。CMake 3.31.10 / Ninja 1.13.2 走 pip 的 wheel 安装（PATH: WorkBuddy Python 的 Scripts 目录）。
+> `JAVA_HOME`、`ANDROID_HOME` 已写入用户环境变量。
+> **VS Build Tools 尚未安装**（安装需要管理员提权，非提权会话会被安全策略拦掉，exit 1602）：
+> ```powershell
+> D:\买提\_toolchain\vs_BuildTools.exe --quiet --wait --norestart --nocache `
+>   --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended
+> ```
+> 网络前提：本机直连 github.com 被 DNS 污染 + SNI 阻断，需经 SOCKS5 代理（`socks5h://`）；
+> `services.gradle.org` / `dl.google.com` / `plugins.gradle.org` 可直连，Gradle 发行包需先经代理下载再放进
+> `~/.gradle/wrapper/dists/gradle-8.10.2-bin/<hash>/`。
+
 | 工具 | 版本 | 来源 |
 | --- | --- | --- |
 | Android SDK | cmdline-tools 12.0 + platform-tools 37.0.3 + build-tools 35.0.0 + platforms;android-35 | Google commandlinetools zip |
@@ -140,7 +155,8 @@ ADB 路径：`C:\Users\ahmatjan\android-platform-tools\adb.exe`（工作区内�
 | TV 装不上 APK | TCL `OverseasAppConfig` 在 system_server 校验，拒绝所有 adb 安装 | 走当贝市场（`docs/tv-install-guide.md`） |
 | Gradle 构建报 `25.0.5` | JDK 25 与 Gradle 8.10.2 不兼容 | 固定 `JAVA_HOME` 为 JDK 21 |
 | Windows 只监听 127.0.0.1 | 残留实例/绑定地址错误 | 启动前 `taskkill /IM lanscreen.exe /F`，确认 `0.0.0.0:47821` |
-| AMF 编码器初始化失败 | `FfmpegEncoder.cpp:172` 把 NVENC 的 `preset=p1` 用在 AMF | 待修：改 AMF 合法值 `speed/balanced/quality` |
+| AMF 编码器初始化失败 | `FfmpegEncoder.cpp:172` 把 NVENC 的 `preset=p1` 用在 AMF | 已修：按后端分别取值（QSV `veryfast` / NVENC `p1` / AMF `speed`），并对 `av_opt_set` 失败打日志 |
+| **Android 端 HELLO 发不出去（配对卡点根因）** | Android 上 `KeyFactory.getInstance("EC")` 命中 **AndroidKeyStore** 的 SPI（它在很多机型上排在 Provider 列表第一位），而该 SPI 对任何 KeySpec 都抛 `InvalidKeySpecException`；`Crypto.generateIdentityKeyPair()` 的三级回退（默认 KPG / 其它 Provider / 纯标量）全部撞同一堵墙 | 已修：新增 `proto/Jce.kt` 解析层（显式排除 AndroidKeyStore + 真实往返探测 + 缓存），`Crypto`/`EcKeys`/`Ecdh` 全部改走 `Jce`；新增 `JceTest` + `JceSourceGuardTest` 门禁 |
 
 ---
 
@@ -148,21 +164,50 @@ ADB 路径：`C:\Users\ahmatjan\android-platform-tools\adb.exe`（工作区内�
 
 **现象**：电视进入配对页后 Windows 无确认弹窗，配对码为占位符。
 
-**已核实的证据链**：
+### 6.1 根因（2026-12-08 已定位并修代码，待真机复测）
 
-1. 服务端日志有 `接受控制连接 "192.168.100.178" sessionId=6/7`，但**从未出现** `HELLO 接受` → HELLO 未发出。
-2. 电视 `logcat` 中**没有任何 `ControlClient` 标签的日志**，连 `HELLO 已发送` 都没有。
-3. 电视上 `run-as com.lanscreen.tv ls files/secure/` 为**空目录**：无 `store.bin`，也无 `software.key`。
-4. 推断：异常在 `ServerPinStore.identityKeyPair()` 内、`store.putString()` 之前抛出。
-5. `PairingActivity` 的 `catch (e: Exception)` 只改 UI 文案，**不打印堆栈**（这就是为什么日志里什么都没有）。
+**Android 端 `KeyFactory.getInstance("EC")` 命中了 AndroidKeyStore 的 SPI。**
 
-**下一步（已写入工作流）**：先加 `Log.i/Log.e` 打点复现真实堆栈，再按堆栈根治；修复要求是"身份密钥初始化绝不阻断配对"——AndroidKeyStore 不可用→软件密钥；软件密钥也不可用→进程内临时密钥（当次有效）。
+- AOSP 的 `AndroidKeyStoreKeyFactorySpi` 对**任何** KeySpec 都直接抛
+  `InvalidKeySpecException("To generate a key pair in Android Keystore, use KeyPairGenerator initialized with ...")`；
+- 而 AndroidKeyStore 在很多机型（尤其部分国产 ROM，如本项目的 TCL 电视）的 Provider 列表里排在**第一位**，
+  所以不带 provider 的 `KeyFactory.getInstance("EC")` 拿到的是它；
+- 后果：`Crypto.generateIdentityKeyPair()` 的三级回退**全部失败**
+  1. 默认 `KeyPairGenerator("EC")` → AndroidKeyStore 生成**不可导出**的 keystore 密钥 → 公钥推导失败；
+  2. 其它 Provider 生成软件密钥 → `EcKeys.publicFromPrivate()` 里的 `KeyFactory("EC")` 仍然失败；
+  3. 纯标量兜底 → `KeyFactory("EC").generatePrivate()` 同样失败；
+- 于是 `ServerPinStore.identityKeyPair()` 抛异常 → **HELLO 永远发不出去**，
+  且异常发生在任何写盘之前 → `files/secure/` 下**既没有 `store.bin` 也没有 `software.key`**，
+  与真机观测完全吻合。
+
+**修复**（已提交于工作区）：
+- 新增 `android-tv-client/app/src/main/java/com/lanscreen/tv/proto/Jce.kt`：
+  显式排除 AndroidKeyStore → 用真实往返（`generatePublic` / ECDH）**探测**候选 Provider → 缓存结果；
+- `Crypto.generateIdentityKeyPair()` / `decodePublicKey` / `decodePrivateKeyPkcs8` /
+  `decodePrivateKeyScalar` / `decodePublicKeyX509` / `EcKeys.publicFromPrivate` / `Ecdh.sharedSecret`
+  全部改走 `Jce`；
+- `ServerPinStore` 日志新增 `jce=<解析结果>`，真机 logcat 可直接看到选中的 Provider；
+- 单测：`JceTest`（7 项）+ `JceSourceGuardTest`（2 项，源码级门禁：禁止再写回不带 provider 的 JCE 查找）。
+
+### 6.2 原证据链的时效性修正
+
+原证据「电视 logcat 中没有任何 `ControlClient` 标签的日志」**不能证明 `start()` 未执行**：
+电视上通过当贝市场安装的 APK 早于埋点提交 `b755c48`（"配对诊断埋点：分段日志 + 异常堆栈打印"），
+旧包本来就没有这些日志。**必须用新包复测**才能拿到真实堆栈。
+
+### 6.3 下一步
+
+1. 用本次构建产物（`app-debug.apk`）在电视上复测：`adb install` 仍被 OEM 拒，需走当贝市场，
+   安装后抓 `logcat -s ServerPinStore ControlClient PairingActivity Jce`；
+2. 期望看到 `identityKeyPair: [2/3] 生成新对成功 path=software(EC) jce=KeyFactory=<软件Provider>`；
+3. 若仍失败，新包的堆栈会直接给出下一步（不再是无声失败）。
 
 **排查入口**：
 - `android-tv-client/.../control/ControlClient.kt:121` `pinStore.identityKeyPair()`
 - `android-tv-client/.../security/ServerPinStore.kt:33`
 - `android-tv-client/.../security/KeystoreAeadStore.kt:38`（降级分支）
-- `android-tv-client/.../pairing/PairingActivity.kt`（catch 处需补日志）
+- `android-tv-client/.../proto/Jce.kt`（**新增：Provider 解析层**）
+- `android-tv-client/.../pairing/PairingActivity.kt`（catch 处已补堆栈日志）
 
 ---
 
@@ -202,3 +247,4 @@ ADB 路径：`C:\Users\ahmatjan\android-platform-tools\adb.exe`（工作区内�
 | 2026-12-08 上午 | 真机测试失败定位到 Android KeyStore；TV 因 OEM 校验无法 adb 安装 |
 | 2026-12-08 下午 | 打通当贝安装通道；UI 改版为 Apple 风格（深浅双色 + 三形态） |
 | 2026-12-08 晚 | 修复 Activity 构造期 Context NPE；配对仍失败，定位到 HELLO 未发出 → 加日志诊断中 |
+| 2026-12-08 17:xx | 换机重建环境（JDK21/Android SDK/Qt6.7.2/vcpkg/NSIS/CMake/Ninja 全部就绪，MSVC 待提权安装）；**定位配对卡点真根因：AndroidKeyStore 的 KeyFactory SPI 拦截普通 EC spec**，新增 `proto/Jce.kt` Provider 解析层并改造 `Crypto`/`EcKeys`/`Ecdh`，新增 9 项单测（含源码级门禁）；Windows 侧修 AMF `preset` 取值 |

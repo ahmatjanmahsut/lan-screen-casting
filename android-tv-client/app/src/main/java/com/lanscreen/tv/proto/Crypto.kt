@@ -2,7 +2,6 @@ package com.lanscreen.tv.proto
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
@@ -139,15 +138,14 @@ object Crypto {
      */
     fun generateIdentityKeyPair(): KeyPair {
         val failures = StringBuilder()
-        // 1) 默认 Provider
+        // 1) 软件 KeyPairGenerator（显式排除 AndroidKeyStore：其密钥不可导出，encoded == null）
         try {
-            val gen = KeyPairGenerator.getInstance("EC")
-            gen.initialize(ECGenParameterSpec("secp256r1"))
-            val kp = gen.generateKeyPair()
-            lastGenerationPath = "default(EC)"
-            return kp
+            val kp = Jce.generateSoftwareKeyPair()
+            val pub = EcKeys.publicFromPrivate(kp.private)
+            lastGenerationPath = "software(EC)"
+            return KeyPair(pub, kp.private)
         } catch (t: Throwable) {
-            failures.append("default=").append(t.javaClass.simpleName).append(':').append(t.message).append("; ")
+            failures.append("software=").append(t.javaClass.simpleName).append(':').append(t.message).append("; ")
         }
         // 2) 其它 Provider（AndroidKeyStore 密钥不可导出，必须跳过）
         for (p in java.security.Security.getProviders()) {
@@ -156,8 +154,13 @@ object Crypto {
                 val gen = KeyPairGenerator.getInstance("EC", p)
                 gen.initialize(ECGenParameterSpec("secp256r1"))
                 val kp = gen.generateKeyPair()
+                if (kp.private.encoded == null) {
+                    failures.append(p.name).append("=不可导出; ")
+                    continue
+                }
+                val pub = EcKeys.publicFromPrivate(kp.private)
                 lastGenerationPath = "provider(${p.name})"
-                return kp
+                return KeyPair(pub, kp.private)
             } catch (t: Throwable) {
                 failures.append(p.name).append('=').append(t.javaClass.simpleName).append("; ")
             }
@@ -172,7 +175,8 @@ object Crypto {
                 java.security.SecureRandom().nextBytes(raw)
                 d = java.math.BigInteger(1, raw)
             } while (d.signum() == 0 || d >= order)
-            val priv = KeyFactory.getInstance("EC")
+            // 关键：必须用解析出的软件 KeyFactory，否则 AndroidKeyStore 的 SPI 会直接抛异常
+            val priv = Jce.ecKeyFactory()
                 .generatePrivate(java.security.spec.ECPrivateKeySpec(d, params))
             val pub = EcKeys.publicFromPrivate(priv)
             lastGenerationPath = "scalar-fallback"
@@ -204,34 +208,14 @@ object Crypto {
         val y = BigIntegerOf(raw65, 33, 32)
         val point = ECPoint(x, y)
         val spec = ECPublicKeySpec(point, ecParams())
-        val kf = KeyFactory.getInstance("EC")
+        val kf = Jce.ecKeyFactory()
         return kf.generatePublic(spec)
     }
 
     private fun BigIntegerOf(buf: ByteArray, offset: Int, len: Int): java.math.BigInteger =
         java.math.BigInteger(1, buf.copyOfRange(offset, offset + len))
 
-    private var cachedParams: java.security.spec.ECParameterSpec? = null
-
-    private fun ecParams(): java.security.spec.ECParameterSpec {
-        cachedParams?.let { return it }
-        // 优先 AlgorithmParameters（不生成密钥，避免与 KeyPairGenerator 同一故障点耦合）
-        try {
-            val ap = java.security.AlgorithmParameters.getInstance("EC")
-            ap.init(ECGenParameterSpec("secp256r1"))
-            val spec = ap.getParameterSpec(java.security.spec.ECParameterSpec::class.java)
-            cachedParams = spec
-            return spec
-        } catch (_: Throwable) {
-            // 回退：从一次生成的密钥里取参数
-        }
-        val gen = KeyPairGenerator.getInstance("EC")
-        gen.initialize(ECGenParameterSpec("secp256r1"))
-        val kp = gen.generateKeyPair()
-        val spec = (kp.public as ECPublicKey).params
-        cachedParams = spec
-        return spec
-    }
+    private fun ecParams(): java.security.spec.ECParameterSpec = Jce.ecParams()
 
     /** ECDSA-P256-SHA256 签名，输出 64B raw r||s（与 C++ 端一致） */
     fun sign(identityPriv: PrivateKey, data: ByteArray): ByteArray {
@@ -299,21 +283,21 @@ object Crypto {
     fun encodePrivateKeyPkcs8(priv: PrivateKey): ByteArray =
         priv.encoded ?: throw IllegalStateException("私钥不支持 PKCS8 导出（${priv.algorithm}）")
     fun decodePrivateKeyPkcs8(bytes: ByteArray): PrivateKey {
-        val kf = KeyFactory.getInstance("EC")
+        val kf = Jce.ecKeyFactory()
         return kf.generatePrivate(PKCS8EncodedKeySpec(bytes))
     }
 
     /** 32B 原始标量 → P-256 私钥（向量 handshake.json 的 *_eph_private 用） */
     fun decodePrivateKeyScalar(raw32: ByteArray): PrivateKey {
         require(raw32.size == 32) { "私钥标量应为 32B" }
-        val kf = KeyFactory.getInstance("EC")
+        val kf = Jce.ecKeyFactory()
         return kf.generatePrivate(
             java.security.spec.ECPrivateKeySpec(java.math.BigInteger(1, raw32), ecParams())
         )
     }
     fun encodePublicKeyX509(pub: PublicKey): ByteArray = pub.encoded
     fun decodePublicKeyX509(bytes: ByteArray): PublicKey {
-        val kf = KeyFactory.getInstance("EC")
+        val kf = Jce.ecKeyFactory()
         return kf.generatePublic(X509EncodedKeySpec(bytes))
     }
 
