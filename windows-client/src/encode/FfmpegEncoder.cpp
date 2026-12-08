@@ -296,12 +296,94 @@ bool FfmpegEncoder::uploadCpuFrame(ID3D11Texture2D* texture, AVFrame* frame) {
     return true;
 }
 
+// GDI 采集直出的 CPU NV12（Y 平面 w*h + 交织 UV 平面 w*h/2，行 stride == width）直接
+// 包装成 AVFrame 交给编码器：不做 sws_scale，不经 D3D 往返，也不另拷一份。Y/UV 指针
+// 指向 frame.nv12 内部，有效期覆盖到 avcodec_send_frame 返回（同一调用内同步消费）。
+bool FfmpegEncoder::wrapCpuNv12Frame(const QByteArray& nv12) {
+    const int w = m_config.width;
+    const int h = m_config.height;
+    if (w <= 0 || h <= 0 || nv12.size() < qsizetype(w) * h * 3 / 2) {
+        m_error = QStringLiteral("CPU NV12 帧数据不完整");
+        return false;
+    }
+    uint8_t* base = const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(nv12.constData()));
+    m_frame->format = AV_PIX_FMT_NV12;
+    m_frame->width = w;
+    m_frame->height = h;
+    m_frame->data[0] = base;                    // Y 平面
+    m_frame->data[1] = base + size_t(w) * h;    // UV 交织平面
+    m_frame->data[2] = nullptr;
+    m_frame->data[3] = nullptr;
+    m_frame->linesize[0] = w;                   // Y 行 stride == width（采集直出无填充）
+    m_frame->linesize[1] = w;                   // UV 交织行 stride == width
+    m_frame->linesize[2] = 0;
+    m_frame->linesize[3] = 0;
+    m_frame->buf[0] = nullptr;                  // 无人持有引用：send_frame 同步消费后即失效
+    m_frame->buf[1] = nullptr;
+    m_frame->extended_data = m_frame->data;
+    return true;
+}
+
+// CPU NV12 → 硬件帧上下文（pix_fmt=D3D11 时 avcodec_send_frame 只收硬件帧）：
+// 取一个硬件池帧，整帧单次上传（av_hwframe_transfer_data 内部走 DXGI 拷贝，
+// 不经过 CPU 像素着色）。
+bool FfmpegEncoder::uploadCpuNv12ToHardware(const QByteArray& nv12) {
+    const int w = m_config.width;
+    const int h = m_config.height;
+    if (w <= 0 || h <= 0 || nv12.size() < qsizetype(w) * h * 3 / 2) {
+        m_error = QStringLiteral("CPU NV12 帧数据不完整");
+        return false;
+    }
+    if (!m_swFrame) {
+        m_swFrame = av_frame_alloc();
+        if (!m_swFrame) return false;
+    }
+    av_frame_unref(m_swFrame);
+    m_swFrame->format = AV_PIX_FMT_NV12;
+    m_swFrame->width = w;
+    m_swFrame->height = h;
+    // 采集侧 stride == width，紧密排列；拷入中转帧（FFmpeg 需要可引用的 buffer）
+    if (av_frame_get_buffer(m_swFrame, 32) < 0) {
+        m_error = QStringLiteral("分配 NV12 帧缓冲失败");
+        return false;
+    }
+    const uchar* src = reinterpret_cast<const uchar*>(nv12.constData());
+    for (int y = 0; y < h; ++y) {
+        std::memcpy(m_swFrame->data[0] + size_t(y) * m_swFrame->linesize[0],
+                    src + size_t(y) * w, size_t(w));
+    }
+    const uchar* uvSrc = src + size_t(w) * h;
+    for (int y = 0; y < h / 2; ++y) {
+        std::memcpy(m_swFrame->data[1] + size_t(y) * m_swFrame->linesize[1],
+                    uvSrc + size_t(y) * w, size_t(w));
+    }
+    if (av_hwframe_get_buffer(m_hwFrames, m_frame, 0) < 0) {
+        m_error = QStringLiteral("获取硬件帧失败");
+        return false;
+    }
+    if (av_hwframe_transfer_data(m_frame, m_swFrame, 0) < 0) {
+        m_error = QStringLiteral("CPU NV12 → 硬件帧上传失败");
+        return false;
+    }
+    return true;
+}
+
 bool FfmpegEncoder::submit(const CapturedFrame& frame, bool forceKeyframe) {
     if (!m_open || !m_ctx) return false;
     if (forceKeyframe) m_needKeyframe = true;
 
     av_frame_unref(m_frame);
-    if (m_useHwFrames) {
+    if (frame.cpuNv12) {
+        // CPU NV12 内存输入：软件路径（pix_fmt=NV12）直接包装采集缓冲送入
+        // avcodec_send_frame（无 sws_scale、无 staging 纹理往返、无整帧拷贝）。
+        // 硬件帧上下文路径（pix_fmt=D3D11）需要单次 GPU 上传。
+        if (m_useHwFrames) {
+            if (!uploadCpuNv12ToHardware(frame.nv12)) return false;
+        } else if (!wrapCpuNv12Frame(frame.nv12)) {
+            return false;
+        }
+    } else if (m_useHwFrames) {
+        if (!frame.texture) return false;
         m_frame->format = AV_PIX_FMT_D3D11;
         m_frame->width = m_config.width;
         m_frame->height = m_config.height;
@@ -309,6 +391,7 @@ bool FfmpegEncoder::submit(const CapturedFrame& frame, bool forceKeyframe) {
         m_frame->data[0] = reinterpret_cast<uint8_t*>(frame.texture.get());
         m_frame->data[1] = nullptr;
     } else {
+        if (!frame.texture) return false;
         m_frame->format = AV_PIX_FMT_NV12;
         m_frame->width = m_config.width;
         m_frame->height = m_config.height;
@@ -401,6 +484,7 @@ void FfmpegEncoder::pump() { if (m_open) receivePackets(); }
 
 void FfmpegEncoder::close() {
     if (m_frame) av_frame_free(&m_frame);
+    if (m_swFrame) av_frame_free(&m_swFrame);
     if (m_packet) av_packet_free(&m_packet);
     if (m_ctx) avcodec_free_context(&m_ctx);
     av_buffer_unref(&m_hwFrames);

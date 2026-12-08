@@ -113,7 +113,7 @@ void EncoderWorker::run() {
                 frame = m_frames.dequeue();
                 haveFrame = true;
             }
-            keyframe = m_keyframeRequested;
+            keyframe = m_keyframeRequested && m_keyframePolicy.canForceIdr();
             // 只有真的消费到一帧才清除请求：否则"编码器还没建/采集还没出帧"时
             // STREAM_START 触发的关键帧请求会被空转吞掉，首帧就可能是 P 帧（黑屏）
             if (haveFrame) m_keyframeRequested = false;
@@ -208,10 +208,14 @@ void EncoderWorker::run() {
         }
         const bool submittedAsIdr = keyframe;
         m_encoder->submit(frame, keyframe);
-        if (submittedAsIdr) {
-            // 记录真正发出的 IDR：驱动时间驱动的下一次到期与突发剩余计数
+        {
             QMutexLocker lock(&m_mutex);
-            m_keyframePolicy.onIdr(nowMs);
+            if (submittedAsIdr) {
+                // 记录真正发出的 IDR：驱动时间驱动的下一次到期与突发剩余计数
+                m_keyframePolicy.onIdr(nowMs);
+            } else {
+                m_keyframePolicy.onFrame();
+            }
         }
         m_encoder->pump();
     }

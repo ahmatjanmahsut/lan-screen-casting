@@ -1,11 +1,13 @@
 #pragma once
 // 采集层数据类型（含 D3D11 纹理句柄）
 //
-// 帧在采集线程产出于 NV12 纹理，通过 std::shared_ptr 传递到编码线程；
+// 帧在采集线程产出：DXGI 后端为 NV12 纹理，GDI 后端为 CPU NV12（QByteArray），
+// 通过 std::shared_ptr/QByteArray 隐式共享传递到编码线程；
 // 纹理始终属于采集设备的 D3D11 device，编码器必须使用同一 device（零拷贝）。
 
 #include <d3d11.h>
 
+#include <QByteArray>
 #include <QMetaType>
 #include <QPoint>
 #include <QRect>
@@ -44,8 +46,12 @@ inline TexturePtr makeTexturePtr(ID3D11Texture2D* p) { return TexturePtr(p, Text
 inline DevicePtr makeDevicePtr(ID3D11Device* p) { return DevicePtr(p, DeviceDeleter{}); }
 
 struct CapturedFrame {
-    TexturePtr texture;      // NV12
+    TexturePtr texture;      // NV12（GPU 路径；CPU 路径为空）
     DevicePtr device;        // 采集设备（编码器需要同一 device）
+    // CPU 侧 NV12（GDI 采集直出）：Y 平面 width*height + 交织 UV 平面 width*height/2，
+    // 行 stride == width，无填充。cpuNv12=true 时 texture 为空，编码器直接消费本缓冲。
+    QByteArray nv12;
+    bool cpuNv12 = false;
     int width = 0;
     int height = 0;
     qint64 ptsUs = 0;

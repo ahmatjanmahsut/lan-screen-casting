@@ -66,7 +66,9 @@ public:
     virtual bool open(const EncoderConfig& config, ID3D11Device* device) = 0;
     virtual void close() = 0;
 
-    // 提交一帧 NV12 纹理；forceKeyframe 用于 GOP 起点/恢复/重配。
+    // 提交一帧 NV12：DXGI 路径为 frame.texture（GPU 纹理）；
+    // GDI 路径为 frame.nv12 + cpuNv12=true（CPU 缓冲，stride == width）。
+    // forceKeyframe 用于 GOP 起点/恢复/重配。
     virtual bool submit(const CapturedFrame& frame, bool forceKeyframe) = 0;
 
     virtual bool setBitrate(quint32 kbps) = 0;

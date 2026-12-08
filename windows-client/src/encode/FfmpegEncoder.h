@@ -52,12 +52,18 @@ private:
     bool openCodec(const QString& name, ID3D11Device* device);
     bool setupHardwareFrames(ID3D11Device* device);
     bool uploadCpuFrame(ID3D11Texture2D* texture, AVFrame* frame);
+    // CPU NV12 零拷贝包装（软件路径）：不拷贝，直接把采集直出的 frame.nv12
+    // （stride == width）包成 AVFrame 送入 send_frame（无 sws_scale、无 D3D 往返）。
+    bool wrapCpuNv12Frame(const QByteArray& nv12);
+    // CPU NV12 硬件路径：单次 av_hwframe_transfer_data 上传（无着色器往返）。
+    bool uploadCpuNv12ToHardware(const QByteArray& nv12);
     bool receivePackets();
     void emitConfigIfNeeded();
 
     AVCodecContext* m_ctx = nullptr;
     const AVCodec* m_codec = nullptr;
     AVFrame* m_frame = nullptr;
+    AVFrame* m_swFrame = nullptr;  // CPU NV12 中转帧（硬件帧上下文的单次上传源）
     AVPacket* m_packet = nullptr;
     AVBufferRef* m_hwDevice = nullptr;
     AVBufferRef* m_hwFrames = nullptr;

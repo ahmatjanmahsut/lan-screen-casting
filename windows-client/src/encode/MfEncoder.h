@@ -64,16 +64,20 @@ private:
     // 降级为失败返回值；MSVC 禁止在含 C++ 析构对象的函数里用 __try，故只用裸指针/POD。
     // exceptionCode 非 0 表示发生 SEH 异常；failStage 带回失败阶段；
     // d3dManagerRejected 表示 SET_D3D_MANAGER 被驱动拒绝；resetDeviceHr 带回 ResetDevice 错误。
+    // cpuFallback=true：跳过 D3D 设备管理器，输入按系统内存 NV12 协商
+    // （SET_D3D_MANAGER 访问冲突后同候选重试用，"H264 Encoder MFT" 可接受）。
     __declspec(noinline) HRESULT tryInitCandidate(IMFActivate* activate, ID3D11Device* device,
-                                                 bool async, bool d3d11Aware, DWORD* exceptionCode,
-                                                 int* failStage, bool* d3dManagerRejected,
-                                                 DWORD* resetDeviceHr);
+                                                 bool async, bool d3d11Aware, bool cpuFallback,
+                                                 DWORD* exceptionCode, int* failStage,
+                                                 bool* d3dManagerRejected, DWORD* resetDeviceHr);
     bool configureTransform();
     bool applyCodecApi();
     bool pumpOnce(int waitMs);
     bool deliverSample(void* sample);
     void handleStreamChange();
     bool ensureInputSample(ID3D11Texture2D* texture, qint64 ptsUs, quint64 frameId);
+    // 采集直出的 CPU NV12（stride == width）→ IMFSample 系统内存 buffer（无 D3D 往返）。
+    bool ensureCpuNv12Sample(const QByteArray& nv12, qint64 ptsUs, quint64 frameId);
 
     IMFTransform* m_mft = nullptr;
     IMFMediaEventGenerator* m_events = nullptr;
@@ -89,6 +93,8 @@ private:
     int m_candidateIndex = -1;
     QString m_vendorHint;
     bool m_useD3DSurface = true;
+    // true：输入走系统内存 NV12 buffer（SET_D3D_MANAGER/DXGISurface 被拒后的回退），
+    // 输入媒体类型需带 MF_MT_DEFAULT_STRIDE=width；false：DXGI surface 零拷贝。
     bool m_cpuFallback = false;
     ID3D11Device* m_device = nullptr;
     ID3D11DeviceContext* m_context = nullptr;

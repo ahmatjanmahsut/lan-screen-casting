@@ -43,8 +43,10 @@ public:
     BackendReport probe(ID3D11Device* device, Codec codec);
     EncoderCapacity capacityFor(const QString& cacheKey) const;
 
-    // 创建编码器：auto 时优先 FFmpeg（若构建启用），失败回退 MF；
-    // 再失败返回 nullptr（调用方映射 0x2002/0x2007）。
+    // 创建编码器：选择顺序 硬件 MF → 软件 MF（MfEncoder::open 内部完成）→
+    // FFmpeg 硬编 → openh264（FfmpegEncoder::open 内部完成）；preferred 显式指定时
+    // 相应后端优先（MediaFoundation 不再用 FFmpeg）。全部失败返回 nullptr
+    // （调用方映射 0x2002/0x2007）。
     std::unique_ptr<IEncoder> createEncoder(const EncoderConfig& config, ID3D11Device* device,
                                             EncoderBackend preferred = EncoderBackend::Auto);
 

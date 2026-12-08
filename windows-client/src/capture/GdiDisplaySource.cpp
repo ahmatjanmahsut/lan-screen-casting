@@ -1,5 +1,4 @@
 #include "GdiDisplaySource.h"
-#include "FramePipeline.h"
 #include "protocol/Protocol.h"
 
 #include <d3d11.h>
@@ -21,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <vector>
 
 Q_LOGGING_CATEGORY(lcGdi, "lsc.capture.gdi")
 
@@ -149,8 +149,8 @@ public:
     }
     void setOutputSize(int w, int h) {
         QMutexLocker lock(&m_mutex);
-        m_pendingWidth = w;
-        m_pendingHeight = h;
+        m_pendingWidth = std::max(2, (w / 2) * 2);  // NV12 需偶数尺寸
+        m_pendingHeight = std::max(2, (h / 2) * 2);
         m_sizeDirty = true;
     }
     void setFps(int fps) {
@@ -184,7 +184,9 @@ private:
     void setState(SourceState state, const QString& reason);
     bool stopRequested();
     bool captureToBitmap();
-    bool uploadToTexture();
+    // BGRA(顶朝下 DIB) → CPU NV12：Y 平面最近邻缩放 + 2x2 平均下采样 UV。
+    // 输出 stride == outWidth，尺寸为 outW x outH（调用方保证偶数）。
+    bool convertToNv12(int outW, int outH, QByteArray* out);
     void drawCursorIntoBitmap(int originX, int originY);
 
     GdiDisplaySource::Config m_cfg;
@@ -208,7 +210,6 @@ private:
     ID3D11DeviceContext* m_context = nullptr;
     ID3D11Multithread* m_multithread = nullptr;
     DevicePtr m_devicePtr;
-    QScopedPointer<FramePipeline> m_pipeline;
 
     HDC m_screenDc = nullptr;
     HDC m_memDc = nullptr;
@@ -220,14 +221,19 @@ private:
     int m_regionW = 0;
     int m_regionH = 0;
     DWORD m_lastGdiError = 0;
-    ID3D11Texture2D* m_bgra = nullptr;
+
+    // 最近邻映射表：目标像素 → 源像素（输出尺寸变化时重建）
+    std::vector<int> m_xmap;
+    std::vector<int> m_ymap;
+    int m_xmapW = 0;
+    int m_ymapH = 0;
 };
 
 GdiWorker::GdiWorker(const GdiDisplaySource::Config& cfg,
                      std::function<void(const CapturedFrame&)> frameCb)
     : m_cfg(cfg), m_frameCb(std::move(frameCb)) {
-    m_pendingWidth = cfg.outWidth;
-    m_pendingHeight = cfg.outHeight;
+    m_pendingWidth = std::max(2, (cfg.outWidth / 2) * 2);
+    m_pendingHeight = std::max(2, (cfg.outHeight / 2) * 2);
     m_pendingFps = std::max(1, std::min(60, cfg.fps));
     m_pendingCursor = cfg.drawCursor;
     m_pendingSourceRect = cfg.sourceRect;
@@ -292,24 +298,16 @@ bool GdiWorker::createDevice() {
     }
     m_devicePtr = makeDevicePtr(m_device);
     m_device->AddRef();
-
-    m_pipeline.reset(new FramePipeline());
-    if (!m_pipeline->initialize(m_device, m_context, m_pendingWidth, m_pendingHeight)) {
-        qCWarning(lcGdi) << "GDI 采集：FramePipeline 初始化失败" << m_pipeline->lastError();
-        return false;
-    }
-    m_pipeline->setCursorEnabled(false);  // 光标已由 DrawIconEx 合成进 DIB
+    // GDI 后端不做 GPU 转换：BGRA→NV12 在采集线程内用标量完成，
+    // 保留 device 仅供编码器硬件路径（同设备/厂商检测）。
     return true;
 }
 
 bool GdiWorker::createSurfaces() {
     QRect region;
-    int outW = 0, outH = 0;
     {
         QMutexLocker lock(&m_mutex);
         region = m_pendingSourceRect;
-        outW = m_pendingWidth;
-        outH = m_pendingHeight;
     }
     const QRect bounds(0, 0, m_monitor.geometry.width(), m_monitor.geometry.height());
     QRect src = region.isEmpty() ? bounds : (region.normalized() & bounds);
@@ -323,6 +321,8 @@ bool GdiWorker::createSurfaces() {
     m_regionY = m_monitor.geometry.y() + src.y();
     m_regionW = src.width();
     m_regionH = src.height();
+    m_xmapW = 0;  // 源区域变化：最近邻映射表需按新尺寸重建
+    m_ymapH = 0;
 
     if (!m_screenDc) m_screenDc = GetDC(nullptr);
     if (!m_screenDc) {
@@ -352,41 +352,12 @@ bool GdiWorker::createSurfaces() {
     m_bits = static_cast<uchar*>(bits);
     m_oldBitmap = SelectObject(m_memDc, m_dib);
 
-    D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = UINT(m_regionW);
-    desc.Height = UINT(m_regionH);
-    desc.MipLevels = 1;
-    desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    desc.SampleDesc.Count = 1;
-    desc.Usage = D3D11_USAGE_DYNAMIC;
-    // DYNAMIC 纹理必须至少有一个 bind flag：BindFlags=0 时 D3D11 返回 E_INVALIDARG
-    // （本机 AMD 驱动实测 0x80070057），GDI 回退后端会一帧都出不来（电视黑屏）。
-    // 用 SHADER_RESOURCE 而不是 0，上传/复制语义（Map WRITE_DISCARD + CopySubresourceRegion）不变。
-    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    const HRESULT texHr = m_device->CreateTexture2D(&desc, nullptr, &m_bgra);
-    if (FAILED(texHr) || !m_bgra) {
-        qCWarning(lcGdi) << "GDI 采集：创建 BGRA 上传纹理失败" << Qt::hex << quint32(texHr)
-                         << Qt::dec << m_regionW << "x" << m_regionH;
-        releaseSurfaces();
-        return false;
-    }
-
-    if (m_pipeline) {
-        m_pipeline->setSourceRect(QRect(0, 0, m_regionW, m_regionH));
-        m_pipeline->setOutputSize(outW, outH);
-    }
     qCInfo(lcGdi) << "GDI 采集区域" << m_regionW << "x" << m_regionH << "@(" << m_regionX << ","
                   << m_regionY << ")";
     return true;
 }
 
 void GdiWorker::releaseSurfaces() {
-    if (m_bgra) {
-        m_bgra->Release();
-        m_bgra = nullptr;
-    }
     if (m_memDc && m_oldBitmap) {
         SelectObject(m_memDc, m_oldBitmap);
         m_oldBitmap = nullptr;
@@ -431,16 +402,75 @@ bool GdiWorker::captureToBitmap() {
     return true;
 }
 
-bool GdiWorker::uploadToTexture() {
-    if (!m_context || !m_bgra || !m_bits) return false;
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(m_context->Map(m_bgra, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
-    const size_t rowBytes = size_t(m_regionW) * 4;
-    for (int y = 0; y < m_regionH; ++y) {
-        std::memcpy(static_cast<uchar*>(mapped.pData) + size_t(y) * mapped.RowPitch,
-                    m_bits + size_t(y) * rowBytes, rowBytes);
+// CPU BGRA → NV12（BT.601 有限范围，固定点实现）：
+//   Y = 0.257R + 0.504G + 0.098B + 16
+//   U = -0.148R - 0.291G + 0.439B + 128
+//   V = 0.439R - 0.368G - 0.071B + 128
+// Y 用最近邻采样；UV 在每个 2x2 目标块上对 4 个最近邻源像素取平均后下采样。
+// 输出紧密排列：Y 平面 outW*outH，随后交织 UV 平面（行宽 outW），stride == outW。
+bool GdiWorker::convertToNv12(int outW, int outH, QByteArray* out) {
+    if (!m_bits || !out || m_regionW <= 0 || m_regionH <= 0) return false;
+    outW &= ~1;  // NV12 色度按 2x2 采样，宽高必须为偶数
+    outH &= ~1;
+    if (outW <= 0 || outH <= 0) return false;
+
+    if (m_xmapW != outW) {
+        m_xmap.resize(size_t(outW));
+        for (int x = 0; x < outW; ++x) {
+            const int sx = int(qint64(x) * m_regionW / outW);
+            m_xmap[size_t(x)] = std::min(sx, m_regionW - 1);
+        }
+        m_xmapW = outW;
     }
-    m_context->Unmap(m_bgra, 0);
+    if (m_ymapH != outH) {
+        m_ymap.resize(size_t(outH));
+        for (int y = 0; y < outH; ++y) {
+            const int sy = int(qint64(y) * m_regionH / outH);
+            m_ymap[size_t(y)] = std::min(sy, m_regionH - 1);
+        }
+        m_ymapH = outH;
+    }
+
+    const qsizetype ySize = qsizetype(outW) * outH;
+    const qsizetype uvSize = qsizetype(outW) * (outH / 2);
+    out->resize(ySize + uvSize);
+    uchar* dstY = reinterpret_cast<uchar*>(out->data());
+    uchar* dstUv = dstY + ySize;
+
+    const size_t srcStride = size_t(m_regionW) * 4;
+    const auto clampByte = [](int v) { return uchar(std::clamp(v, 0, 255)); };
+
+    for (int y = 0; y < outH; ++y) {
+        const uchar* srow = m_bits + size_t(m_ymap[size_t(y)]) * srcStride;
+        uchar* drow = dstY + size_t(y) * outW;
+        for (int x = 0; x < outW; ++x) {
+            const uchar* p = srow + size_t(m_xmap[size_t(x)]) * 4;
+            const int b = p[0], g = p[1], r = p[2];
+            drow[x] = clampByte(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+        }
+    }
+
+    const int cw = outW / 2;
+    const int ch = outH / 2;
+    for (int cy = 0; cy < ch; ++cy) {
+        const uchar* r0 = m_bits + size_t(m_ymap[size_t(2 * cy)]) * srcStride;
+        const uchar* r1 = m_bits + size_t(m_ymap[size_t(2 * cy + 1)]) * srcStride;
+        uchar* drow = dstUv + size_t(cy) * outW;
+        for (int cx = 0; cx < cw; ++cx) {
+            const size_t x0 = size_t(m_xmap[size_t(2 * cx)]) * 4;
+            const size_t x1 = size_t(m_xmap[size_t(2 * cx + 1)]) * 4;
+            const uchar* p00 = r0 + x0;
+            const uchar* p10 = r0 + x1;
+            const uchar* p01 = r1 + x0;
+            const uchar* p11 = r1 + x1;
+            const int b = p00[0] + p10[0] + p01[0] + p11[0];
+            const int g = p00[1] + p10[1] + p01[1] + p11[1];
+            const int r = p00[2] + p10[2] + p01[2] + p11[2];
+            // 4 像素求和后 >>10 等价于 (平均 >> 8)，+512 为四舍五入项
+            drow[2 * cx] = clampByte(((-38 * r - 74 * g + 112 * b + 512) >> 10) + 128);
+            drow[2 * cx + 1] = clampByte(((112 * r - 94 * g - 18 * b + 512) >> 10) + 128);
+        }
+    }
     return true;
 }
 
@@ -465,7 +495,6 @@ void GdiWorker::applyPending() {
     }
     if (rectDirty) createSurfaces();
     if (sizeDirty) {
-        if (m_pipeline) m_pipeline->setOutputSize(newW, newH);
         QMutexLocker lock(&m_mutex);
         m_pendingWidth = newW;
         m_pendingHeight = newH;
@@ -507,21 +536,25 @@ void GdiWorker::run() {
 
     while (!stopRequested()) {
         applyPending();
-        if (!m_bits || !m_bgra) {
+        if (!m_bits) {
             // 区域重建失败：保持重试，避免空转
             QThread::msleep(100);
             continue;
         }
 
         int fps = 30;
+        int outW = 1920;
+        int outH = 1080;
         {
             QMutexLocker lock(&m_mutex);
             fps = m_pendingFps;
+            outW = std::max(2, (m_pendingWidth / 2) * 2);
+            outH = std::max(2, (m_pendingHeight / 2) * 2);
         }
         const qint64 periodUs = 1000000 / std::max(1, fps);
 
         const qint64 captureStart = nowUs();
-        const bool captured = captureToBitmap() && uploadToTexture();
+        const bool captured = captureToBitmap();
         const qint64 captureUs = nowUs() - captureStart;
         if (!captured) {
             // 锁屏/安全桌面/桌面切换：保持重试，错误日志 5s 限流
@@ -546,29 +579,30 @@ void GdiWorker::run() {
             setState(SourceState::Active, QString());
         }
 
-        const qint64 processStart = nowUs();
-        TexturePtr nv12 =
-            m_pipeline ? m_pipeline->process(m_bgra, m_regionW, m_regionH, ++frameId, nowUs())
-                       : TexturePtr();
-        const qint64 processUs = nowUs() - processStart;
-        if (!nv12) {
+        // CPU 转换（原 FramePipeline 的 GPU 上传/着色器/下载不再参与）。
+        const qint64 convertStart = nowUs();
+        QByteArray nv12;
+        const bool converted = convertToNv12(outW, outH, &nv12);
+        const qint64 convertUs = nowUs() - convertStart;
+        if (!converted) {
             const qint64 now = nowUs();
             if (now - lastErrorLogUs > 5000000) {
                 lastErrorLogUs = now;
                 emit captureError(proto::ErrCaptureFailed,
-                                  m_pipeline ? m_pipeline->lastError()
-                                             : QStringLiteral("GDI 帧处理失败"));
+                                  QStringLiteral("GDI BGRA→NV12 转换失败"));
             }
             QThread::msleep(20);
             nextDueUs = nowUs() + periodUs;
             continue;
         }
+        ++frameId;
 
         CapturedFrame frame;
-        frame.texture = nv12;
+        frame.cpuNv12 = true;  // 无纹理：编码器直接消费 CPU NV12
+        frame.nv12 = std::move(nv12);
         frame.device = m_devicePtr;
-        frame.width = m_pipeline->outputWidth();
-        frame.height = m_pipeline->outputHeight();
+        frame.width = outW;
+        frame.height = outH;
         frame.ptsUs = nowUs();
         frame.frameId = frameId;
         frame.displayId = m_monitor.id;
@@ -578,19 +612,19 @@ void GdiWorker::run() {
         if (m_frameCb) {
             m_frameCb(frame);
         }
-        emit statsUpdated(quint32(captureUs), quint32(processUs));
-        // 每 2 秒输出一次采集/处理耗时，用于定位 RDP(WARP) 下的瓶颈
+        emit statsUpdated(quint32(captureUs), quint32(convertUs));
+        // 每 2 秒输出一次采集/转换耗时，用于定位 RDP 下的瓶颈
         {
             static qint64 lastStatLogUs = 0;
             const qint64 n = nowUs();
             if (n - lastStatLogUs > 2000000) {
                 lastStatLogUs = n;
                 qCInfo(lcGdi).noquote()
-                    << QStringLiteral("lsc.cap: capture=%1ms process=%2ms out=%3x%4")
+                    << QStringLiteral("lsc.cap: capture=%1ms convert=%2ms out=%3x%4")
                            .arg(captureUs / 1000)
-                           .arg(processUs / 1000)
-                           .arg(m_pipeline->outputWidth())
-                           .arg(m_pipeline->outputHeight());
+                           .arg(convertUs / 1000)
+                           .arg(outW)
+                           .arg(outH);
             }
         }
 
@@ -614,8 +648,6 @@ void GdiWorker::run() {
         DeleteDC(m_memDc);
         m_memDc = nullptr;
     }
-    if (m_pipeline) m_pipeline->shutdown();
-    m_pipeline.reset();
     m_devicePtr.reset();
     safeRelease(m_multithread);
     safeRelease(m_context);

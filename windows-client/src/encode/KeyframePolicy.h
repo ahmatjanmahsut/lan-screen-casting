@@ -45,10 +45,21 @@ public:
         return m_burstRemaining > 0 && nowMs >= m_burstNextMs;
     }
 
-    // 时间驱动：距上次 IDR 是否已到间隔（从未出过 IDR 时视为到期）
+    // 时间驱动：距上次 IDR 已到间隔，且中间至少编码了 minFramesBetweenIdr 帧。
+    // 后者用于打断"低帧率 → 每秒 IDR → 几乎每帧都是 IDR → 更低帧率"的恶性循环
+    // （真机实测 keyframe 占 46%，编码耗时翻倍）。
     bool timeDue(qint64 nowMs) const {
+        if (m_framesSinceIdr < minFramesBetweenIdr) return false;
         return m_lastIdrMs < 0 || (nowMs - m_lastIdrMs) >= qint64(m_intervalMs);
     }
+
+    /// 每提交一个非 IDR 帧调用一次（与 onIdr 互斥）
+    void onFrame() { ++m_framesSinceIdr; }
+
+    /// 请求驱动的 IDR 是否允许：与上一个 IDR 至少隔 minFramesForcedIdr 帧。
+    /// 防止连续 KEYFRAME_REQ 把码率全花在 IDR 上（真机实测 IDR 占 46%）。
+    bool canForceIdr() const { return m_framesSinceIdr >= minFramesForcedIdr; }
+    static constexpr int minFramesForcedIdr = 5;
 
     // 距上次 IDR 的毫秒数；尚未出过 IDR 返回 -1
     qint64 msSinceLastIdr(qint64 nowMs) const {
@@ -58,12 +69,16 @@ public:
     // 记录一个真正发出的 IDR（调用方已提交 forceKeyframe=true）
     void onIdr(qint64 nowMs) {
         m_lastIdrMs = nowMs;
+        m_framesSinceIdr = 0;
         if (m_burstRemaining > 0) {
             --m_burstRemaining;
             m_burstNextMs = nowMs + m_burstSpacingMs;
         }
         ++m_idrCount;
     }
+
+    /// 两次 IDR 之间的最少帧数（默认 15）：低于该值时时间驱动不插入 IDR
+    static constexpr int minFramesBetweenIdr = 15;
 
     quint64 idrCount() const { return m_idrCount; }
 
@@ -75,6 +90,7 @@ private:
     qint64 m_burstNextMs = 0;
     qint64 m_lastIdrMs = -1;
     quint64 m_idrCount = 0;
+    int m_framesSinceIdr = 0;
 };
 
 }  // namespace lsc

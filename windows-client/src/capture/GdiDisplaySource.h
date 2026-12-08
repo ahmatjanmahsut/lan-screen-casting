@@ -5,11 +5,12 @@
 // E_ACCESSDENIED 或长期取不到帧。实现要点：
 //   - GetDC(NULL) 取屏幕 DC，BitBlt 到 32bpp 顶朝下 DIB（BGRA），支持指定区域；
 //   - 固定帧率节流（fps 上限 60），不做变化检测（GDI 无法廉价判断脏区）；
-//   - 光标由 DrawIconEx 直接合成进 DIB，因此 FramePipeline 只做 BGRA→NV12 转换；
-//   - 输出与 DxgiDisplaySource 完全一致的 CapturedFrame（NV12 纹理 + 同一 D3D11 device），
-//     由现有 FramePipeline 完成转换，本类不实现任何像素格式转换。
+//   - 光标由 DrawIconEx 直接合成进 DIB，然后在该采集线程内做标量 BGRA→NV12 转换；
+//   - 输出 CapturedFrame 携带 CPU NV12（stride == width），texture 留空、cpuNv12=true，
+//     编码器（FFmpeg/MF）直接消费该缓冲，跳过一次 GPU 颜色转换与上传/下载；
+//   - device() 仍返回采集 D3D11 device（编码器硬件路径需要同设备/厂商检测）。
 //
-// 该源不依赖 DXGI；仅用 EnumDisplayMonitors 定位显示器几何。
+// 该源不依赖 DXGI 的复制接口；仅用 EnumDisplayMonitors 定位显示器几何。
 
 #include "capture/CaptureTypes.h"
 #include "core/Types.h"
@@ -24,7 +25,6 @@
 namespace lsc {
 
 class GdiWorker;
-class FramePipeline;
 
 class GdiDisplaySource : public QObject {
     Q_OBJECT

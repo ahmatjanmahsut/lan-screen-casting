@@ -220,21 +220,66 @@ std::unique_ptr<IEncoder> EncoderManager::createEncoder(const EncoderConfig& con
     const QString vendor = vendorName(vendorId);
     const QString hint = vendor == QLatin1String("Unknown") ? QString() : vendor;
 
-    if (preferred != EncoderBackend::MediaFoundation) {
-#if LSC_WITH_FFMPEG
-        auto ff = std::make_unique<FfmpegEncoder>();
-        if (ff->open(config, device)) return ff;
-        qCWarning(lcEncoder) << "FFmpeg 编码器打开失败:" << ff->lastError();
-#endif
-    }
-    if (preferred != EncoderBackend::Ffmpeg) {
+    // 选择顺序（Auto）：硬件 MF → 软件 MF → FFmpeg 硬编 → openh264。
+    // MfEncoder::open 内部即按"厂商硬件 → 其他硬件 → 软件 MFT"排序，
+    // FfmpegEncoder::open 内部按"厂商硬编 → libopenh264 → h264_mf"排序，
+    // 因此两个后端各覆盖两级，跨后端顺序为 MF 优先、FFmpeg 兜底（架构 §12）。
+    // preferred 显式指定某后端时它优先（MediaFoundation 则完全不用 FFmpeg）。
+    struct Attempt {
+        QString label;
+        std::function<std::unique_ptr<IEncoder>()> make;
+        bool ff;
+    };
+    const Attempt mfAttempt{QStringLiteral("MF 编码器（硬件优先，软件兜底）"), [&]() {
         auto mf = std::make_unique<MfEncoder>();
         mf->setVendorHint(hint);
-        if (mf->open(config, device)) return mf;
-        m_lastError = mf->lastError();
-        qCWarning(lcEncoder) << "MF 编码器打开失败:" << mf->lastError();
+        return mf;
+    }, false};
+#if LSC_WITH_FFMPEG
+    const Attempt ffAttempt{QStringLiteral("FFmpeg 编码器（硬编优先，openh264 兜底）"), [&]() {
+        auto ff = std::make_unique<FfmpegEncoder>();
+        return ff;
+    }, true};
+#endif
+
+    std::vector<Attempt> chain;
+    if (preferred == EncoderBackend::Ffmpeg) {
+#if LSC_WITH_FFMPEG
+        chain.push_back(ffAttempt);
+#endif
+        chain.push_back(mfAttempt);
+    } else if (preferred == EncoderBackend::MediaFoundation) {
+        chain.push_back(mfAttempt);
+    } else {
+        chain.push_back(mfAttempt);
+#if LSC_WITH_FFMPEG
+        chain.push_back(ffAttempt);
+#endif
     }
-    return nullptr;
+
+    std::unique_ptr<IEncoder> chosen;
+    QString chosenLabel;
+    for (const Attempt& attempt : chain) {
+        auto encoder = attempt.make();
+        if (encoder->open(config, device)) {
+            chosen = std::move(encoder);
+            chosenLabel = attempt.label;
+            break;
+        }
+        m_lastError = encoder->lastError();
+        qCWarning(lcEncoder) << attempt.label << "打开失败:" << encoder->lastError();
+    }
+    if (!chosen) {
+        qCWarning(lcEncoder) << "所有编码后端均打开失败，编码器不可用";
+        return nullptr;
+    }
+
+    // 日志打印最终生效的编码器名与 hardware 标志（不能只打印尝试名）。
+    const EncoderInfo finalInfo = chosen->info();
+    qCInfo(lcEncoder) << "最终生效编码器:" << finalInfo.backend << "名称:" << finalInfo.name
+                      << "hardware=" << finalInfo.hardware
+                      << "选择路径:" << chosenLabel;
+    return chosen;
 }
 
 QVector<EncoderInfo> EncoderManager::listAvailableBackends(ID3D11Device* device, Codec codec) {

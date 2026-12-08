@@ -77,6 +77,9 @@ HRESULT safeProcessMessage(IMFTransform* mft, MFT_MESSAGE_TYPE msg, ULONG_PTR pa
     }
 }
 
+// MF sample time 单位是 100ns；采集侧 frame.ptsUs 是微秒（GDI 直出 nowUs）。
+LONGLONG mfTimeFromPtsUs(qint64 ptsUs) { return ptsUs * 10LL; }
+
 // MFT 拆除的 SEH 包装：候选初始化中途崩溃后对象状态未知，Shutdown/Release 仍可能
 // 再次访问冲突；此时宁可泄漏也不再让进程终止。仅裸指针，满足 __try 的 C2712 约束。
 void releaseMftSafely(IMFTransform* mft, bool started) {
@@ -326,9 +329,12 @@ MfEncoder::~MfEncoder() { close(); }
 // “跳过同厂商候选”逻辑接管，进程不再终止。
 // MSVC 不允许在含 C++ 析构对象的函数里使用 __try（C2712），故本函数只用裸指针与
 // POD；所有需要析构的局部量都留在 configureTransform()/applyCodecApi() 自己的栈帧。
+// 入参 cpuFallback=true 时（同候选 SET_D3D_MANAGER 访问冲突后的重试）：
+//   - 不再给 MFT 设置 D3D 设备管理器，输入媒体类型按系统内存 NV12 协商，
+//     "H264 Encoder MFT"（微软硬件 MFT）接受 CPU 内存输入并走 GPU 编码。
 __declspec(noinline) HRESULT MfEncoder::tryInitCandidate(
-    IMFActivate* activate, ID3D11Device* device, bool async, bool d3d11Aware, DWORD* exceptionCode,
-    int* failStage, bool* d3dManagerRejected, DWORD* resetDeviceHr) {
+    IMFActivate* activate, ID3D11Device* device, bool async, bool d3d11Aware, bool cpuFallback,
+    DWORD* exceptionCode, int* failStage, bool* d3dManagerRejected, DWORD* resetDeviceHr) {
     if (exceptionCode) *exceptionCode = 0;
     if (failStage) *failStage = kInitStageActivate;
     if (d3dManagerRejected) *d3dManagerRejected = false;
@@ -344,8 +350,8 @@ __declspec(noinline) HRESULT MfEncoder::tryInitCandidate(
         }
         m_mft = transform;
         m_async = async;
-        m_useD3DSurface = d3d11Aware;
-        m_cpuFallback = false;
+        m_useD3DSurface = d3d11Aware && !cpuFallback;
+        m_cpuFallback = cpuFallback;
         // 始终保留设备/上下文：非 D3D-aware 或 D3D surface 被拒时回退 CPU NV12 上传
         m_device = device;
         device->AddRef();
@@ -365,7 +371,7 @@ __declspec(noinline) HRESULT MfEncoder::tryInitCandidate(
             attrs->Release();
         }
 
-        if (d3d11Aware) {
+        if (d3d11Aware && !cpuFallback) {
             if (failStage) *failStage = kInitStageD3DManager;
             IMFDXGIDeviceManager* manager = nullptr;
             UINT32 token = 0;
@@ -374,8 +380,10 @@ __declspec(noinline) HRESULT MfEncoder::tryInitCandidate(
                 if (SUCCEEDED(resetHr)) {
                     m_mftToken = token;
                     // 部分厂商运行库（AMD AMF）在特定进程状态下对 SET_D3D_MANAGER
-                    // 直接抛访问冲突而非返回错误码；SEH 兜底转为失败后跳过该候选。
+                    // 直接抛访问冲突而非返回错误码；SEH 兜底转为失败。同候选改用
+                    // CPU NV12 内存输入重试（open() 负责），而不是拉黑整个厂商。
                     if (FAILED(safeProcessMessage(m_mft, MFT_MESSAGE_SET_D3D_MANAGER, token))) {
+                        m_mftToken = 0;
                         manager->Release();
                         if (d3dManagerRejected) *d3dManagerRejected = true;
                         return E_FAIL;
@@ -451,6 +459,10 @@ bool MfEncoder::open(const EncoderConfig& config, ID3D11Device* device) {
     QString lastActivateError;
     bool vendorCrashed = false;
     QString crashedVendorKey;
+    // SET_D3D_MANAGER 访问冲突的候选：同候选改用 CPU NV12 内存输入重试一次。
+    // （ActivateObject 起的对象已由 close() 拆干净，重试从 ActivateObject 重新来过。
+    //  专用于这种情况才补偿：真崩溃仍整组跳过，避免反复触发驱动库崩溃。）
+    std::vector<int> pendingCpuFallback;
     for (size_t index = 0; index < ordered.size(); ++index) {
         if (m_candidateIndex >= 0 && int(index) != m_candidateIndex) continue;
         ActivateCandidate& cand = ordered[index];
@@ -471,9 +483,13 @@ bool MfEncoder::open(const EncoderConfig& config, ID3D11Device* device) {
         int failStage = kInitStageActivate;
         bool d3dRejected = false;
         DWORD resetDeviceHr = 0;
-        const HRESULT initHr = tryInitCandidate(cand.activate, device, cand.async, cand.d3d11Aware,
-                                                &sehCode, &failStage, &d3dRejected,
-                                                &resetDeviceHr);
+        HRESULT initHr = tryInitCandidate(cand.activate, device, cand.async, cand.d3d11Aware,
+                                          /*cpuFallback*/ false, &sehCode, &failStage, &d3dRejected,
+                                          &resetDeviceHr);
+        if (initHr == S_OK && d3dRejected && m_cpuFallback) {
+            // 不应发生（cpuFallback 输入 false 时 d3dRejected 恒 false），防御性还原
+            m_cpuFallback = false;
+        }
         if (resetDeviceHr != 0) {
             qCWarning(lcMf) << "ResetDevice 失败" << Qt::hex << quint32(resetDeviceHr);
         }
@@ -493,9 +509,16 @@ bool MfEncoder::open(const EncoderConfig& config, ID3D11Device* device) {
                 vendorCrashed = true;
                 crashedVendorKey = vendorKey;
             } else if (d3dRejected) {
-                qCWarning(lcMf) << "SET_D3D_MANAGER 访问冲突，跳过候选" << cand.name;
-                vendorCrashed = true;
-                crashedVendorKey = vendorKeyOf(cand.name);
+                // SET_D3D_MANAGER 访问冲突：该 MFT 的厂商运行库拒绝 D3D 管理器路径，
+                // 但对象本身可能仍能收 CPU 内存输入（"H264 Encoder MFT" 实测如此）。
+                // 同一候选改用 cpuFallback 重试一次，不再拉黑整个厂商。
+                qCWarning(lcMf) << "SET_D3D_MANAGER 访问冲突，改用 CPU NV12 内存输入重试"
+                                << cand.name;
+                lastActivateError =
+                    QStringLiteral("%1: SET_D3D_MANAGER 访问冲突").arg(cand.name);
+                close();
+                pendingCpuFallback.push_back(int(index));
+                continue;
             } else if (failStage == kInitStageActivate) {
                 lastActivateError =
                     QStringLiteral("%1: 0x%2").arg(cand.name).arg(quint32(initHr), 8, 16);
@@ -513,6 +536,7 @@ bool MfEncoder::open(const EncoderConfig& config, ID3D11Device* device) {
         m_info.name = cand.name;
         m_info.hardware = cand.hardware;
         m_info.codec = wanted;
+        m_info.zeroCopy = !m_cpuFallback && m_useD3DSurface;
 
         // 会话启动消息也可能落在厂商运行库里，同样用 SEH 兜底（成功路径的调用与参数不变）。
         if (FAILED(safeProcessMessage(m_mft, MFT_MESSAGE_COMMAND_FLUSH, 0)) ||
@@ -537,7 +561,64 @@ bool MfEncoder::open(const EncoderConfig& config, ID3D11Device* device) {
 
         qCInfo(lcMf) << "打开编码器" << m_info.name << m_info.backend << config.width << "x"
                      << config.height << "@" << config.fps << "bitrate" << config.bitrateKbps
-                     << "kbps";
+                     << "kbps" << (m_cpuFallback ? QStringLiteral("输入=CPU NV12 内存（MF/D3D 被拒）")
+                                                 : QStringLiteral("输入=DXGI surface（零拷贝）"));
+        return true;
+    }
+
+    // CPU NV12 内存输入重试：SET_D3D_MANAGER 访问冲突的候选，跳过 D3D 管理器协商，
+    // 输入媒体类型按系统内存 NV12 重新设置。
+    for (int idx : pendingCpuFallback) {
+        if (m_candidateIndex >= 0 && m_candidateIndex != idx) continue;
+        ActivateCandidate& cand = ordered[size_t(idx)];
+        if (!cand.activate) continue;
+        if (cand.async) safeSetUINT32(cand.activate, MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+        safeSetUINT32(cand.activate, MF_LOW_LATENCY, TRUE);
+        qCInfo(lcMf) << "重试候选（CPU NV12 内存输入）" << cand.name;
+
+        DWORD sehCode = 0;
+        int failStage = kInitStageActivate;
+        bool d3dRejected = false;
+        DWORD resetDeviceHr = 0;
+        const HRESULT initHr = tryInitCandidate(cand.activate, device, cand.async, cand.d3d11Aware,
+                                                /*cpuFallback*/ true, &sehCode, &failStage,
+                                                &d3dRejected, &resetDeviceHr);
+        if (initHr != S_OK) {
+            qCWarning(lcMf) << "CPU NV12 内存输入重试失败" << cand.name << m_error;
+            lastActivateError = QStringLiteral("%1: CPU 内存输入重试失败").arg(cand.name);
+            close();
+            continue;
+        }
+
+        m_info.backend = QStringLiteral("MF/") + cand.backend;
+        m_info.name = cand.name;
+        m_info.hardware = cand.hardware;
+        m_info.codec = wanted;
+        m_info.zeroCopy = false;  // 内存输入必经一次拷贝
+
+        if (FAILED(safeProcessMessage(m_mft, MFT_MESSAGE_COMMAND_FLUSH, 0)) ||
+            FAILED(safeProcessMessage(m_mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
+            FAILED(safeProcessMessage(m_mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) {
+            qCWarning(lcMf) << "启动编码会话访问冲突，跳过候选" << cand.name;
+            vendorCrashed = true;
+            crashedVendorKey = vendorKeyOf(cand.name);
+            lastActivateError = QStringLiteral("%1: 启动编码会话访问冲突").arg(cand.name);
+            close();
+            continue;
+        }
+        m_started = true;
+
+        m_capacity.backend = m_info.backend;
+        m_capacity.hardware = m_info.hardware;
+        m_capacity.maxWidth = config.width;
+        m_capacity.maxHeight = config.height;
+        m_capacity.maxFps = config.fps;
+        m_capacity.maxSessions = m_info.hardware ? 2 : 1;
+        m_capacity.hevc = wanted == Codec::H265;
+
+        qCInfo(lcMf) << "打开编码器" << m_info.name << m_info.backend << config.width << "x"
+                     << config.height << "@" << config.fps << "bitrate" << config.bitrateKbps
+                     << "kbps" << QStringLiteral("输入=CPU NV12 内存（SET_D3D_MANAGER 访问冲突后回退）");
         return true;
     }
 
@@ -560,6 +641,12 @@ bool MfEncoder::configureTransform() {
         MFSetAttributeRatio(t, MF_MT_FRAME_RATE, UINT32(m_config.fps), 1);
         MFSetAttributeRatio(t, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        if (m_cpuFallback) {
+            // 内存输入路径（SET_D3D_MANAGER 被拒后的回退 / DXGISurfaceBuffer 被拒后的
+            // CPU 上传重试）：GPU 采集 NV12 行 stride == width，显式声明默认 stride，
+            // 避免 MFT 对系统内存 buffer 按对齐猜测 stride 导致画面错位。
+            t->SetUINT32(MF_MT_DEFAULT_STRIDE, UINT32(m_config.width));
+        }
         return t;
     };
     auto makeOutputType = [this, codec]() -> IMFMediaType* {
@@ -649,13 +736,70 @@ bool MfEncoder::applyCodecApi() {
     return true;
 }
 
+bool MfEncoder::ensureCpuNv12Sample(const QByteArray& nv12, qint64 ptsUs, quint64 frameId) {
+    Q_UNUSED(frameId)
+    const int w = m_config.width;
+    const int h = m_config.height;
+    if (w <= 0 || h <= 0 || nv12.size() < qsizetype(w) * h * 3 / 2) {
+        m_error = QStringLiteral("CPU NV12 帧数据不完整");
+        return false;
+    }
+    const DWORD nv12Size = DWORD(size_t(w) * size_t(h) * 3 / 2);
+    IMFMediaBuffer* buffer = nullptr;
+    HRESULT hr = MFCreateMemoryBuffer(nv12Size, &buffer);
+    if (FAILED(hr) || !buffer) {
+        m_error = QStringLiteral("创建 CPU NV12 内存 buffer 失败 0x%1").arg(quint32(hr), 8, 16);
+        return false;
+    }
+    BYTE* dst = nullptr;
+    DWORD maxLen = 0, curLen = 0;
+    hr = buffer->Lock(&dst, &maxLen, &curLen);
+    if (FAILED(hr) || !dst) {
+        buffer->Release();
+        m_error = QStringLiteral("锁定 CPU NV12 内存 buffer 失败 0x%1").arg(quint32(hr), 8, 16);
+        return false;
+    }
+    std::memcpy(dst, nv12.constData(), size_t(nv12Size));
+    buffer->Unlock();
+    buffer->SetCurrentLength(nv12Size);
+
+    if (m_inputSample) {
+        m_inputSample->Release();
+        m_inputSample = nullptr;
+    }
+    hr = MFCreateSample(&m_inputSample);
+    if (FAILED(hr) || !m_inputSample) {
+        buffer->Release();
+        m_error = QStringLiteral("创建输入 sample 失败 0x%1").arg(quint32(hr), 8, 16);
+        return false;
+    }
+    m_inputSample->AddBuffer(buffer);
+    buffer->Release();
+
+    UINT64 duration = 0;
+    if (FAILED(MFFrameRateToAverageTimePerFrame(UINT32(m_config.fps), 1, &duration))) {
+        duration = 10000000ULL / UINT64(std::max(1, m_config.fps));
+    }
+    // frame.ptsUs 是微秒（GDI 采集 nowUs），MF sample time 是 100ns 单位
+    m_inputSample->SetSampleTime(mfTimeFromPtsUs(ptsUs));
+    m_inputSample->SetSampleDuration(LONGLONG(duration));
+    return true;
+}
+
 bool MfEncoder::submit(const CapturedFrame& frame, bool forceKeyframe) {
-    if (!m_mft || !frame.texture) return false;
+    if (!m_mft) return false;
+    if (!frame.cpuNv12 && !frame.texture) return false;
     if (!m_started) return false;
 
     if (forceKeyframe) m_needKeyframe = true;
 
-    if (!ensureInputSample(frame.texture.get(), frame.ptsUs, frame.frameId)) return false;
+    // 采集直出 CPU NV12（stride == width）→ 内存 buffer；纹理路径走 DXGI surface /
+    // staging 上传。内存输入不经过 D3D，适配 MF 硬件 MFT 的 CPU 输入协商。
+    if (frame.cpuNv12) {
+        if (!ensureCpuNv12Sample(frame.nv12, frame.ptsUs, frame.frameId)) return false;
+    } else if (!ensureInputSample(frame.texture.get(), frame.ptsUs, frame.frameId)) {
+        return false;
+    }
 
     m_pendingFrames.enqueue(frame.frameId);
     m_pendingPts.enqueue(frame.ptsUs);
@@ -690,14 +834,6 @@ bool MfEncoder::submit(const CapturedFrame& frame, bool forceKeyframe) {
     }
 
     HRESULT hr = m_mft->ProcessInput(0, m_inputSample, 0);
-    if (FAILED(hr) && m_useD3DSurface && !m_cpuFallback) {
-        // 某些“D3D-aware”MFT 实际不接受 DXGI surface buffer（实测 MF_E_INVALIDTYPE），
-        // 改为 CPU 上传 NV12 重试一次。
-        m_cpuFallback = true;
-        if (ensureInputSample(frame.texture.get(), frame.ptsUs, frame.frameId)) {
-            hr = m_mft->ProcessInput(0, m_inputSample, 0);
-        }
-    }
     if (hr == MF_E_NOTACCEPTING) {
         pumpOnce(8);
         hr = m_mft->ProcessInput(0, m_inputSample, 0);
@@ -869,7 +1005,8 @@ bool MfEncoder::ensureInputSample(ID3D11Texture2D* texture, qint64 ptsUs, quint6
     if (FAILED(MFFrameRateToAverageTimePerFrame(UINT32(m_config.fps), 1, &duration))) {
         duration = 10000000ULL / UINT64(std::max(1, m_config.fps));
     }
-    const LONGLONG time = ptsUs * 10LL / 1000000LL;
+    // frame.ptsUs 是微秒（GDI 采集 nowUs），MF sample time 是 100ns 单位
+    const LONGLONG time = mfTimeFromPtsUs(ptsUs);
     m_inputSample->SetSampleTime(time);
     m_inputSample->SetSampleDuration(LONGLONG(duration));
     return true;
@@ -965,6 +1102,13 @@ void MfEncoder::close() {
     }
     m_stagingW = m_stagingH = 0;
     m_useD3DSurface = true;
+    // 重试前的 MFT 可能已收下我们 ResetDevice 的 D3D 管理器；
+    // SET_D3D_MANAGER(NULL) 显式解绑，避免重建后仍引用旧 token。
+    if (m_mft) {
+        safeProcessMessage(m_mft, MFT_MESSAGE_SET_D3D_MANAGER, 0);
+    }
+    m_cpuFallback = false;
+    m_mftToken = 0;
     if (m_context) {
         m_context->Release();
         m_context = nullptr;

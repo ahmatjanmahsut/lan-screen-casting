@@ -4,11 +4,18 @@
 // 职责：
 //   - 1160B 分片 + 24B 头（协议 §9）；
 //   - 每包 AES-256-GCM（videoKey + videoSalt + packetSeq，音视频独立）；
-//   - token bucket 帧级限速（按码率，4ms 粒度的发送线程）；
-//   - 1s / 16MB 重传缓存，NACK 重发（置 RETRANSMIT）；
+//   - 步进发送：token bucket 速率 = 码率 × 1.05，桶容量 = 20ms 字节数，
+//     把一帧的分片摊到帧间隔内发完，不突发打爆 WiFi 发送缓冲；
+//   - 1s / 4MB 环形重传缓存，NACK 位图重发对应分片（置 RETRANSMIT）；
+//   - IDR 插队：关键帧分片进优先队列（P 帧严格按序），发送中允许 2 倍速率
+//     （仅 IDR，且 ≤ 4MB/s）；
 //   - 每 StreamGroup 一个编码器、每会话一个 Sender 的 fan-out 由编排层完成。
 //
 // 独立线程 + 自有 QUdpSocket，避免阻塞 UI/控制线程。
+//
+// 关于「缓存已发分片」：分片头（含 RETRANSMIT 位）是 AEAD 的 AAD，
+// 所以重传必须用同一 packetSeq + 置位后的头重新封装，缓存的密文字节无法复用；
+// 缓存里保存「明文分片 + 头 + 封装后尺寸」用于重封，字节账按真实占用记。
 
 #include "core/Types.h"
 #include "encode/IEncoder.h"
@@ -46,12 +53,16 @@ public:
         quint64 frames = 0;
         quint64 packets = 0;
         quint64 bytes = 0;
-        quint64 retransmits = 0;
+        quint64 retransmits = 0;      // 已重发的分片数（累计）
+        quint64 nackRequests = 0;     // 收到的 NACK 位图请求数（累计）
+        quint64 nackMissed = 0;       // NACK 请求的分片已不在缓存（累计）
+        quint64 droppedOld = 0;       // 重传缓存超龄/超限淘汰的旧分片数（累计）
         quint64 droppedFrames = 0;
         quint64 configPackets = 0;
         quint64 keyframes = 0;     // 已分片的 KEYFRAME 帧数（lsc.tx 诊断）
         quint64 sendErrors = 0;    // sendto 失败次数（前 3 次打印错误码）
         quint32 currentKbps = 0;
+        quint32 queueMs = 0;       // 当前发送队列头部积压时长（ms）
     };
 
     explicit StreamSender(const Config& config, QObject* parent = nullptr);
@@ -74,13 +85,15 @@ protected:
 
 private:
     struct CachedPacket {
-        QByteArray plaintext;
+        QByteArray plaintext;   // 明文分片（重封用，见文件头说明）
         proto::MediaHeader header;
         qint64 timestampMs = 0;
+        int cost = 0;           // 该条目的真实字节账（明文 + 封装后数据报）
     };
     struct QueuedDatagram {
         QByteArray bytes;
-        qint64 timestampMs = 0;
+        qint64 enqueuedMs = 0;
+        bool idr = false;       // 关键帧分片（非重传）→ 触发 2 倍速率
     };
 
     QByteArray buildDatagram(const proto::MediaHeader& header, const QByteArray& payload,
@@ -91,14 +104,24 @@ private:
     void processNacks();
     void pruneCache();
     void refillTokens();
+    /** 当前生效速率（B/s）：码率 × 1.05；有 IDR 待发时翻倍且 ≤ 4MB/s。 */
+    double effectiveRateBytesPerSec() const;
+    /** 桶容量：20ms 的字节数（至少一个数据报，避免极低码率下饿死）。 */
+    double tokenCapacityBytes() const;
+    /** 队列头部最老的积压时长（ms），空队列返回 0。 */
+    quint32 queueDelayMs(qint64 nowMs) const;
+    bool queuesEmpty() const { return m_urgent.empty() && m_pending.empty(); }
 
     Config m_config;
     mutable QMutex m_mutex;
     std::deque<EncodedPacket> m_frames;
-    std::deque<QueuedDatagram> m_pending;
+    std::deque<QueuedDatagram> m_urgent;   // IDR 分片 + 重传（插队），FIFO
+    std::deque<QueuedDatagram> m_pending;  // P 帧分片，严格按序
     std::deque<QPair<quint32, QByteArray>> m_nacks;
     QHash<quint32, CachedPacket> m_cache;
+    std::deque<quint32> m_cacheOrder;      // 环形：按入缓存顺序淘汰
     qint64 m_cacheBytes = 0;
+    int m_idrQueued = 0;                   // 优先队列中待发的 IDR 分片数
     quint32 m_packetSeq = 0;
     quint32 m_bitrateKbps = 0;
     double m_tokens = 0;

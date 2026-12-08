@@ -36,12 +36,14 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QHostAddress>
 #include <QLoggingCategory>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QNetworkDatagram>
+#include <QRegularExpression>
 #include <QSet>
 #include <QSysInfo>
 #include <QTcpSocket>
@@ -536,9 +538,29 @@ void testCapture(bool skip) {
     }
 }
 
-// 读取 NV12 纹理 Y 平面，按网格采样求和（用于判断是否全黑）
+// 读取 NV12 Y 平面，按网格采样求和（用于判断是否全黑）
 static quint64 sampleLumaSum(const CapturedFrame& frame, int* sampledPixels) {
     if (sampledPixels) *sampledPixels = 0;
+    if (frame.cpuNv12) {
+        const int w = frame.width;
+        const int h = frame.height;
+        if (w <= 0 || h <= 0 || frame.nv12.size() < qsizetype(w) * h * 3 / 2) return 0;
+        const uchar* y = reinterpret_cast<const uchar*>(frame.nv12.constData());
+        const int cols = 16;
+        const int rows = 9;
+        quint64 sum = 0;
+        int count = 0;
+        for (int r = 0; r < rows; ++r) {
+            const int py = std::min(h - 1, int((r + 0.5) * h / rows));
+            for (int c = 0; c < cols; ++c) {
+                const int px = std::min(w - 1, int((c + 0.5) * w / cols));
+                sum += y[size_t(py) * size_t(w) + size_t(px)];
+                ++count;
+            }
+        }
+        if (sampledPixels) *sampledPixels = count;
+        return sum;
+    }
     if (!frame.texture || !frame.device) return 0;
     ID3D11DeviceContext* context = nullptr;
     frame.device->GetImmediateContext(&context);
@@ -642,26 +664,40 @@ void testGdiCapture(bool skip) {
     QMutex frameMutex;
     CapturedFrame captured;
     std::atomic<int> frames{0};
+    std::atomic<quint32> lastCaptureUs{0};
+    std::atomic<quint32> lastConvertUs{0};
+    QElapsedTimer elapsed;
     QObject::connect(&source, &GdiDisplaySource::stateChanged, &loop,
                      [&](SourceState s, const QString& reason) {
                          std::printf("         GDI 状态: %d %s\n", int(s),
                                      reason.toUtf8().constData());
                          if (s == SourceState::Lost) loop.quit();
                      });
+    QObject::connect(&source, &GdiDisplaySource::statsUpdated, &loop,
+                     [&](quint32 captureUs, quint32 convertUs) {
+                         lastCaptureUs = captureUs;
+                         lastConvertUs = convertUs;
+                     });
+    elapsed.start();
     source.setFrameCallback([&](const CapturedFrame& f) {
         {
             QMutexLocker lock(&frameMutex);
             captured = f;
         }
-        if (++frames >= 2) loop.quit();
+        ++frames;
+        // 保持 2.5s，让每 2s 一条的 lsc.cap 日志打印 capture/convert 耗时
+        if (frames.load() >= 2 && elapsed.elapsed() >= 2500) loop.quit();
     });
     QTimer timeout;
     timeout.setSingleShot(true);
     QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
     source.start();
-    timeout.start(5000);
+    timeout.start(6000);
     loop.exec();
     source.stop();
+
+    std::printf("         GDI 耗时: capture=%u ms convert=%u ms\n", lastCaptureUs.load() / 1000,
+                lastConvertUs.load() / 1000);
 
     CapturedFrame last;
     {
@@ -672,6 +708,13 @@ void testGdiCapture(bool skip) {
     check(last.width == 320 && last.height == 180,
           QStringLiteral("GDI NV12 输出尺寸 320x180（缩放生效）"),
           QStringLiteral("实际 %1x%2").arg(last.width).arg(last.height));
+    check(last.cpuNv12 && !last.texture &&
+              last.nv12.size() == qsizetype(320) * 180 * 3 / 2,
+          QStringLiteral("GDI 直出 CPU NV12（无 D3D 纹理，stride == width）"),
+          QStringLiteral("cpuNv12=%1 texture=%2 bytes=%3")
+              .arg(int(last.cpuNv12))
+              .arg(int(!last.texture))
+              .arg(last.nv12.size()));
 
     int sampled = 0;
     const quint64 sum = sampleLumaSum(last, &sampled);
@@ -788,17 +831,29 @@ void testEncoderPresets() {
 // ---------------------------------------------------------------- 关键帧策略
 // 黑屏根因回归：GOP 按帧数配置，静止画面 fps 降到 2 时 60 帧 GOP = 30s。
 // 策略只看墙钟：1s 到期强制 IDR + 会话开始后连发 3 个 IDR（间隔 100ms）。
+// 现行策略还带帧间隔护栏（KeyframePolicy::minFramesBetweenIdr）：
+// 两次 IDR 之间至少间隔 15 帧，打断"低帧率 → 每秒 IDR → 更低帧率"的恶性循环
+// （真机实测 keyframe 占 46%，编码耗时翻倍）。
 void testKeyframePolicy() {
-    std::printf("\n== 关键帧策略（时间驱动 IDR + 首帧三连） ==\n");
+    std::printf("\n== 关键帧策略（时间驱动 IDR + 首帧三连 + 帧间隔护栏） ==\n");
     KeyframePolicy p;  // 默认 1000ms / 3 帧 / 100ms
     check(p.intervalMs() == 1000, QStringLiteral("默认时间驱动间隔 1000ms"));
+    // 护栏：从未出过 IDR 时也要攒够 minFramesBetweenIdr 帧才允许时间驱动插 IDR
+    check(!p.timeDue(1000),
+          QStringLiteral("帧数不足（0/%1）时时间驱动不插 IDR").arg(KeyframePolicy::minFramesBetweenIdr));
+    for (int i = 0; i < KeyframePolicy::minFramesBetweenIdr; ++i) p.onFrame();
     check(p.timeDue(1000) && p.msSinceLastIdr(1000) < 0,
-          QStringLiteral("从未出过 IDR 时视为到期"));
+          QStringLiteral("帧数足够且从未出过 IDR 时视为到期"));
     p.onIdr(1000);
     check(p.idrCount() == 1, QStringLiteral("记录已发出的 IDR 计数"));
-    // 静止画面 fps=2（帧间隔 500ms）：1s 内不该再插 IDR，1s 后必须插入
+    // 静止画面 fps=2（帧间隔 500ms）：1s 内不该再插 IDR；1s 后到期，
+    // 但 IDR 后帧数不足时护栏仍拦截，攒够帧数才真正插入。
     check(!p.timeDue(1500), QStringLiteral("距上次 500ms 不强制 IDR（fps=2 场景）"));
-    check(p.timeDue(2000), QStringLiteral("距上次 1000ms 强制 IDR（与 fps 解耦）"));
+    check(!p.timeDue(2000), QStringLiteral("IDR 后帧数不足时 1s 到期仍被护栏拦截"));
+    for (int i = 0; i < KeyframePolicy::minFramesBetweenIdr; ++i) p.onFrame();
+    check(p.timeDue(2000), QStringLiteral("距上次 1000ms 且帧数足够：强制 IDR（与 fps 解耦）"));
+    // 30s 无 IDR（静止）也按时间到期（护栏同样以帧数为前提）
+    for (int i = 0; i < KeyframePolicy::minFramesBetweenIdr; ++i) p.onFrame();
     check(p.timeDue(31000), QStringLiteral("30s 无 IDR（静止）也按时间到期"));
 
     KeyframePolicy burst;
@@ -818,7 +873,10 @@ void testKeyframePolicy() {
 
     KeyframePolicy fast(300);
     fast.onIdr(0);
-    check(!fast.timeDue(299) && fast.timeDue(300), QStringLiteral("间隔可配（300ms）"));
+    check(!fast.timeDue(299),
+          QStringLiteral("间隔未到不插（300ms 配置，帧数也不足）"));
+    for (int i = 0; i < KeyframePolicy::minFramesBetweenIdr; ++i) fast.onFrame();
+    check(fast.timeDue(300), QStringLiteral("间隔可配（300ms，帧数足够时到期）"));
     check(fast.msSinceLastIdr(450) == 450, QStringLiteral("距上次 IDR 毫秒数可用于日志"));
 }
 
@@ -826,6 +884,10 @@ void testKeyframePolicy() {
 // 验证 EncoderWorker 的接线：requestKeyframeBurst → submit(frame, forceKeyframe=true)，
 // 以及时间驱动 IDR。GOP 故意拉到 900 帧（30s，模拟静止画面 fps 降到 2 的现场），
 // 1s 之后还能出现的关键帧只可能来自本逻辑。
+// 注意：现行策略带帧间隔护栏（KeyframePolicy::minFramesBetweenIdr = 15）——
+// 两次 IDR 之间至少要编码 15 帧才允许时间驱动再插 IDR（打断"低帧率 → 每秒 IDR →
+// 更低帧率"的恶性循环，真机实测 keyframe 占 46% → 护栏后 9-32%）。因此本用例
+// 在首帧三连 IDR 之后必须再喂 ≥15 帧 P 帧，时间驱动 IDR 才可能到期。
 void testEncoderKeyframeSchedule(bool skip) {
     std::printf("\n== 编码线程关键帧调度（端到端） ==\n");
     if (skip) {
@@ -913,20 +975,25 @@ void testEncoderKeyframeSchedule(bool skip) {
     frame.width = cfg.width;
     frame.height = cfg.height;
 
-    // 400ms 一帧（≈2.5fps，静止画面场景），共 8 帧 ≈ 2.8s
-    for (int i = 0; i < 8 && !openFailed; ++i) {
+    // 120ms 一帧（低帧率画面，低于编码器配置 fps），共 40 帧 ≈ 4.8s：
+    // 首帧三连 IDR 之后继续喂 P 帧，攒够 15 帧护栏后（约 2s 处）时间驱动 IDR 到期。
+    // 帧数留足余量：EncoderWorker 队列上限 3 帧，编码器启动延迟期会丢帧，
+    // 帧数不足时 framesSinceIdr 攒不到护栏值，时间驱动 IDR 不会触发。
+    const int kFrames = 40;
+    for (int i = 0; i < kFrames && !openFailed; ++i) {
         frame.frameId = quint64(i + 1);
-        frame.ptsUs = qint64(i) * 400000;
+        frame.ptsUs = qint64(i) * 120000;
         worker.enqueue(frame);
-        const qint64 waitUntil = QDateTime::currentMSecsSinceEpoch() + 400;
+        const qint64 waitUntil = QDateTime::currentMSecsSinceEpoch() + 120;
         while (QDateTime::currentMSecsSinceEpoch() < waitUntil) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
             QThread::msleep(2);
         }
     }
-    // 收尾：给编码器 800ms 把缓冲吐完
+    // 收尾：给编码器足够时间把缓冲吐完（实测 MF 硬件 MFT 输出延迟可达 ~1s，
+    // 排水窗必须覆盖最后一帧的输出延迟，否则时间驱动 IDR 会被误判丢失）
     {
-        const qint64 drainUntil = QDateTime::currentMSecsSinceEpoch() + 800;
+        const qint64 drainUntil = QDateTime::currentMSecsSinceEpoch() + 2500;
         while (QDateTime::currentMSecsSinceEpoch() < drainUntil) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
             QThread::msleep(2);
@@ -1116,7 +1183,7 @@ void testEncode(bool skip) {
         // texture 的引用已移交给 frame.texture（shared_ptr），此处不可再 Release
     }
 
-    // EncoderManager 自动选择（优先 FFmpeg 后端，失败回退 MF）
+    // EncoderManager 自动选择（硬件 MF → 软件 MF → FFmpeg 兜底）
     {
         auto autoEnc = manager.createEncoder(cfg, device, EncoderBackend::Auto);
         check(autoEnc != nullptr, QStringLiteral("EncoderManager 自动选择编码器"),
@@ -1129,6 +1196,118 @@ void testEncode(bool skip) {
             autoEnc->close();
         }
     }
+
+    // CPU NV12 内存输入（GDI 采集直出）：编码器直接消费内存 buffer（stride == width）
+    {
+        MfEncoder cpuEnc;
+        int cpuPackets = 0, cpuKeyframes = 0, cpuConfig = 0, cpuSubmitFails = 0;
+        cpuEnc.setOutput([&](const EncodedPacket& p) {
+            if (p.configPacket) {
+                ++cpuConfig;
+            } else {
+                ++cpuPackets;
+                if (p.keyframe) ++cpuKeyframes;
+            }
+        });
+        const bool cpuOpened = cpuEnc.open(cfg, device);
+        check(cpuOpened, QStringLiteral("打开 MF 编码器（CPU NV12 输入）"), cpuEnc.lastError());
+        if (cpuOpened) {
+            std::printf("        CPU NV12 输入后端: %s (%s) hardware=%d\n",
+                        cpuEnc.info().backend.toUtf8().constData(),
+                        cpuEnc.info().name.toUtf8().constData(),
+                        cpuEnc.info().hardware ? 1 : 0);
+            CapturedFrame cpuFrame;
+            cpuFrame.cpuNv12 = true;
+            cpuFrame.device = makeDevicePtr(device);
+            device->AddRef();
+            cpuFrame.width = cfg.width;
+            cpuFrame.height = cfg.height;
+            const qsizetype nv12Size = qsizetype(cfg.width) * cfg.height * 3 / 2;
+            QByteArray nv12(nv12Size, '\0');
+            for (int i = 0; i < 10; ++i) {
+                // 合成渐变 NV12（Y 随帧/位置变化，UV=128）：保证非黑帧且 stride==width
+                uchar* y = reinterpret_cast<uchar*>(nv12.data());
+                for (int r = 0; r < cfg.height; ++r) {
+                    for (int c = 0; c < cfg.width; ++c) {
+                        y[size_t(r) * cfg.width + c] =
+                            uchar((c + r + i * 16) & 0xFF);
+                    }
+                }
+                uchar* uv = y + size_t(cfg.width) * cfg.height;
+                std::memset(uv, 0x80, size_t(nv12Size) - size_t(cfg.width) * cfg.height);
+                cpuFrame.nv12 = nv12;
+                cpuFrame.frameId = quint64(i + 1);
+                cpuFrame.ptsUs = qint64(i) * 33333;
+                if (!cpuEnc.submit(cpuFrame, i == 0)) ++cpuSubmitFails;
+                cpuEnc.pump();
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            }
+            for (int i = 0; i < 8; ++i) {
+                cpuEnc.pump();
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            }
+            std::printf("        CPU NV12 submit 失败 %d 次，最后错误: %s\n", cpuSubmitFails,
+                        cpuEnc.lastError().toUtf8().constData());
+            check(cpuSubmitFails == 0,
+                  QStringLiteral("CPU NV12 提帧全部成功（失败 %1 次）").arg(cpuSubmitFails),
+                  cpuEnc.lastError());
+            check(cpuPackets > 0, QStringLiteral("CPU NV12 内存输入编码出包（%1 包，%2 关键帧）")
+                                      .arg(cpuPackets)
+                                      .arg(cpuKeyframes));
+            check(cpuConfig > 0, QStringLiteral("CPU NV12 输入输出 SPS/PPS 配置包"));
+            cpuEnc.close();
+        }
+    }
+#if LSC_WITH_FFMPEG
+    // FFmpeg CPU NV12 内存输入（GDI 采集直出）：软件路径零拷贝包装 → avcodec_send_frame
+    {
+        FfmpegEncoder ffEnc;
+        int ffPackets = 0, ffSubmitFails = 0;
+        ffEnc.setOutput([&](const EncodedPacket& p) {
+            if (!p.configPacket) ++ffPackets;
+        });
+        const bool ffOpened = ffEnc.open(cfg, device);
+        check(ffOpened, QStringLiteral("打开 FFmpeg 编码器（CPU NV12 输入）"), ffEnc.lastError());
+        if (ffOpened) {
+            std::printf("        FFmpeg CPU NV12 后端: %s (%s) hardware=%d\n",
+                        ffEnc.info().backend.toUtf8().constData(),
+                        ffEnc.info().name.toUtf8().constData(),
+                        ffEnc.info().hardware ? 1 : 0);
+            CapturedFrame ffFrame;
+            ffFrame.cpuNv12 = true;
+            ffFrame.device = makeDevicePtr(device);
+            device->AddRef();
+            ffFrame.width = cfg.width;
+            ffFrame.height = cfg.height;
+            const qsizetype nv12Size = qsizetype(cfg.width) * cfg.height * 3 / 2;
+            QByteArray nv12(nv12Size, '\0');
+            for (int i = 0; i < 5; ++i) {
+                uchar* y = reinterpret_cast<uchar*>(nv12.data());
+                for (int r = 0; r < cfg.height; ++r) {
+                    for (int c = 0; c < cfg.width; ++c) {
+                        y[size_t(r) * cfg.width + c] = uchar((c * 2 + i * 32) & 0xFF);
+                    }
+                }
+                uchar* uv = y + size_t(cfg.width) * cfg.height;
+                std::memset(uv, 0x80, size_t(nv12Size) - size_t(cfg.width) * cfg.height);
+                ffFrame.nv12 = nv12;
+                ffFrame.frameId = quint64(i + 1);
+                ffFrame.ptsUs = qint64(i) * 33333;
+                if (!ffEnc.submit(ffFrame, i == 0)) ++ffSubmitFails;
+                ffEnc.pump();
+            }
+            std::printf("        FFmpeg CPU NV12 submit 失败 %d 次，最后错误: %s\n",
+                        ffSubmitFails, ffEnc.lastError().toUtf8().constData());
+            check(ffSubmitFails == 0 && ffPackets > 0,
+                  QStringLiteral("FFmpeg CPU NV12 内存输入编码出包（%1 包，submit 失败 %2 次）")
+                      .arg(ffPackets)
+                      .arg(ffSubmitFails),
+                  ffEnc.lastError());
+            ffEnc.close();
+        }
+    }
+#endif
+
     if (packets == 0) ++g_environmentUnavailable;
 
     device->Release();
@@ -1792,6 +1971,197 @@ void testStreamSender() {
           QStringLiteral("%1/%2").arg(assembled.size()).arg(payload.size()));
 }
 
+// ---------------------------------------------------------------- NACK 重传 / IDR 插队 / lsc.tx 统计
+// 现场证据：电视端 "帧缺片超时 missing=12~26" + KEYFRAME_REQ 风暴。
+// 服务端必须：按 NACK 位图重发分片（置 RETRANSMIT）、关键帧分片插队、
+// 每 2s 的 lsc.tx 行带 retrans/nackReq/dropOld/queueMs 便于定位。
+namespace {
+QMutex g_txLogMutex;
+QStringList g_txLogLines;
+
+void captureSenderLog(QtMsgType type, const QMessageLogContext&, const QString& msg) {
+    if (msg.startsWith(QStringLiteral("lsc.tx:"))) {
+        QMutexLocker lock(&g_txLogMutex);
+        g_txLogLines.append(msg);
+    }
+    // 保留可见性（其余日志照常输出到 stderr）
+    std::fprintf(stderr, "%s\n", msg.toUtf8().constData());
+}
+}  // namespace
+
+void testStreamSenderNack() {
+    std::printf("\n== NACK 重传 / IDR 插队 / lsc.tx 统计 ==\n");
+    QUdpSocket receiver;
+    if (!receiver.bind(QHostAddress::LocalHost, 0)) {
+        check(false, QStringLiteral("绑定本地 UDP 接收端口"));
+        return;
+    }
+    // 插队测试会一次灌 100+ 片，接收缓冲要够大，避免环回丢包干扰顺序判断
+    receiver.setSocketOption(QAbstractSocket::ReceiveBufferSizeSocketOption, 4 * 1024 * 1024);
+
+    const crypto::SessionKeyMaterial keys =
+        crypto::SessionKeyMaterial::derive(crypto::randomBytes(32), crypto::randomBytes(16),
+                                           crypto::randomBytes(16));
+
+    StreamSender::Config cfg;
+    cfg.address = QHostAddress(QHostAddress::LocalHost);
+    cfg.port = receiver.localPort();
+    cfg.sessionTag = 0x55667788;
+    cfg.keys = keys;
+    // 4Mbps = 500KB/s（×1.05）：让队列有真实积压，才能验证 IDR 插队
+    cfg.bitrateKbps = 4000;
+    cfg.payloadType = proto::PayloadType::H264;
+    cfg.encrypt = true;
+
+    {
+        QMutexLocker lock(&g_txLogMutex);
+        g_txLogLines.clear();
+    }
+    QElapsedTimer testClock;
+    testClock.start();
+    QtMessageHandler previous = qInstallMessageHandler(captureSenderLog);
+
+    StreamSender sender(cfg);
+    sender.start();
+
+    struct Seen {
+        quint32 frameId = 0;
+        quint16 frag = 0;
+        quint8 flags = 0;
+        QByteArray plain;
+    };
+    QVector<Seen> seen;
+    auto pump = [&](int budgetMs) {
+        QElapsedTimer t;
+        t.start();
+        while (t.elapsed() < budgetMs) {
+            if (!receiver.waitForReadyRead(5)) continue;
+            while (receiver.hasPendingDatagrams()) {
+                QByteArray d;
+                d.resize(int(receiver.pendingDatagramSize()));
+                receiver.readDatagram(d.data(), d.size());
+                if (d.size() < proto::kMediaHeaderSize) continue;
+                proto::MediaHeader h;
+                if (!proto::MediaHeader::parse(d.left(proto::kMediaHeaderSize), &h)) continue;
+                QByteArray plain;
+                if ((h.flags & proto::kFlagEncryptedMedia) != 0) {
+                    crypto::AesGcm aead(keys.videoKey);
+                    const QByteArray nonce = crypto::makeNonce(keys.videoSalt, h.packetSeq);
+                    if (!aead.open(nonce, h.encode(), d.mid(proto::kMediaHeaderSize), &plain)) {
+                        continue;
+                    }
+                } else {
+                    plain = d.mid(proto::kMediaHeaderSize);
+                }
+                seen.push_back(Seen{h.frameId, h.fragIndex, h.flags, plain});
+            }
+        }
+    };
+
+    // --- 1) NACK：位图 bit i=1 → 第 i 片缺失（TV 端 MediaCodec.buildNackBitmap 同约定） ---
+    const QByteArray nackPayload = crypto::randomBytes(3 * proto::kMediaPayloadMax);
+    EncodedPacket key;
+    key.data = nackPayload;
+    key.keyframe = true;
+    key.frameId = 42;
+    sender.enqueue(key);
+
+    pump(600);
+    int firstFrags = 0;
+    for (const Seen& s : seen) {
+        if (s.frameId == 42 && (s.flags & proto::kFlagRetransmit) == 0) ++firstFrags;
+    }
+    check(firstFrags == 3, QStringLiteral("IDR 首发 3 片全部到达"), QString::number(firstFrags));
+
+    QByteArray bitmap(1, char(0));
+    bitmap[0] = char(quint8(1u << 1));  // 缺第 1 片
+    sender.onNack(42, bitmap);
+
+    seen.clear();
+    pump(500);
+    bool sawRetransmit = false;
+    bool retransmitPayloadOk = false;
+    for (const Seen& s : seen) {
+        if (s.frameId != 42 || (s.flags & proto::kFlagRetransmit) == 0) continue;
+        sawRetransmit = true;
+        const QByteArray expect = nackPayload.mid(proto::kMediaPayloadMax, proto::kMediaPayloadMax);
+        if (s.frag == 1 && s.plain == expect) retransmitPayloadOk = true;
+    }
+    check(sawRetransmit, QStringLiteral("NACK 后重发缺失分片（置 RETRANSMIT）"));
+    check(retransmitPayloadOk, QStringLiteral("重传分片内容与原始分片一致（同 packetSeq 重封）"));
+
+    const StreamSender::Stats nackStats = sender.stats();
+    check(nackStats.nackRequests == 1 && nackStats.retransmits == 1,
+          QStringLiteral("stats：nackReq=1 retrans=1"),
+          QStringLiteral("nackReq=%1 retrans=%2 missed=%3")
+              .arg(nackStats.nackRequests)
+              .arg(nackStats.retransmits)
+              .arg(nackStats.nackMissed));
+
+    // 重复同一帧的 NACK（电视端 100ms×3 重发）：缓存里已经没有的请求只计数不重发
+    sender.onNack(99, QByteArray(1, char(1)));
+    pump(100);
+    check(sender.stats().nackMissed >= 1, QStringLiteral("缓存未命中单独计数（nackMissed）"),
+          QString::number(sender.stats().nackMissed));
+
+    // --- 2) IDR 插队：100 片 P 帧先发，60ms 后插入 IDR ---
+    EncodedPacket p;
+    p.data = crypto::randomBytes(100 * proto::kMediaPayloadMax);
+    p.keyframe = false;
+    p.frameId = 43;
+    sender.enqueue(p);
+    QThread::msleep(60);
+    EncodedPacket idr;
+    idr.data = crypto::randomBytes(3 * proto::kMediaPayloadMax);
+    idr.keyframe = true;
+    idr.frameId = 44;
+    sender.enqueue(idr);
+
+    seen.clear();
+    pump(1200);
+    int firstIdr = -1;
+    int lastP = -1;
+    int pCount = 0;
+    for (int i = 0; i < seen.size(); ++i) {
+        if (seen[i].frameId == 44 && firstIdr < 0) firstIdr = i;
+        if (seen[i].frameId == 43) {
+            lastP = i;
+            ++pCount;
+        }
+    }
+    check(firstIdr > 0 && lastP > firstIdr,
+          QStringLiteral("IDR 分片插队（P 帧尾部排在 IDR 之后）"),
+          QStringLiteral("firstIdr=%1 lastP=%2 pCount=%3 seen=%4")
+              .arg(firstIdr)
+              .arg(lastP)
+              .arg(pCount)
+              .arg(seen.size()));
+
+    // --- 3) lsc.tx：每 2s 一行，字段齐全 ---
+    const qint64 remaining = 2400 - testClock.elapsed();
+    if (remaining > 0) QThread::msleep(ulong(remaining));
+    QString txLine;
+    {
+        QMutexLocker lock(&g_txLogMutex);
+        for (const QString& line : g_txLogLines) {
+            if (line.contains(QStringLiteral("lsc.tx:"))) txLine = line;
+        }
+    }
+    sender.stopSending();
+    qInstallMessageHandler(previous);
+
+    check(!txLine.isEmpty(), QStringLiteral("2s 周期输出 lsc.tx 行"));
+    const QRegularExpressionMatch m =
+        QRegularExpression(QStringLiteral("retrans=(\\d+) nackReq=(\\d+) dropOld=(\\d+) queueMs=(\\d+)"))
+            .match(txLine);
+    check(m.hasMatch(), QStringLiteral("lsc.tx 含 retrans/nackReq/dropOld/queueMs 字段"), txLine);
+    if (m.hasMatch()) {
+        check(m.captured(1).toUInt() >= 1 && m.captured(2).toUInt() >= 1,
+              QStringLiteral("lsc.tx 计数反映真实重传/NACK"),
+              QStringLiteral("retrans=%1 nackReq=%2").arg(m.captured(1)).arg(m.captured(2)));
+    }
+}
+
 // ---------------------------------------------------------------- 反馈通道 KEYFRAME_REQ
 // 现场证据：TV 端 FeedbackSender 有 KEYFRAME_REQ（UDP 47824，100ms×3 + TCP 回退），
 // 服务端必须回一个 IDR，否则丢一次 IDR 就要黑屏到下一个 GOP。
@@ -2195,6 +2565,7 @@ int main(int argc, char* argv[]) {
     testEncode(skipEncode);
     testDiscovery();
     testStreamSender();
+    testStreamSenderNack();
     testFeedbackKeyframe();
     if (!skipControl) testControlLoopback();
     if (!skipControl) testControlPairDuringConsent();
