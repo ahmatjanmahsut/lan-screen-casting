@@ -304,12 +304,17 @@ class SessionController(
     /** 画质变更（STREAMING 状态下发 STREAM_CONFIG） */
     fun setQuality(config: StreamConfig) {
         currentConfig = config
-        try { client?.sendStreamConfig(config) } catch (e: Exception) { Log.w(TAG, "发送 STREAM_CONFIG 失败", e) }
+        // sendStreamConfig 内部是阻塞 socket 写，必须在 IO 线程（调用方在 UI 线程）
+        scope.launch {
+            try { client?.sendStreamConfig(config) } catch (e: Exception) { Log.w(TAG, "发送 STREAM_CONFIG 失败", e) }
+        }
     }
 
     /** 关键帧请求 TCP 回退（UDP 反馈 100ms 无响应时调用） */
     fun requestKeyframeTcp(reason: Int) {
-        try { client?.sendKeyframeReq(reason) } catch (e: Exception) { Log.w(TAG, "TCP 关键帧请求失败", e) }
+        scope.launch {
+            try { client?.sendKeyframeReq(reason) } catch (e: Exception) { Log.w(TAG, "TCP 关键帧请求失败", e) }
+        }
     }
 
     /** 统计上报（STATS_REPORT，500ms 周期）；仅在已认证后发送，避免密钥未就绪抛异常 */
@@ -317,10 +322,14 @@ class SessionController(
                     decodeAvg: Int, decodeMax: Int, fps: Int, jitterMs: Int, rttMs: Int, bufferMs: Int) {
         val st = _state.value
         if (st != SessionState.STREAMING && st != SessionState.DEGRADED) return
-        try {
-            client?.sendStatsReport(intervalMs, recv, lost, recovered, decodeAvg, decodeMax, fps, jitterMs, rttMs, bufferMs)
-        } catch (e: Exception) {
-            Log.w(TAG, "STATS_REPORT 发送失败", e)
+        // 真机实测：UI 定时器在主线程调用本方法，sendStatsReport 的阻塞 socket 写会抛
+        // NetworkOnMainThreadException（每 500ms 刷一条警告）。必须切到 IO 线程。
+        scope.launch {
+            try {
+                client?.sendStatsReport(intervalMs, recv, lost, recovered, decodeAvg, decodeMax, fps, jitterMs, rttMs, bufferMs)
+            } catch (e: Exception) {
+                Log.w(TAG, "STATS_REPORT 发送失败", e)
+            }
         }
     }
 
