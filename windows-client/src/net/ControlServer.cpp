@@ -31,8 +31,9 @@ QByteArray computeProof(const QByteArray& psk, const char* prefix, const QByteAr
     QByteArray input(prefix);
     if (!transcript.isEmpty()) input.append(transcript);
     input.append(char(type));
-    input.append(char((bodyWithoutProof.size() >> 8) & 0xFF));
+    // 规范 §6.6：u16 长度必须是小端（与客户端/HMAC 向量一致）
     input.append(char(bodyWithoutProof.size() & 0xFF));
+    input.append(char((bodyWithoutProof.size() >> 8) & 0xFF));
     input.append(bodyWithoutProof);
     return crypto::hmacSha256(psk, input);
 }
@@ -525,6 +526,8 @@ bool ControlSession::handlePairConfirm(const QByteArray& body) {
     const QByteArray expected =
         computeProof(m_psk, "LSPAIR1/client", m_transcript, 0x03, bodyWithoutProof);
     if (proof.size() != 32 || !crypto::constantTimeEquals(proof, expected)) {
+        qCWarning(lcControl) << "PAIR_CONFIRM proof 不匹配 body=" << bodyWithoutProof.size()
+                             << "proofLen=" << proof.size();
         m_server->noteAuthFailure(peerAddress().toString());
         sendError(proto::ErrAuthFailed, QStringLiteral("配对校验收不到有效证明"));
         closeSession(proto::ErrAuthFailed, QStringLiteral("配对失败"));

@@ -79,6 +79,28 @@ class MainActivity : AppCompatActivity() {
         settings = SettingsStore(this)
         discovery = DiscoveryRepository(applicationContext, pinStore)
 
+        // 调试直达（仅 debug 构建）：模拟器 NAT 下发现层只能拿到 10.0.2.2（会撞上宿主机其它
+        // 监听 47821 的进程），用该入口指定宿主机 LAN IP 直达配对页，验证真实握手链路。
+        // adb shell am start -n com.lanscreen.tv/.ui.MainActivity --es debug_host 192.168.100.104
+        // release 包 debuggable=false，此入口不生效。
+        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (debuggable) {
+            val dbgHost = intent.getStringExtra("debug_host")
+            if (!dbgHost.isNullOrBlank()) {
+                val dev = DeviceInfo(
+                    id = "manual-$dbgHost",
+                    name = intent.getStringExtra("debug_name") ?: "手动设备 $dbgHost",
+                    host = dbgHost,
+                    controlPort = intent.getIntExtra("debug_port", Protocol.PORT_CONTROL),
+                    needConsent = true,
+                    viaNsd = false,
+                    lastSeenMs = System.currentTimeMillis(),
+                )
+                openDevice(dev)
+                return
+            }
+        }
+
         deviceList = findViewById(R.id.device_list)
         statusText = findViewById(R.id.status_text)
         btnScan = findViewById(R.id.btn_scan)

@@ -22,7 +22,8 @@ void secureZero(QByteArray& b) {
     if (!b.isEmpty()) SecureZeroMemory(b.data(), size_t(b.size()));
 }
 
-// BCrypt 的 P-256 坐标是小端 32B；协议使用大端。
+// BCrypt 的 P-256 坐标是**大端** 32B；协议 65B 非压缩点也是大端 —— 直接拷贝，不能翻转。
+// （仅 BCRYPT_KDF_RAW_SECRET 返回的共享 x 坐标是小端，deriveShared 里另行翻转。）
 QByteArray reverse32(const QByteArray& in) {
     QByteArray out = in;
     std::reverse(out.begin(), out.end());
@@ -241,8 +242,9 @@ QByteArray eccBlobToUncompressed(const QByteArray& blob, quint32 /*magic*/) {
     if (cbKey != kEccKeyBytes || blob.size() < int(8 + 2 * cbKey)) return {};
     QByteArray out;
     out.append(char(0x04));
-    out.append(reverse32(blob.mid(8, cbKey)));
-    out.append(reverse32(blob.mid(8 + cbKey, cbKey)));
+    // CNG 坐标与协议同为 big-endian：直接搬运（不可 reverse，否则导入/导出点会失效）
+    out.append(blob.mid(8, cbKey));
+    out.append(blob.mid(8 + cbKey, cbKey));
     return out;
 }
 
@@ -257,8 +259,9 @@ QByteArray uncompressedToEccBlob(const QByteArray& pub65, quint32 magic) {
     blob[5] = 0;
     blob[6] = 0;
     blob[7] = 0;
-    blob.append(reverse32(pub65.mid(1, 32)));
-    blob.append(reverse32(pub65.mid(33, 32)));
+    // 协议 65B 点是大端，CNG ECCKEY_BLOB 也是大端：直接拷贝
+    blob.append(pub65.mid(1, 32));
+    blob.append(pub65.mid(33, 32));
     return blob;
 }
 }  // namespace
@@ -431,13 +434,17 @@ QByteArray EcdsaKey::privateBlob() const {
     return blob;
 }
 
-QByteArray EcdsaKey::sign(const QByteArray& digest32) const {
-    if (!m_impl || !m_impl->privateKey || digest32.size() != 32) return {};
+QByteArray EcdsaKey::sign(const QByteArray& message) const {
+    if (!m_impl || !m_impl->privateKey || message.isEmpty()) return {};
+    // 规范 §6.2：identity_sig = ECDSA-P256-SHA256(priv, transcript)
+    // CNG 的 BCryptSignHash 接收的是**摘要**，因此先对消息做 SHA-256。
+    // （JCA 的 SHA256withECDSA 也按消息语义，两端才能互验。）
+    const QByteArray digest = sha256(message);
     QByteArray sig(64, Qt::Uninitialized);
     ULONG len = 0;
     if (!bcryptOk(BCryptSignHash(m_impl->key, nullptr,
-                                 reinterpret_cast<PUCHAR>(const_cast<char*>(digest32.constData())),
-                                 ULONG(digest32.size()), reinterpret_cast<PUCHAR>(sig.data()),
+                                 reinterpret_cast<PUCHAR>(const_cast<char*>(digest.constData())),
+                                 ULONG(digest.size()), reinterpret_cast<PUCHAR>(sig.data()),
                                  ULONG(sig.size()), &len, 0))) {
         return {};
     }
@@ -445,13 +452,14 @@ QByteArray EcdsaKey::sign(const QByteArray& digest32) const {
     return sig;
 }
 
-bool EcdsaKey::verify(const QByteArray& pub65, const QByteArray& digest32, const QByteArray& sig64) {
-    if (digest32.size() != 32 || sig64.size() < 64) return false;
+bool EcdsaKey::verify(const QByteArray& pub65, const QByteArray& message, const QByteArray& sig64) {
+    if (message.isEmpty() || sig64.size() < 64) return false;
     EcdsaKey key = fromPublicKey(pub65);
     if (!key.m_impl) return false;
+    const QByteArray digest = sha256(message);
     const NTSTATUS st = BCryptVerifySignature(
         key.m_impl->key, nullptr,
-        reinterpret_cast<PUCHAR>(const_cast<char*>(digest32.constData())), ULONG(digest32.size()),
+        reinterpret_cast<PUCHAR>(const_cast<char*>(digest.constData())), ULONG(digest.size()),
         reinterpret_cast<PUCHAR>(const_cast<char*>(sig64.constData())), ULONG(sig64.size()), 0);
     return bcryptOk(st);
 }

@@ -75,8 +75,8 @@ public:
     bool hasPrivate() const;
     QByteArray publicKey() const;      // 65B
     QByteArray privateBlob() const;    // 供 DPAPI 加密后持久化
-    QByteArray sign(const QByteArray& digest32) const;          // 64B r||s（大端）
-    static bool verify(const QByteArray& pub65, const QByteArray& digest32,
+    QByteArray sign(const QByteArray& message) const;          // ECDSA-P256-SHA256，输出 64B r||s（大端）
+    static bool verify(const QByteArray& pub65, const QByteArray& message,
                        const QByteArray& sig64);
 
 private:

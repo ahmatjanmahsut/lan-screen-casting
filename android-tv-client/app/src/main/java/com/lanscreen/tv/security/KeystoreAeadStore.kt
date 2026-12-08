@@ -145,7 +145,6 @@ class KeystoreAeadStore(context: Context) {
                 Log.w(TAG, "encryptToFile: 当前为进程内临时主密钥 → 跳过写盘（仅内存保存）")
                 return
             }
-            val nonce = newNonce()
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             // ★ AndroidKeyStore 主密钥以 setRandomizedEncryptionRequired(true) 生成时，
             //   禁止调用方自带 IV（会抛 InvalidAlgorithmParameterException: Caller-provided IV not permitted）。

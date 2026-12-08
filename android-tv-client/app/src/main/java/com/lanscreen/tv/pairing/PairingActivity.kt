@@ -180,6 +180,7 @@ class PairingActivity : AppCompatActivity() {
                 finish()
             }
             is com.lanscreen.tv.control.ControlEvent.Error -> {
+                Log.e(TAG, "配对失败事件 code=0x${Integer.toHexString(ev.code)}: ${ev.text}")
                 status.text = when (ev.code) {
                     Protocol.ERR_CONSENT_DENIED -> getString(R.string.pairing_denied)
                     Protocol.ERR_IDENTITY_MISMATCH -> getString(R.string.pairing_identity_mismatch)
@@ -189,6 +190,7 @@ class PairingActivity : AppCompatActivity() {
                 pill.setState(PillView.State.FAILED, getString(R.string.pill_failed))
             }
             is com.lanscreen.tv.control.ControlEvent.Disconnected -> {
+                Log.w(TAG, "配对连接断开（Disconnected）")
                 status.text = getString(R.string.pairing_pc_unreachable)
                 pill.setState(PillView.State.FAILED, getString(R.string.pill_failed))
             }
