@@ -1,31 +1,31 @@
-# LanScreen 局域网投屏 · 交接文档
+﻿# LanScreen 局域网投屏 · 交接文档
 
-> 最后更新：2026-12-08 16:xx（工作流运行中的快照）
+> 最后更新：2026-12-09（投屏闭环打通 + 视频链路优化后）
 > 目标：局域网内 Android TV / 手机 / 平板成为 Windows 笔记本的附属屏，功能对标并超越网易 UU 远程桌面。
 
 ---
 
-## 1. 当前状态（一句话）
+## 1. 当前状态
 
-**两端都能编译运行、UI 已改版为 Apple 风格、电视能装能开，但"配对 → 投屏"闭环尚未打通。**
-卡点已定位到 Android 端身份密钥初始化（详见 §6）。
+**投屏闭环已打通**（TCL 75QI0G 真机出桌面），视频链路按 crossdesk/minirtc 思路优化完毕；
+当前唯一瓶颈是电视端 WiFi 丢包（约 50% UDP 包），导致电视解码只有 ~8fps。
 
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
-| Windows 客户端构建 | ✅ | CMake + MSVC Release，`lsc_selftest.exe` 105 项通过 / 0 失败 / 2 环境跳过 |
-| Windows 服务端运行 | ✅ | 监听 `0.0.0.0:47821`，mDNS `_lanscreen._tcp` 已广播，UDP 47820/47822/47823/47824 |
-| Android APK 构建 | ✅ | `gradlew assembleDebug`（必须 JDK 21） |
-| 手机端运行 | ✅ | 启动、扫描、UI 正常 |
-| 电视端安装 | ✅ | TCL 只能用当贝市场装，见 `docs/tv-install-guide.md` |
-| 电视端运行 | ✅ | Apple 风格 UI 正常显示 |
-| 发现（mDNS） | ✅ | 电视能列出 PC 设备（`PC-333061 / 192.168.100.104`） |
-| TCP 连接 | ✅ | 服务端日志出现 `接受控制连接 "192.168.100.178"` |
-| **配对握手** | ❌ | 服务端**无** `HELLO 接受`；电视端 `ControlClient` 无任何日志 → HELLO 未发出 |
-| 视频首帧 | ❌ | 依赖配对，未到达 |
-| 音频 | ❌ | 只收包不解码（无 `AudioTrack`），TV 设置页标着 Phase 2 |
-| 4K | ❌ | `EncoderManager.cpp:150-151` 容量探测写死 1920×1080@60 |
-| ABR 自适应码率 | ❌ | 只有 CBR/VBR 固定参数 |
-| 原生扩展桌面 | ⚠️ | `IVirtualDisplayProvider` 抽象默认返回"不可用"，当前是镜像/裁剪映射 |
+| Windows 构建 | OK | CMake + MSVC Release，`lsc_selftest.exe` 187 项 / 0 失败 |
+| Windows 服务端 | OK | `0.0.0.0:47821` + mDNS + UDP 47820/47822/47823/47824 |
+| Android APK | OK | v1.0.8 / versionCode 9（JDK 21） |
+| 电视端安装 | OK | TCL 只能用当贝市场，见 `docs/tv-install-guide.md` |
+| 配对握手 | OK | TOFU + SAS + ECDH(P-256) + AES-256-GCM；已信任设备自动认证 |
+| 视频首帧 | OK | `配置帧 payloadType=1 -> codec=H264`；`解码器就绪 OMX.MS.AVC.Decoder`；截图亮度 68% |
+| 编码性能 | OK | 1080p30：31fps / CPU 0.91 核 / 后端 MF/HW；720p30：37.5fps / 0.34 核 |
+| 关键帧策略 | OK | 时间驱动 1s + 最小帧间隔 15 帧；请求驱动最小间隔 5 帧；实测占比 6.6% |
+| 传输 | OK | 令牌桶步进发送 + NACK 重传缓存 + IDR 插队 |
+| 电视端帧率 | 受限 | ~8fps（WiFi 丢包 ~50%，与编码无关） |
+| 音频 | TODO | 无 AudioTrack，TV 设置页标 Phase 2 |
+| 4K / ABR | TODO | 容量探测默认 1080p；无自适应码率 |
+| 原生扩展桌面 | TODO | `IVirtualDisplayProvider` 默认不可用，当前镜像/裁剪 |
+
 
 ---
 
