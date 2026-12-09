@@ -11,6 +11,7 @@
 #include "capture/FramePipeline.h"
 #include "capture/GdiDisplaySource.h"
 #include "core/LayoutModel.h"
+#include "core/WindowsVirtualDisplayProvider.h"
 #include "encode/AnnexB.h"
 #include "encode/EncoderManager.h"
 #include "encode/EncoderWorker.h"
@@ -2554,6 +2555,64 @@ static void probeMf() {
     }
 }
 
+// ---------------------------------------------------------------- 虚拟显示（扩展屏）
+// 覆盖"TV 当第二显示器"的接入层：识别虚拟屏、模式挑选、本机驱动状态。
+void testVirtualDisplay() {
+    std::printf("\n== 虚拟显示驱动（扩展屏） ==\n");
+
+    // 1) 识别规则：按适配器名判断，不能把物理屏误认成虚拟屏
+    MonitorInfo amd;
+    amd.id = 1;
+    amd.deviceName = QStringLiteral("\\\\.\\DISPLAY1");
+    amd.adapterName = QStringLiteral("AMD Radeon RX 580 2048SP");
+    MonitorInfo vdd;
+    vdd.id = 7;
+    vdd.deviceName = QStringLiteral("\\\\.\\DISPLAY2");
+    vdd.adapterName = QStringLiteral("Virtual Display Driver");
+    QVector<MonitorInfo> both;
+    both << amd << vdd;
+    MonitorInfo found;
+    check(WindowsVirtualDisplayProvider::findVirtualMonitor(both, &found) && found.id == 7,
+          QStringLiteral("在显示器列表里识别出虚拟屏"));
+    QVector<MonitorInfo> physicalOnly;
+    physicalOnly << amd;
+    check(!WindowsVirtualDisplayProvider::findVirtualMonitor(physicalOnly, nullptr),
+          QStringLiteral("只有物理屏时不误报虚拟屏"));
+
+    // 2) 选档：设备不存在必须安全失败（不能崩、不能乱切）
+    QSize chosen;
+    int hz = 0;
+    check(!WindowsVirtualDisplayProvider::pickClosestMode(QStringLiteral("\\\\.\\DISPLAY_NOPE"),
+                                                          QSize(1920, 1080), &chosen, &hz),
+          QStringLiteral("不存在的显示器返回“无可用模式”"));
+
+    // 3) 本机装了驱动时做实例级检查（环境相关，不作为失败条件）
+    WindowsVirtualDisplayProvider provider;
+    if (!provider.isAvailable()) {
+        std::printf("         （本机未安装虚拟显示驱动，跳过实例检查）\n");
+        return;
+    }
+    std::printf("         虚拟显示驱动可用，配置目录: %s\n",
+                provider.configDir().toUtf8().constData());
+    MonitorInfo real;
+    if (!WindowsVirtualDisplayProvider::findVirtualMonitor(CaptureEngine::enumerateMonitors(),
+                                                           &real)) {
+        std::printf("         （驱动已装但当前没有虚拟屏实例）\n");
+        return;
+    }
+    QSize nearest;
+    int nearestHz = 0;
+    const bool haveModes = WindowsVirtualDisplayProvider::pickClosestMode(
+        real.deviceName, QSize(1920, 1080), &nearest, &nearestHz);
+    std::printf("         虚拟屏 %s：最近档位 %dx%d@%dHz\n", real.deviceName.toUtf8().constData(),
+                nearest.width(), nearest.height(), nearestHz);
+    check(haveModes, QStringLiteral("虚拟屏可查询分辨率档位"));
+    // IddCx 虚拟屏在 DXGI 里挂在渲染适配器（AMD）下，适配器名不含 "Virtual" 是正常的；
+    // 这里只校验设备名可用（识别逻辑靠 QueryDisplayConfig 的目标名/EDID，见 Provider）。
+    check(!real.deviceName.isEmpty(), QStringLiteral("虚拟屏设备名非空"));
+}
+
+// ---------------------------------------------------------------- main
 int main(int argc, char* argv[]) {
     setvbuf(stdout, nullptr, _IONBF, 0);  // 便于崩溃时保留输出
     QCoreApplication app(argc, argv);
@@ -2580,6 +2639,7 @@ int main(int argc, char* argv[]) {
     testCapture(skipCapture);
     testGdiCapture(skipCapture);
     testCaptureFallback(skipCapture);
+    testVirtualDisplay();
 #if LSC_WITH_FFMPEG
     testEncoderPresets();
 #endif

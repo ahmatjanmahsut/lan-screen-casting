@@ -152,6 +152,8 @@ private:
     bool m_inputPaused = false;
     // 设备 id → 拒绝冷却截止时间（ms）。避免客户端自动重连造成确认框风暴。
     QHash<QString, qint64> m_deniedConsentUntil;
+    // 设备 id → 授权有效截止时间（ms）。同设备短时间内的第二条会话复用授权。
+    QHash<QString, qint64> m_allowConsentUntil;
     bool m_extendMode = false;   // 扩展屏模式（需 IddCx 虚拟显示驱动）
     bool m_initialized = false;
 };

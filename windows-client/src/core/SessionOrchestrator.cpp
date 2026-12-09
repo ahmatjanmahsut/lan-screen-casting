@@ -336,6 +336,18 @@ ConsentDecision SessionOrchestrator::requestConsent(const DeviceInfo& device,
             qCDebug(lcOrchestrator) << "确认冷却中，静默拒绝设备" << device.name;
             return ConsentDecision{};
         }
+        // 授权缓存：TV 的配对页会新建一条控制会话，PC 上可能同时存在两条（一条被顶掉）。
+        // 人工授权只覆盖了其中一条，另一条会永远停在 ConsentPending。
+        // 短时间内同设备的后续请求直接复用"允许"，配对才能在同一轮里走完。
+        const auto cached = m_allowConsentUntil.find(device.id);
+        if (cached != m_allowConsentUntil.end() && cached.value() > now) {
+            qCInfo(lcOrchestrator) << "复用刚完成的授权（120s 内同设备）" << device.name;
+            ConsentDecision reuse;
+            reuse.allow = true;
+            reuse.always = true;
+            reuse.allowInput = true;
+            return reuse;
+        }
     }
 
     ConsentDecision decision = m_consentGate->request(device, pcFingerprint, sixDigitCode,
@@ -344,6 +356,7 @@ ConsentDecision SessionOrchestrator::requestConsent(const DeviceInfo& device,
         m_deniedConsentUntil.insert(device.id, now + 10 * 60 * 1000);
     } else if (decision.allow && !device.id.isEmpty()) {
         m_deniedConsentUntil.remove(device.id);
+        m_allowConsentUntil.insert(device.id, now + 120 * 1000);
     }
     return decision;
 }

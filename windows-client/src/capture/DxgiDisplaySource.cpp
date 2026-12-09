@@ -461,11 +461,15 @@ void DxgiWorker::run() {
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             ++statTimeouts;
             ++totalTimeouts;
-            // 关键：某些会话（RDP/虚拟显示适配器/无头）DuplicateOutput 能创建成功但几乎
-            // 不交付帧，LastPresentTime 也不前进，"桌面在更新"判定永远为假 → 饿死在 DXGI。
-            // 判据：运行 3 秒后，累计超时 > 300 次且累计帧 < 10（约 <3fps）→ 判定空转，回退 GDI。
+            // 关键：RDP/无头会话里 DuplicateOutput 能创建成功但几乎不交付帧，
+            // LastPresentTime 也不前进，"桌面在更新"判定永远为假 → 饿死在 DXGI。
+            // 判据：运行 3 秒后累计超时很多且帧数 < 10 → 判定空转，回退 GDI。
+            //
+            // 只在远程会话启用：**静态的第二块屏**（IddCx 虚拟屏当前没有窗口/动画）
+            // 本来就没有新帧，本地会话下无帧是合法状态，误判会让扩展屏永远走 GDI。
             const qint64 lifeUs = nowUs() - workerStartUs;
-            if (lifeUs > 3000000 && totalFrames < 10) {
+            const bool remoteSession = GetSystemMetrics(SM_REMOTESESSION) != 0;
+            if (remoteSession && lifeUs > 3000000 && totalFrames < 10) {
                 const QString reason =
                     QStringLiteral("DXGI 空转（%1s 内超时 %2 次、仅 %3 帧），回退 GDI")
                         .arg(lifeUs / 1000000).arg(totalTimeouts).arg(totalFrames);
