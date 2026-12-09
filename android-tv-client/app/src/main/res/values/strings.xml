@@ -34,6 +34,7 @@
     <string name="action_scan_full">重新扫描（含网段）</string>
     <string name="action_add_manual">手动添加</string>
     <string name="action_clear_pairing">清除配对</string>
+    <string name="cleared_pairing_toast">已清除本机配对信息，下次连接需重新配对</string>
     <string name="add_manual_title">手动添加电脑</string>
     <string name="add_manual_ip_hint">电脑 IP，如 192.168.1.193</string>
     <string name="add_manual_port_hint">端口</string>

@@ -504,9 +504,10 @@ class MainActivity : AppCompatActivity(), com.lanscreen.tv.ui.DangerConfirmDialo
         } catch (_: Throwable) {}
         android.widget.Toast.makeText(
             this,
-            getString(R.string.danger_done_toast),
+            getString(R.string.cleared_pairing_toast),
             android.widget.Toast.LENGTH_LONG
         ).show()
-        // 立即重新扫描：让用户看到"已确认"状态的设备消失
-        toggleScan()
+        // 可见反馈：Toast 在 TV 上很短，再把状态文案钉在页面上，避免用户以为按钮没反应
+        try { showScanPill(getString(R.string.cleared_pairing_toast), resultOnly = true) } catch (_: Throwable) {}
+        // 不自动重扫：否则扫描状态会立刻覆盖上面的提示，用户又会以为没反应
     }}
