@@ -34,8 +34,11 @@ inline constexpr int kMediaHeaderSize = 24;
 inline constexpr int kDiscoveryHeaderSize = 12;
 inline constexpr int kFeedbackHeaderSize = 20;
 
-inline constexpr int kMediaPayloadMax = 1160;   // 单 UDP 分片有效载荷
-inline constexpr int kMediaDatagramMax = 1200;  // 含 24B 头
+// 分片载荷上限：1500B MTU - 28B(IP/UDP) - 24B(媒体头) - 16B(GCM tag) = 1432B。
+// 取 1400 留 32B 余量（PPPoE/VPN 的 1492 链路也安全）。旧版对端仍按收到的包实际长度组帧，
+// 因此新旧版本可互通（分片更少 → 同样丢包率下每帧更容易凑齐）。
+inline constexpr int kMediaPayloadMax = 1400;   // 单 UDP 分片有效载荷
+inline constexpr int kMediaDatagramMax = 1440;  // 含 24B 头 + 16B GCM tag
 inline constexpr int kFeedbackDatagramMax = 512;
 inline constexpr quint32 kMaxControlBody = 1024u * 1024u;
 inline constexpr int kMaxTlvCount = 128;

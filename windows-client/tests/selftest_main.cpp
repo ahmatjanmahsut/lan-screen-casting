@@ -155,8 +155,12 @@ void testProtocol() {
               (mh2.flags & proto::kFlagKeyframe),
           QStringLiteral("媒体头字段正确（payloadType 在 flags 高位）"));
 
-    check(proto::planFragments(1160).fragCount == 1, QStringLiteral("分片：1160B → 1 片"));
-    check(proto::planFragments(1161).fragCount == 2, QStringLiteral("分片：1161B → 2 片"));
+    check(proto::planFragments(proto::kMediaPayloadMax).fragCount == 1,
+          QStringLiteral("分片：正好一片载荷 → 1 片"));
+    check(proto::planFragments(proto::kMediaPayloadMax + 1).fragCount == 2,
+          QStringLiteral("分片：一片载荷 +1B → 2 片"));
+    check(proto::kMediaDatagramMax + 28 <= 1500,
+          QStringLiteral("分片数据报不超 1500 MTU（含 28B IP/UDP 头）"));
     check(proto::planFragments(8 * 1024 * 1024).fragCount <= 8192,
           QStringLiteral("单帧 8MB 分片数不超 8192"));
 
@@ -188,6 +192,25 @@ void testProtocol() {
     proto::FeedbackPacket fp2;
     check(proto::parseFeedbackPacket(fb, &fp2) && fp2.frameId == 9 && fp2.bitmap == fp.bitmap,
           QStringLiteral("反馈包解析"));
+
+    // STATS_REPORT：TV 侧累计收/丢包必须真的传输出去。
+    // v0.9.4 及之前 encode/decodeStatsReport 都没带这些字段，服务端读到的 lossPermille
+    // 恒为 0 → applyQos 的降码率分支是死代码（ABR 从未生效）。
+    SessionStats st;
+    st.rttMs = 12;
+    st.jitterMs = 3;
+    st.decodeMs = 8;
+    st.renderFps = 30;
+    st.sendKbps = 4200;
+    st.recvPackets = 12345;
+    st.lostPackets = 678;
+    st.recoveredPackets = 90;
+    st.intervalMs = 500;
+    SessionStats st2;
+    check(proto::decodeStatsReport(proto::encodeStatsReport(st), &st2) &&
+              st2.rttMs == 12 && st2.recvPackets == 12345 && st2.lostPackets == 678 &&
+              st2.recoveredPackets == 90 && st2.intervalMs == 500,
+          QStringLiteral("STATS_REPORT 收/丢包计数往返一致"));
 }
 
 // ---------------------------------------------------------------- 密码学

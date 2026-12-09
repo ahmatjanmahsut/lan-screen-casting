@@ -32,7 +32,7 @@ object MediaCodec {
     /** 解析 24B 头 + 载荷（不做解密；调用方用 packetSeq/salt 解密） */
     fun parse(data: ByteArray, len: Int): MediaPacket {
         if (len < Protocol.MEDIA_HEADER_LEN) throw ProtocolException("媒体包长度不足: $len")
-        // 规范 §7：UDP 载荷 ≤ 1200B（24 头 + 密文 + 16 tag）
+        // 规范 §7：UDP 载荷 ≤ 1440B（24 头 + 1400 明文 + 16 tag），不触发 IP 分片
         if (len > Protocol.MEDIA_MAX_PAYLOAD) throw ProtocolException("媒体包超长: $len")
         val b = ByteBuffer.wrap(data, 0, Protocol.MEDIA_HEADER_LEN).order(ByteOrder.LITTLE_ENDIAN)
         val magic = b.short.toInt() and 0xFFFF

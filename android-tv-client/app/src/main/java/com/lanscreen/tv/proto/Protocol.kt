@@ -31,8 +31,8 @@ object Protocol {
     // ---- 媒体包 ----
     const val MEDIA_MAGIC: Int = 0x5653          // ASCII "VS"
     const val MEDIA_HEADER_LEN = 24
-    const val MEDIA_MAX_PAYLOAD = 1200           // 避免IP分片
-    const val FRAG_SIZE = 1160                   // 单分片载荷上限
+    const val MEDIA_MAX_PAYLOAD = 1440           // 避免IP分片（24B 头 + 16B GCM）
+    const val FRAG_SIZE = 1400                   // 单分片载荷上限（1500 MTU 留余量）
     const val VIDEO_REPLAY_WINDOW = 8192         // 视频重放窗口（包）
     const val AUDIO_REPLAY_WINDOW = 2048         // 音频重放窗口（包）
     const val FRAME_REORDER_WINDOW = 64          // 帧重排窗口

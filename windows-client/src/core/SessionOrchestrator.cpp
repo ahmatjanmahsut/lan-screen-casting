@@ -11,6 +11,7 @@
 #include <QDebug>
 #include <QLoggingCategory>
 #include <QMutexLocker>
+#include <QPair>
 #include <QRegularExpression>
 
 #include <algorithm>
@@ -342,6 +343,7 @@ void SessionOrchestrator::onSessionClosed(ControlSession* session) {
     m_sessionConfig.remove(session->sessionId());
     m_sessionBitrate.remove(session->sessionId());
     m_lastQosMs.remove(session->sessionId());
+    m_lastStatsCounters.remove(session->sessionId());
     emit sessionStateChanged(session->sessionId(), SessionState::Closed, QString());
 }
 
@@ -501,39 +503,71 @@ void SessionOrchestrator::onStats(ControlSession* session, const SessionStats& s
 }
 
 void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& stats) {
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    const qint64 last = m_lastQosMs.value(session->sessionId(), 0);
-    if (now - last < 2000) return;  // 变更最小间隔 2s
-
-    const StreamConfig cfg = m_sessionConfig.value(session->sessionId());
+    const quint32 sid = session->sessionId();
+    const StreamConfig cfg = m_sessionConfig.value(sid);
     if (cfg.bitrateKbps == 0) return;
-    quint32 current = m_sessionBitrate.value(session->sessionId(), cfg.bitrateKbps);
-    bool changed = false;
 
-    if (stats.lossPermille > 30) {
-        current = std::max<quint32>(1000, quint32(current * 0.85));
-        changed = true;
-        if (stats.lossPermille > 80) {
-            Group* g = groupOfSession(session->sessionId());
-            if (g) g->encoder->requestKeyframe();
+    // TV 上报的是**累计**收包/丢包（按 packetSeq 跨度算，含"整帧全丢"这种组帧器看不见的丢失）。
+    // 服务端做差得到本间隔真实丢包率——v0.9.4 之前这个值从来没被传输，
+    // applyQos 读到的 lossPermille 恒为 0，降码率分支实际上是死代码。
+    quint32 lossPermille = stats.lossPermille;
+    if (stats.recvPackets + stats.lostPackets > 0) {
+        const QPair<quint64, quint64> prev =
+            m_lastStatsCounters.value(sid, qMakePair<quint64, quint64>(0, 0));
+        const quint64 dRecv = stats.recvPackets >= prev.first ? stats.recvPackets - prev.first
+                                                             : stats.recvPackets;
+        const quint64 dLost = stats.lostPackets >= prev.second ? stats.lostPackets - prev.second
+                                                               : stats.lostPackets;
+        m_lastStatsCounters.insert(sid, qMakePair(stats.recvPackets, stats.lostPackets));
+        const quint64 total = dRecv + dLost;
+        // 样本太少（<20 包）时不足以判断，沿用上一轮结论
+        if (total >= 20) {
+            lossPermille = quint32(std::min<quint64>(1000, dLost * 1000 / total));
         }
-    } else if (stats.lossPermille < 5 && current < cfg.bitrateKbps) {
-        current = std::min<quint32>(cfg.bitrateKbps, quint32(current * 1.05));
-        changed = true;
     }
-    if (!changed) return;
 
-    m_sessionBitrate.insert(session->sessionId(), current);
-    m_lastQosMs.insert(session->sessionId(), now);
-    Group* g = groupOfSession(session->sessionId());
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 last = m_lastQosMs.value(sid, 0);
+    // 降码率要快（1s 内响应），升码率要慢（至少 3s，且等丢包稳定），避免在临界点上震荡
+    const bool wantDown = lossPermille > 30;
+    if (now - last < (wantDown ? 1000 : 3000)) return;
+
+    quint32 current = m_sessionBitrate.value(sid, cfg.bitrateKbps);
+    const quint32 before = current;
+    if (lossPermille >= 150) {
+        current = quint32(current * 0.6);       // 严重丢包：直接砍到 6 折（WiFi 拥塞时最有效）
+    } else if (lossPermille >= 80) {
+        current = quint32(current * 0.8);
+    } else if (lossPermille >= 30) {
+        current = quint32(current * 0.9);
+    } else if (lossPermille <= 10 && current < cfg.bitrateKbps) {
+        current = std::min<quint32>(cfg.bitrateKbps, current + std::max<quint32>(64, current / 20));
+    }
+    current = std::max<quint32>(800, current);  // 低于 800kbps 画面已不可用，交给心跳/断线处理
+    if (current == before) return;
+
+    // 严重丢包（8%–15%）时画面多半已花；补一个 IDR 重建参考链。
+    // 超过 15% 不请求：关键帧是大突发，只会让拥塞更糟。
+    if (lossPermille >= 80 && lossPermille < 150) {
+        Group* g = groupOfSession(sid);
+        if (g && g->encoder) g->encoder->requestKeyframe();
+    }
+
+    m_sessionBitrate.insert(sid, current);
+    m_lastQosMs.insert(sid, now);
+    Group* g = groupOfSession(sid);
     if (!g) return;
     {
         QMutexLocker lock(&g->mutex);
         for (StreamSender* s : g->senders) s->updateBitrate(current);
     }
     g->encoder->setBitrate(current);
-    qCInfo(lcOrchestrator) << "QoS 调整码率" << current << "kbps session"
-                           << session->sessionId();
+    qCInfo(lcOrchestrator).noquote()
+        << QStringLiteral("lsc.abr: 丢包 %1‰ → 码率 %2 → %3 kbps（配置上限 %4）")
+               .arg(lossPermille)
+               .arg(before)
+               .arg(current)
+               .arg(cfg.bitrateKbps);
 }
 
 void SessionOrchestrator::onInputEvent(ControlSession* session, const proto::InputEventMsg& event,

@@ -69,6 +69,13 @@ class StreamReceiver(
         fun onVideoFrameLost(frameId: Int, fragCount: Int, missingFrags: IntArray)
 
         /**
+         * 包级空洞 NACK（RTT 级恢复）：收到包就发现序号缺口，等 5ms 仍缺就立即请求重传，
+         * 之后 20/40/80ms 退避。与 [onVideoFrameLost]（帧超时后才发）互补：
+         * 这条路径在帧还没过期时就把分片补回来。
+         */
+        fun onGapNackNeeded(frameId: Int, fragCount: Int, missingFrags: IntArray) {}
+
+        /**
          * 关键帧缺片超时（黑屏根治）：缺片帧是关键帧 → 请求方应立即发 KEYFRAME_REQ（reason=2 丢包）。
          * 同一帧最多 2 次/间隔 100ms 由 StreamReceiver 限流；frameId 供诊断关联。
          */
@@ -105,6 +112,13 @@ class StreamReceiver(
     private val recoveredCount = AtomicLong(0)
     private val lastArrivalUs = AtomicLong(0)
     private val jitterUs = AtomicLong(0)
+
+    // ---- 丢包率（ABR 用）：应到包数由 packetSeq 跨度推算 ----
+    // 收发两端 packetSeq 单调且连续，因此"本会话应到包数" = 已见最大序号 - 起始序号；
+    // 与"唯一收到包数"做差即为真实丢包（含整帧全丢——那种情况组帧器根本看不到，无法用超时统计）。
+    private val expectedPackets = AtomicLong(0)
+    private val uniqueReceived = AtomicLong(0)
+    @Volatile private var maxSeqSeen: Long = -1
 
     // ---- lsc.rx 诊断计数（只读快照，不影响上报语义）----
     private val rxPackets = AtomicLong(0)
@@ -146,7 +160,10 @@ class StreamReceiver(
             }
             val l = listener ?: return
             if (config) l.onVideoConfig(data, lastConfigPayloadType)
-            else l.onVideoFrame(frameId, data, keyframe, sendTsUs)
+            else {
+                consecutiveLostFrames = 0
+                l.onVideoFrame(frameId, data, keyframe, sendTsUs)
+            }
         }
         override fun onFrameTimeout(frameId: Int, fragCount: Int, missingFrags: IntArray) {
             lostCount.addAndGet(missingFrags.size.toLong())
@@ -154,6 +171,18 @@ class StreamReceiver(
             if (n <= MAX_LOGGED_FAILURES) {
                 Log.w(TAG, "lsc.rx: 帧缺片超时 #$n frameId=$frameId fragCount=$fragCount " +
                     "missing=${missingFrags.size} firstMissing=${missingFrags.firstOrNull() ?: -1}")
+            }
+            // 链断裂检测：连续多帧组不全，后续 P 帧即使完整也参考了残缺帧。
+            // 主动要一次 IDR 比让画面花 1s（下一个 GOP）更好，1s 内最多一次。
+            consecutiveLostFrames++
+            if (consecutiveLostFrames >= 3) {
+                val now = System.currentTimeMillis()
+                if (now - lastChainIdrMs >= 1000L) {
+                    lastChainIdrMs = now
+                    Log.i(TAG, "lsc.rx: 连续 ${consecutiveLostFrames} 帧组不全，请求 IDR 重建参考链")
+                    listener?.onKeyframeMissing(frameId, missingFrags.size)
+                }
+                consecutiveLostFrames = 0
             }
             listener?.onVideoFrameLost(frameId, fragCount, missingFrags)
         }
@@ -171,6 +200,13 @@ class StreamReceiver(
         retryIntervalMs = KEYFRAME_REQUEST_RETRY_MS,
         ttlMs = KEYFRAME_REQUEST_TTL_MS,
     )
+
+    /** 包级空洞检测（RTT 级 NACK） */
+    private val gapNack = GapNackTracker()
+
+    /** 连续丢帧计数：≥3 帧组不出来说明参考链已断，主动要 IDR（否则要等下一个 GOP） */
+    private var consecutiveLostFrames = 0
+    private var lastChainIdrMs = 0L
 
     /**
      * 关键帧缺片超时（黑屏根治）：缺片帧是关键帧时立即请求 IDR——
@@ -229,12 +265,14 @@ class StreamReceiver(
         audioSocket = a
         videoThread = threadLoop("lsc-video-recv", v, isVideo = true) { pkt -> handleVideo(pkt) }
         audioThread = threadLoop("lsc-audio-recv", a, isVideo = false) { pkt -> handleAudio(pkt) }
-        // 帧超时/NACK 主路径：每 10ms 触发 checkTimeouts（否则缺片帧永不超时）
+        // 帧超时/NACK 主路径：每 10ms 触发 checkTimeouts（否则缺片帧永不超时），
+        // 同时驱动包级空洞 NACK 的 5ms/退避重发
         timeoutThread = Thread {
             Thread.currentThread().name = "lsc-frame-timeout"
             while (running.get()) {
                 try { Thread.sleep(10) } catch (_: InterruptedException) { break }
                 try { videoAssembler.checkTimeouts() } catch (_: Exception) {}
+                try { flushGapNacks() } catch (_: Exception) {}
             }
         }.also { it.isDaemon = true; it.start() }
         // lsc.rx 每 2s 一行统计：测试者 grep 一行即可判断"包有没有到"
@@ -273,6 +311,11 @@ class StreamReceiver(
         videoReplay.reset()
         audioReplay.reset()
         keyframeGate.reset()
+        gapNack.reset()
+        consecutiveLostFrames = 0
+        expectedPackets.set(0)
+        uniqueReceived.set(0)
+        maxSeqSeen = -1
         sessionTag = tag
         // 只打印长度，绝不打印密钥内容：用于判断"密钥没注入"导致的解密失败
         Log.i(TAG, "lsc.rx: 注入会话 tag=${hex32(tag)} videoKey=${keys.videoKey.size}B " +
@@ -287,6 +330,11 @@ class StreamReceiver(
         audioKey = ByteArray(0); audioSalt = ByteArray(0)
         videoReplay.reset(); audioReplay.reset()
         keyframeGate.reset()
+        gapNack.reset()
+        consecutiveLostFrames = 0
+        expectedPackets.set(0)
+        uniqueReceived.set(0)
+        maxSeqSeen = -1
     }
 
     private fun threadLoop(
@@ -400,9 +448,31 @@ class StreamReceiver(
         // 记录配置包声明的编码类型（解码器据此选 mime，优先于任何本地偏好）
         if (pkt.config) lastConfigPayloadType = pkt.payloadType
 
+        // 包级空洞检测（RTT 级恢复）：每个成功解密的包（含 RETRANSMIT）都送入，
+        // 发现序号缺口就安排 5ms 后 NACK，由 10ms 定时线程驱动重发与退避。
+        try {
+            dispatchGapNacks(
+                gapNack.onPacket(
+                    pkt.packetSeq, pkt.frameId, pkt.fragIndex, pkt.fragCount,
+                    System.currentTimeMillis(),
+                )
+            )
+        } catch (_: Exception) {
+        }
+
         // 重放窗口判定
         val seq64 = pkt.packetSeq.toLong() and 0xFFFFFFFFL
+        // 丢包率统计：序号跨度 = 应到包数增量（重传复用同一序号，不会虚增）
+        val prevMax = maxSeqSeen
+        if (prevMax < 0) {
+            maxSeqSeen = seq64
+            expectedPackets.addAndGet(1)
+        } else if (seq64 > prevMax) {
+            expectedPackets.addAndGet(seq64 - prevMax)
+            maxSeqSeen = seq64
+        }
         val isNew = videoReplay.accept(seq64)
+        if (isNew) uniqueReceived.incrementAndGet()
         val sendTs = pkt.sendTsUs.toLong() and 0xFFFFFFFFL
         if (!isNew) {
             // 已见过：仅 RETRANSMIT/CONFIG 且组帧仍缺失时接受（组帧器去重）
@@ -415,8 +485,18 @@ class StreamReceiver(
         videoAssembler.offer(pkt.frameId, pkt.fragIndex, pkt.fragCount, payload, pkt.keyframe, pkt.config, pkt.marker, sendTs)
     }
 
-    private fun handleAudio(pkt: MediaPacket) {
-        if (sessionTag == 0 || pkt.sessionTag != sessionTag) return
+    /** 10ms 定时线程调用：把到期的空洞 NACK 分发给上层（FeedbackSender 单发，由 tracker 退避） */
+    private fun flushGapNacks() {
+        dispatchGapNacks(gapNack.poll(System.currentTimeMillis()))
+    }
+
+    private fun dispatchGapNacks(requests: List<GapNackTracker.NackRequest>) {
+        if (requests.isEmpty()) return
+        val l = listener ?: return
+        for (r in requests) l.onGapNackNeeded(r.frameId, r.fragCount, r.missingFrags)
+    }
+
+    private fun handleAudio(pkt: MediaPacket) {        if (sessionTag == 0 || pkt.sessionTag != sessionTag) return
         if (pkt.payloadType != Protocol.PAYLOAD_OPUS) return
         val plain: ByteArray
         try {
@@ -430,13 +510,18 @@ class StreamReceiver(
         listener?.onAudioFrame(pkt.frameId, plain)
     }
 
-    fun currentStats(): Stats = Stats(
-        recvPackets = recvCount.get(),
-        lostPackets = lostCount.get(),
-        recoveredPackets = recoveredCount.get(),
-        jitterMs = (jitterUs.get() / 1000).toInt().coerceIn(0, 0xFFFF),
-        lastArrivalDeltaUs = 0,
-    )
+    fun currentStats(): Stats {
+        val recv = uniqueReceived.get()
+        val expected = expectedPackets.get()
+        return Stats(
+            recvPackets = recv,
+            // 累计丢失 = 应到 - 唯一收到（下限 0；重传补回的包在应到里本来就只有一份，天然计入“已恢复”）
+            lostPackets = (expected - recv).coerceAtLeast(0),
+            recoveredPackets = recoveredCount.get(),
+            jitterMs = (jitterUs.get() / 1000).toInt().coerceIn(0, 0xFFFF),
+            lastArrivalDeltaUs = 0,
+        )
+    }
 
     /** 通过 Listener 周期回调统计（由调用方定时触发） */
     fun emitStats() = listener?.onStats(currentStats())

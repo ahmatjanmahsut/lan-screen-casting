@@ -101,6 +101,11 @@ struct SessionStats {
     quint32 decodeMs = 0;
     quint32 renderFps = 0;
     quint32 sendKbps = 0;
+    // STATS_REPORT 原始计数（TV 侧累计值；服务端按间隔做差算实时丢包率）
+    quint64 recvPackets = 0;
+    quint64 lostPackets = 0;
+    quint64 recoveredPackets = 0;
+    quint32 intervalMs = 0;
 };
 
 // ---------------------------------------------------------------- 编码容量

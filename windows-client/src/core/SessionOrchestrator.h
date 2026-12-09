@@ -19,6 +19,7 @@
 #include <QHash>
 #include <QMutex>
 #include <QObject>
+#include <QPair>
 #include <QString>
 
 #include <memory>
@@ -138,6 +139,7 @@ private:
     QHash<quint32, StreamConfig> m_sessionConfig; // sessionId → 最近一次请求的配置
     QHash<quint32, qint64> m_lastQosMs;
     QHash<quint32, quint32> m_sessionBitrate;
+    QHash<quint32, QPair<quint64, quint64>> m_lastStatsCounters;  // sessionId → (recv, lost) 上次累计值
     EncoderCapacity m_capacity;
     bool m_capacityProbed = false;
     bool m_inputPaused = false;

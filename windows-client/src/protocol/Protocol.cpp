@@ -435,6 +435,11 @@ QByteArray encodeStatsReport(const SessionStats& s) {
     t.addU16(Tag::DecodeMsAvg, quint16(s.decodeMs));
     t.addU16(Tag::RenderFps, quint16(s.renderFps));
     t.addU32(Tag::SendKbps, s.sendKbps);
+    // 累计计数用 u32（单会话 4G 包足够；溢出前会话早已结束）
+    t.addU32(Tag::RecvPackets, quint32(s.recvPackets & 0xFFFFFFFF));
+    t.addU32(Tag::LostPackets, quint32(s.lostPackets & 0xFFFFFFFF));
+    t.addU32(Tag::RecoveredPackets, quint32(s.recoveredPackets & 0xFFFFFFFF));
+    t.addU16(Tag::IntervalMs, quint16(s.intervalMs));
     return t.take();
 }
 
@@ -446,6 +451,10 @@ bool decodeStatsReport(const QByteArray& body, SessionStats* out) {
     out->decodeMs = tlvU16(f, Tag::DecodeMsAvg, 0);
     out->renderFps = tlvU16(f, Tag::RenderFps, 0);
     out->sendKbps = tlvU32(f, Tag::SendKbps, 0);
+    out->recvPackets = tlvU32(f, Tag::RecvPackets, 0);
+    out->lostPackets = tlvU32(f, Tag::LostPackets, 0);
+    out->recoveredPackets = tlvU32(f, Tag::RecoveredPackets, 0);
+    out->intervalMs = tlvU16(f, Tag::IntervalMs, 0);
     return true;
 }
 

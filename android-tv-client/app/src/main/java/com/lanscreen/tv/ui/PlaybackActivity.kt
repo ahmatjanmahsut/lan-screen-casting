@@ -303,6 +303,11 @@ class PlaybackActivity : AppCompatActivity() {
             feedback?.sendNack(frameId, fragCount, missingFrags)
         }
 
+        override fun onGapNackNeeded(frameId: Int, fragCount: Int, missingFrags: IntArray) {
+            // 包级空洞（收到包即发现缺口）：单发 + tracker 退避，赶在帧超时前补齐
+            feedback?.sendGapNack(frameId, fragCount, missingFrags)
+        }
+
         override fun onKeyframeMissing(frameId: Int, missingCount: Int) {
             // 关键帧缺片（黑屏根治）：StreamReceiver 已按帧限流（同帧 2 次/100ms），这里立即发 KEYFRAME_REQ
             feedback?.requestKeyframe(StreamReceiver.KEYFRAME_REASON_PACKET_LOSS)

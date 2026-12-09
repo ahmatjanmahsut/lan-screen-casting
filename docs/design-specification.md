@@ -1,4 +1,4 @@
-# LanScreen 局域网副屏 — 完整设计方案说明书
+﻿# LanScreen 局域网副屏 — 完整设计方案说明书
 
 | 项 | 值 |
 |---|---|
@@ -83,7 +83,7 @@ v1 明确不做（架构 §3）：
 │ 采集层  DXGI Desktop Duplication（每显示器） │ WGC 窗口采集（接口预留） │ GDI 兜底（预留）      │
 │ 处理层  D3D11 VideoProcessor：BGRA→NV12/裁剪/缩放 → NV12 纹理池×3 → 静止检测 → 背压丢帧     │
 │ 编码层  EncoderManager：FFmpeg(nvenc/amf/qsv) / MF 硬件 MFT / 软件兜底；容量探测 + StreamGroup│
-│ 传输层  StreamSender：1160B 分片/pacing/1s·16MB 重传缓存 ──UDP 47822/47823──▶  ControlServer(TCP)│
+│ 传输层  StreamSender：1400B 分片/pacing/1s·16MB 重传缓存 ──UDP 47822/47823──▶  ControlServer(TCP)│
 │ 反馈层  FeedbackReceiver：UDP 47824（NACK/KEYFRAME_REQ，20B 头 + 8B HMAC）                    │
 │ 安全层  长期 P-256 身份 + 每连接 ECDH；ECDSA 签名；HKDF；AES-256-GCM；DPAPI；重放窗口         │
 │ 发现层  UDP 47820 Responder + mDNS `_lanscreen._tcp` + 可发现开关 + 端口占用检测              │
@@ -158,7 +158,7 @@ lan-screen-casting/
 | W10 | 桌面采集 | `src/capture/CaptureEngine.*`、`DxgiDisplaySource.*` | 已实现（未在交互桌面验证） | 多显示器 DuplicateOutput、脏矩形、ACCESS_LOST 重建、光标合成；Session 0 下无输出（见 §11.5） |
 | W11 | 帧处理 | `src/capture/FramePipeline.*` | 已实现 | `ID3D11VideoProcessor` BGRA→NV12、裁剪、缩放、纹理池×3、静止检测 |
 | W12 | 编码器管理 | `src/encode/EncoderManager.*`、`EncoderWorker.*`、`MfEncoder.*`、`FfmpegEncoder.*` | 已实现 | 厂商过滤、容量探测（实测 8 路）、每 StreamGroup 一线程、码率重配/IDR |
-| W13 | 媒体发送 | `src/net/StreamSender.*` | 已实现 | 1160B 分片、token bucket、1s/16MB 重传缓存、NACK 重发、fan-out |
+| W13 | 媒体发送 | `src/net/StreamSender.*` | 已实现 | 1400B 分片、token bucket、1s/16MB 重传缓存、NACK 重发、fan-out |
 | W14 | 会话编排 | `src/core/SessionOrchestrator.*` | 已实现 | 准入、容量预算、心跳/挂起/恢复、QoS、Target 生命周期、错误码映射 |
 | W15 | 显示源与虚拟屏 | `src/core/SourceSupervisor.*`、`ScreenTargetManager.*` | 部分实现 | Mirror/Region 可用；Window/Virtual 为接口扩展点；`IVirtualDisplayProvider` 未注入时明确报告"未安装" |
 | W16 | 输入注入 | `src/input/InputInjector.*` | **未实现** | `onInputEvent` 只做授权与暂停计数，不发 `SendInput`（`SessionOrchestrator.h:5-6`），故"允许键鼠控制"目前只影响授权状态与审计 |
@@ -1048,7 +1048,7 @@ adb shell am start -W com.lanscreen.tv/.ui.MainActivity
 | 媒体包头 | 24 B（magic 0x5653） | `spec/protocol.md:205-215` |
 | 反馈包头 | 20 B + 8 B HMAC（magic 0x4C46） | `spec/protocol.md:250-261` |
 | 发现包头 | 12 B（magic 0x4C534431） | `spec/protocol.md:272-280` |
-| 分片大小 | 1160 B payload，总包 ≤1200 B | `spec/protocol.md:219` |
+| 分片大小 | 1400 B payload，总包 ≤1440 B | `spec/protocol.md:219` |
 | 重放窗口 | 控制 64 / 视频 8192 / 音频 2048 | `spec/protocol.md:226` |
 | 重传缓存 | 1s / 16MB，最多重发 3 次 | `spec/protocol.md:244` |
 | 反馈 bitmap 上限 | 484 B → 3872 分片 | `spec/protocol.md:264` |
@@ -1077,3 +1077,4 @@ adb shell am start -W com.lanscreen.tv/.ui.MainActivity
 | 配对失败根因 | `test-screenshots/test-report.md` + `PairingActivity.kt:72-90`、`ControlClient.kt:112-141`、`ServerPinStore.kt:33-49`、`KeystoreAeadStore.kt:38-77,155-159` |
 | 构建/环境/已知坑 | `windows-client/README.md`、`shared-protocol/README.md`、`android-tv-client/build.gradle.kts` |
 | 协议库测试 | 本次实跑 `ctest`（见 §11.5） |
+

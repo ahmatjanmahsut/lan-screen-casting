@@ -35,7 +35,9 @@ class FeedbackSender(
 
     private val pendingNacks = ConcurrentLinkedQueue<PendingNack>()
 
-    private class PendingNack(val frameId: Int, val bitmap: ByteArray, var sends: Int = 0)
+    private class PendingNack(
+        val frameId: Int, val bitmap: ByteArray, var sends: Int = 0, val maxSends: Int = 3,
+    )
 
     /** TCP 回退回调（UDP KEYFRAME_REQ 连发 3 次仍无 IDR 时触发） */
     @Volatile var onTcpKeyframeFallback: ((reason: Int) -> Unit)? = null
@@ -105,8 +107,21 @@ class FeedbackSender(
             )
             send(fb)
             n.sends++
-            if (n.sends >= 3) iter.remove()
+            if (n.sends >= n.maxSends) iter.remove()
         }
+    }
+
+    /**
+     * 包级空洞 NACK（单发）：重发节奏由 [GapNackTracker] 的 5/20/40/80ms 退避控制，
+     * 这里只发一次，避免两条路径叠加重传风暴。
+     */
+    fun sendGapNack(frameId: Int, fragCount: Int, missingFragIndices: IntArray) {
+        if (missingFragIndices.isEmpty()) return
+        if (fragCount > MAX_NACK_FRAGMENTS) return
+        val bitmap = MediaCodec.buildNackBitmap(fragCount, missingFragIndices)
+        if (!MediaCodec.validateNackBitmap(fragCount, bitmap)) return
+        // 同一帧同一位置在极短时间内可能被重复排队（tracker 已退避，这里再按 1 次限流）
+        pendingNacks.add(PendingNack(frameId, bitmap, maxSends = 1))
     }
 
     /** 关键帧请求：立即发；100ms/200ms 无 IDR 再发，仍无则回退 TCP。 */
