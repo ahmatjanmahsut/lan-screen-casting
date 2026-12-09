@@ -16,8 +16,8 @@ android {
         applicationId = "com.lanscreen.tv"
         minSdk = 28
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.0.10"
+        versionCode = 13
+        versionName = "1.0.12"
     }
 
     buildTypes {
@@ -78,4 +78,6 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
 }
+
+
 

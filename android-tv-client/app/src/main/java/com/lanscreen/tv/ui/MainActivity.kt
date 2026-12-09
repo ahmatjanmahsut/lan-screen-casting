@@ -210,7 +210,7 @@ class MainActivity : AppCompatActivity() {
         val pinned = try {
             com.lanscreen.tv.security.ServerPinStore(
                 com.lanscreen.tv.security.KeystoreAeadStore.getInstance(applicationContext)
-            ).hasPinnedPc(dev.id)
+            ).let { s -> s.hasPinnedPc(dev.id) || s.hasPinnedPc() }
         } catch (_: Throwable) {
             false
         }
@@ -391,6 +391,16 @@ class MainActivity : AppCompatActivity() {
     /** 选设备 → 进播放页（配对流程在播放页内完成） */
     private fun openPlayback(dev: DeviceInfo) {
         discovery.stopScan()
+        // 本地已有该 PC 的 PSK 时不要再走"首次配对确认"：PC 广播的 needConsent 表示
+        // "这台电脑需要人工授权"，与"本机是否已配对"无关。混用会导致已配对设备每次
+        // 连接都弹 6 位码（真机复现：流已在推、屏幕上是配对码浮层）。
+        val pinned = try {
+            com.lanscreen.tv.security.ServerPinStore(
+                com.lanscreen.tv.security.KeystoreAeadStore.getInstance(applicationContext)
+            ).let { s -> s.hasPinnedPc(dev.id) || s.hasPinnedPc() }
+        } catch (_: Throwable) {
+            false
+        }
         // 记住上次连接的电脑（自动连接用）
         if (dev.id.isNotEmpty() && !dev.id.startsWith("manual-")) {
             settings.setLastDeviceId(dev.id)
@@ -400,7 +410,7 @@ class MainActivity : AppCompatActivity() {
         i.putExtra(PlaybackActivity.EXTRA_DEVICE_PORT, dev.controlPort)
         i.putExtra(PlaybackActivity.EXTRA_DEVICE_NAME, dev.name)
         i.putExtra(PlaybackActivity.EXTRA_DEVICE_ID, dev.id)
-        i.putExtra(PlaybackActivity.EXTRA_NEED_CONSENT, dev.needConsent)
+        i.putExtra(PlaybackActivity.EXTRA_NEED_CONSENT, dev.needConsent && !pinned)
         dev.pcFingerprint?.let { i.putExtra(PlaybackActivity.EXTRA_DEVICE_FP, com.lanscreen.tv.proto.Crypto.toHex(it)) }
         startActivity(i)
     }
