@@ -17,6 +17,7 @@ SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "TextFunc.nsh"
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${NSISDIR}\Contrib\Graphics\Icons\modern-install.ico"
@@ -76,8 +77,18 @@ Section "VirtualDisplay" SEC_VDD
 
   DetailPrint "安装虚拟显示器驱动..."
   nsExec::ExecToLog 'pnputil /add-driver "$INSTDIR\driver\MttVDD.inf" /install'
-  ; IDD 是根枚举设备：必须有设备实例才会加载驱动并上报显示器
-  nsExec::ExecToLog '"$INSTDIR\driver\devcon.exe" install "$INSTDIR\driver\MttVDD.inf" Root\MttVDD'
+  ; IDD 是根枚举设备：必须有设备实例才会加载驱动并上报显示器。
+  ; 幂等：用我们自己的标记值判断是否已创建（枚举 HardwareID 在 NSIS 里读
+  ; REG_MULTI_SZ 不可靠，实测会重复创建出第二块虚拟屏）。
+  ReadRegStr $R3 HKLM "SOFTWARE\LanScreen" "VddDeviceCreated"
+  StrCmp $R3 "1" vdd_present
+    DetailPrint "创建虚拟显示设备..."
+    nsExec::ExecToLog '"$INSTDIR\driver\devcon.exe" install "$INSTDIR\driver\MttVDD.inf" Root\MttVDD'
+    WriteRegStr HKLM "SOFTWARE\LanScreen" "VddDeviceCreated" "1"
+    Goto vdd_done
+  vdd_present:
+    DetailPrint "虚拟显示设备已存在，跳过创建"
+  vdd_done:
 
   ; 驱动从 <VDDPATH>\option.txt 读取可用分辨率；给 TV 常用档位
   CreateDirectory "C:\VirtualDisplayDriver"
