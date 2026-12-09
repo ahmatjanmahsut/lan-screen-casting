@@ -28,6 +28,8 @@ public:
     QByteArray psk(const QString& deviceIdHex) const;
     bool setPsk(const QString& deviceIdHex, const QByteArray& psk);
     bool removePsk(const QString& deviceIdHex);
+    /** 清除全部配对 PSK（保留本机身份密钥）。用于"配对不跨重启保留"策略。 */
+    void clearAllPsks();
     QStringList pairedDevices() const;
 
     QString path() const { return m_path; }

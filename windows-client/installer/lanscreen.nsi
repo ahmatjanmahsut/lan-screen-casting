@@ -59,6 +59,36 @@ Section "DesktopShortcut" SEC_DESKTOP
   CreateShortCut "$DESKTOP\LanScreen.lnk" "$INSTDIR\${EXENAME}"
 SectionEnd
 
+; ---------------------------------------------------------------------------
+; 虚拟显示器驱动（IddCx）：TV 要像外接 HDMI 屏一样支持"扩展/复制"，必须有这块真屏。
+; 驱动为 VirtualDrivers/Virtual-Display-Driver（MIT），由 SignPath Foundation 签名；
+; 它不是微软 attestation 签名，安装前必须先把证书链导入 受信任的根/中间/发布者，
+; 否则 PnP 会报 0x800b0109（根不受信）/ 0xe0000242（发布者不受信）。
+; ---------------------------------------------------------------------------
+Section "VirtualDisplay" SEC_VDD
+  SetOutPath "$INSTDIR\driver"
+  File /r "payload\driver\*.*"
+
+  DetailPrint "导入虚拟显示器驱动证书..."
+  nsExec::ExecToLog 'certutil -addstore -f Root "$INSTDIR\driver\cert-CN_GlobalSign_Code_Signing_Root_R45__O_GlobalSign_nv_sa__C_BE.cer"'
+  nsExec::ExecToLog 'certutil -addstore -f CA "$INSTDIR\driver\cert-CN_GlobalSign_GCC_R45_CodeSigning_CA_2020__O_GlobalSign_nv_sa__C_BE.cer"'
+  nsExec::ExecToLog 'certutil -addstore -f TrustedPublisher "$INSTDIR\driver\cert-CN_SignPath_Foundation__O_SignPath_Foundation__L_Lewes__S_Delaware__C_US.cer"'
+
+  DetailPrint "安装虚拟显示器驱动..."
+  nsExec::ExecToLog 'pnputil /add-driver "$INSTDIR\driver\MttVDD.inf" /install'
+  ; IDD 是根枚举设备：必须有设备实例才会加载驱动并上报显示器
+  nsExec::ExecToLog '"$INSTDIR\driver\devcon.exe" install "$INSTDIR\driver\MttVDD.inf" Root\MttVDD'
+
+  ; 驱动从 <VDDPATH>\option.txt 读取可用分辨率；给 TV 常用档位
+  CreateDirectory "C:\VirtualDisplayDriver"
+  CopyFiles /SILENT "$INSTDIR\driver\option.txt" "C:\VirtualDisplayDriver\option.txt"
+  WriteRegStr HKLM "SOFTWARE\MikeTheTech\VirtualDisplayDriver" "VDDPATH" "C:\VirtualDisplayDriver"
+  DetailPrint "虚拟显示器就绪：显示设置里应出现 Virtual Display Driver"
+SectionEnd
+
+LangString DESC_VDD ${LANG_SIMPCHINESE} "安装虚拟显示器驱动（扩展屏 / 复制屏）"
+LangString DESC_VDD ${LANG_ENGLISH} "Install virtual display driver (extend / clone)"
+
 LangString DESC_CORE ${LANG_SIMPCHINESE} "LanScreen 核心程序与运行库"
 LangString DESC_CORE ${LANG_ENGLISH} "LanScreen core program and runtime libraries"
 LangString DESC_DESKTOP ${LANG_SIMPCHINESE} "创建桌面快捷方式"
@@ -66,6 +96,7 @@ LangString DESC_DESKTOP ${LANG_ENGLISH} "Create desktop shortcut"
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} "$(DESC_CORE)"
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} "$(DESC_DESKTOP)"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_VDD} "$(DESC_VDD)"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ; ---------------------------------------------------------------------------

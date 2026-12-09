@@ -226,6 +226,21 @@ bool AppShell::initialize(QString* error) {
         return false;
     }
 
+    // 产品要求：配对不跨软件重启保留。每次启动清空客户端信息（设备表 + 全部 PSK），
+    // 任何设备都需要重新走一次"人工确认 + 6 位码比对"。
+    // 只清 PSK，保留本机身份密钥（server_id/identity），PC 指纹因此保持不变。
+    {
+        const QVector<DeviceRecord> stale = m_registry->devices();
+        for (const DeviceRecord& d : stale) {
+            m_registry->forget(d.id);
+        }
+        m_trust->clearAllPsks();
+        if (!stale.isEmpty() && m_registry->save()) {
+            qInfo().noquote() << QStringLiteral("启动清理：已清除 %1 个客户端配对记录（配对不跨重启）")
+                                     .arg(stale.size());
+        }
+    }
+
     m_orchestrator = std::make_unique<SessionOrchestrator>(m_registry.get(), m_trust.get(), this);
     m_consentGate = std::make_unique<ConsentUiGate>(this);
 

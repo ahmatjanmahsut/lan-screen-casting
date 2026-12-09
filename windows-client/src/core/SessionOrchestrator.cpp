@@ -325,7 +325,27 @@ ConsentDecision SessionOrchestrator::requestConsent(const DeviceInfo& device,
         qCWarning(lcOrchestrator) << "没有 UI 确认门，拒绝未知设备";
         return ConsentDecision{};
     }
-    return m_consentGate->request(device, pcFingerprint, sixDigitCode, timeoutMs);
+
+    // 拒绝冷却：同一设备被拒绝后 10 分钟内静默拒绝，不再弹窗。
+    // TV 端断线后每约 60s 自动重连一次；没有这层冷却时会把确认框刷成"弹窗风暴"
+    // （用户反馈：移除已配对设备后仍反复提示旧电脑需要匹配）。
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (!device.id.isEmpty()) {
+        const qint64 until = m_deniedConsentUntil.value(device.id, 0);
+        if (until > now) {
+            qCDebug(lcOrchestrator) << "确认冷却中，静默拒绝设备" << device.name;
+            return ConsentDecision{};
+        }
+    }
+
+    ConsentDecision decision = m_consentGate->request(device, pcFingerprint, sixDigitCode,
+                                                      timeoutMs);
+    if (!decision.allow && !device.id.isEmpty()) {
+        m_deniedConsentUntil.insert(device.id, now + 10 * 60 * 1000);
+    } else if (decision.allow && !device.id.isEmpty()) {
+        m_deniedConsentUntil.remove(device.id);
+    }
+    return decision;
 }
 
 void SessionOrchestrator::onSessionAuthenticated(ControlSession* session) {
@@ -972,6 +992,9 @@ bool SessionOrchestrator::forgetDevice(const QString& deviceId) {
     }
     if (m_trust) m_trust->removePsk(deviceId);
     const bool ok = m_registry->forget(deviceId);
+    // "移除并忘记"的语义是"别再问我"：对该设备进入拒绝冷却，
+    // 否则 TV 每 60s 自动重连会立刻再弹一次确认框（用户反馈的正是这个）。
+    m_deniedConsentUntil.insert(deviceId, QDateTime::currentMSecsSinceEpoch() + 10 * 60 * 1000);
     emit devicesChanged();
     return ok;
 }

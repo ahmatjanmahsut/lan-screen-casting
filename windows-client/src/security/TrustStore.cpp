@@ -115,4 +115,9 @@ QStringList TrustStore::pairedDevices() const {
     return m_psks.keys();
 }
 
+void TrustStore::clearAllPsks() {
+    m_psks.clear();
+    if (m_open) save(nullptr);
+}
+
 }  // namespace lsc
