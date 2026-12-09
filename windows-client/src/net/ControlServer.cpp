@@ -188,11 +188,11 @@ void ControlSession::handleEncryptedMessage(proto::ControlFrame& frame) {
     }
     if (!ok) {
         qCWarning(lcControl) << "控制帧解密/校验失败 type=" << int(frame.type);
-        // 自愈：同一连接连续两次解密失败 → 双方 PSK/会话密钥已不一致
+        // 自愈：连续多次解密失败 → 双方 PSK/会话密钥已不一致
         // （典型场景：TV 重装/清数据、残留 resume token）。
-        // 清除该设备配对信息，使下一次握手退回"未配对 → 人工确认"，
-        // 而不是让客户端在"以为已配对"和"服务端解不开"之间无限重连。
-        if (++m_decryptFailures >= 2 && m_server && m_server->host() && !m_deviceId.isEmpty()) {
+        // 阈值取 4：每次失败都会关闭会话，阈值过低会在网络抖动时把正常配对
+        // 也清掉，客户端随即退回 6 位码配对（真机复现过这一点）。
+        if (++m_decryptFailures >= 4 && m_server && m_server->host() && !m_deviceId.isEmpty()) {
             m_server->host()->forgetPairing(m_deviceId);
         }
         sendError(proto::ErrAuthFailed, QStringLiteral("消息解密失败"));
@@ -991,6 +991,10 @@ void ControlServer::onNewConnection() {
         auto* session = new ControlSession(socket, this, this);
         m_sessions.append(session);
         connect(session, &ControlSession::closed, this, [this, session]() {
+            // 必须先通知宿主再销毁会话：SessionOrchestrator 要按这个对象摘除
+            // StreamSender / 成员并销毁空出的编码组。此前只 emit sessionClosed
+            // 而无人连接该信号，旧 sender 永不停止（多路发送 + 队列无限堆积）。
+            if (m_host) m_host->onSessionClosed(session);
             emit sessionClosed(session->sessionId());
             removeSession(session);
         });
@@ -1091,10 +1095,12 @@ int ControlServer::closeOtherSessionsForDevice(const QString& deviceIdHex, Contr
     const QVector<ControlSession*> list = m_sessions;   // 复制，避免关闭过程中修改容器
     for (ControlSession* s : list) {
         if (!s || s == keep) continue;
-        if (s->deviceIdHex() == deviceIdHex) {
-            s->closeSession(proto::ErrInvalidState, QStringLiteral("同设备新会话接管"));
-            ++closed;
-        }
+        if (s->deviceIdHex() != deviceIdHex) continue;
+        // 只接管"已经在串流"的旧会话。若旧会话还在配对/认证阶段，关闭它会让 TV
+        // 的配对流程永远走不完（TV 重连会新开一条连接，形成"关了又重配"的死循环）。
+        if (s->phase() < ControlSession::Phase::Streaming) continue;
+        s->closeSession(proto::ErrInvalidState, QStringLiteral("同设备新会话接管"));
+        ++closed;
     }
     if (closed > 0) {
         qCInfo(lcControl) << "关闭同设备旧会话数" << closed

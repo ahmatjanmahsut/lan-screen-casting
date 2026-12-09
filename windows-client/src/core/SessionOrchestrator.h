@@ -60,6 +60,13 @@ public:
     bool inputPaused() const { return m_inputPaused; }
     bool forgetDevice(const QString& deviceId);
 
+    // 显示模式：false=复制（镜像主屏，默认）；true=扩展（创建 IddCx 虚拟屏，TV 即第二显示器）
+    void setExtendMode(bool on) { m_extendMode = on; }
+    bool extendMode() const { return m_extendMode; }
+    QString virtualDisplayStatus() const {
+        return m_targets ? m_targets->virtualDisplayStatus() : QString();
+    }
+
     QVector<EncoderInfo> availableBackends(Codec codec = Codec::H264);
     EncoderCapacity activeCapacity() const { return m_capacity; }
     QString diagnosticSummary() const;
@@ -143,6 +150,7 @@ private:
     EncoderCapacity m_capacity;
     bool m_capacityProbed = false;
     bool m_inputPaused = false;
+    bool m_extendMode = false;   // 扩展屏模式（需 IddCx 虚拟显示驱动）
     bool m_initialized = false;
 };
 

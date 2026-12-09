@@ -134,6 +134,10 @@ bool ScreenTargetManager::createVirtualDisplayTarget(ScreenTarget* target, QStri
     }
     target->sourceKind = SourceKind::Virtual;
     target->displayId = displayId;
+    // 采集绑定靠 monitorPath（设备名），拓扑变化后也能重绑
+    const QString path = m_virtualDisplay->lastMonitorPath();
+    if (!path.isEmpty()) target->monitorPath = path;
+    target->sourceRect = QRect();  // 虚拟屏满屏采集
     return true;
 }
 

@@ -34,6 +34,8 @@ public:
     virtual bool create(const QString& label, const QSize& size, quint32* displayId,
                         QString* error) = 0;
     virtual void destroy(quint32 displayId) = 0;
+    // 最近一次 create() 得到的显示器设备名（\\.\DISPLAYxx），用于采集绑定
+    virtual QString lastMonitorPath() const { return {}; }
 };
 
 class ScreenTargetManager : public QObject {

@@ -2,6 +2,7 @@
 
 #include "encode/EncoderWorker.h"
 #include "encode/MfEncoder.h"
+#include "core/WindowsVirtualDisplayProvider.h"
 #include "net/ControlServer.h"
 #include "net/DiscoveryResponder.h"
 #include "net/FeedbackReceiver.h"
@@ -65,6 +66,14 @@ bool SessionOrchestrator::init(const QString& layoutPath, QString* error) {
     m_layout = std::make_unique<LayoutModel>(this);
     m_supervisor = std::make_unique<SourceSupervisor>(m_layout.get(), this);
     m_targets = std::make_unique<ScreenTargetManager>(m_capture.get(), m_layout.get(), this);
+    // 虚拟显示驱动（IddCx）：装了就把 Provider 挂上，"扩展屏"模式才能用
+    m_targets->setVirtualDisplayProvider(std::make_shared<WindowsVirtualDisplayProvider>());
+    // 测试/无 UI 场景可用 LSC_EXTEND=1 直接进扩展模式
+    if (qEnvironmentVariableIsSet("LSC_EXTEND")) {
+        m_extendMode = qEnvironmentVariableIntValue("LSC_EXTEND") != 0;
+    }
+    qCInfo(lcOrchestrator) << "虚拟显示:" << m_targets->virtualDisplayStatus()
+                           << "模式:" << (m_extendMode ? "扩展" : "复制");
     m_feedback = std::make_unique<FeedbackReceiver>(this);
 
     QString layoutError;
@@ -409,17 +418,111 @@ StreamConfig SessionOrchestrator::applyStreamConfig(ControlSession* session,
 ScreenTarget SessionOrchestrator::ensureTargetForSession(ControlSession* session,
                                                          const StreamConfig& config) {
     if (!session) return ScreenTarget{};
+
+    // 持久化的 layout 里存的是 \\.\DISPLAYxx，重启/换会话后可能已经不存在（尤其 RDP 会话切换、
+    // 虚拟显示驱动重建）。旧目标直接复用会让 resolveCaptureConfig 失败 → startStream 静默失败
+    // → TV 端 rx=0 反复重连。这里做一次存在性校验，必要时重绑到主屏。
+    auto monitorExists = [](const QString& path) {
+        if (path.isEmpty()) return false;
+        for (const MonitorInfo& m : CaptureEngine::enumerateMonitors()) {
+            if (m.deviceName == path) return true;
+        }
+        return false;
+    };
+    auto rebindIfStale = [&](ScreenTarget* t) {
+        if (!t) return;
+        if (monitorExists(t->monitorPath) && !(m_extendMode && t->sourceKind != SourceKind::Virtual)) {
+            return;
+        }
+        // 扩展模式：复用已有目标时也要把它切到虚拟屏，否则会一直镜像主屏
+        if (m_extendMode) {
+            ScreenTarget vt;
+            vt.alias = t->alias;
+            vt.config = config;
+            QString verr;
+            if (m_targets->createVirtualDisplayTarget(&vt, &verr)) {
+                m_layout->setSourceMirror(t->id, vt.displayId, vt.monitorPath);
+                t->sourceKind = SourceKind::Virtual;
+                t->sourceRect = QRect();
+                qCInfo(lcOrchestrator).noquote()
+                    << QStringLiteral("目标 %1 切到扩展屏 %2").arg(t->id, vt.monitorPath);
+                return;
+            }
+            qCWarning(lcOrchestrator) << "扩展屏不可用，保持镜像:" << verr;
+        }
+        if (monitorExists(t->monitorPath)) return;
+        const QVector<MonitorInfo> ms = CaptureEngine::enumerateMonitors();
+        if (ms.isEmpty()) return;
+        MonitorInfo pick = ms.first();
+        for (const MonitorInfo& m : ms) {
+            if (m.primary) {
+                pick = m;
+                break;
+            }
+        }
+        m_layout->setSourceMirror(t->id, pick.id, pick.deviceName);
+        t->sourceKind = SourceKind::Mirror;
+        t->sourceRect = QRect();
+        qCWarning(lcOrchestrator).noquote()
+            << QStringLiteral("目标 %1 的显示器 %2 已不存在，重绑到 %3")
+                   .arg(t->id, t->monitorPath, pick.deviceName);
+    };
+
     const QString existing = session->layoutTarget();
     if (!existing.isEmpty()) {
         if (ScreenTarget* t = m_layout->findMutable(existing)) {
+            rebindIfStale(t);
             m_layout->setConfig(existing, config);
             return *t;
         }
     }
     if (ScreenTarget* t = m_layout->findByDevice(session->deviceIdHex())) {
+        rebindIfStale(t);
         m_layout->setConfig(t->id, config);
         session->setLayoutTarget(t->id);
         return *t;
+    }
+
+    // 扩展模式：为会话创建一块 OS 级虚拟屏（IddCx），TV 即"第二显示器"。
+    // 失败时回退到镜像主屏，保证仍能投屏。
+    if (m_extendMode) {
+        ScreenTarget vt;
+        vt.alias = session->deviceName();
+        vt.deviceId = session->deviceIdHex();
+        vt.config = config;
+        QString vErr;
+        if (m_targets->createVirtualDisplayTarget(&vt, &vErr)) {
+            const QVector<MonitorInfo> ms = CaptureEngine::enumerateMonitors();
+            MonitorInfo mi;
+            bool found = false;
+            for (const MonitorInfo& m : ms) {
+                if (m.deviceName == vt.monitorPath) {
+                    mi = m;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) {
+                DeviceInfo device;
+                device.id = session->deviceIdHex();
+                device.name = session->deviceName();
+                const QString targetId = m_layout->addTarget(device, mi, config);
+                session->setLayoutTarget(targetId);
+                if (ScreenTarget* t = m_layout->findMutable(targetId)) {
+                    t->sourceKind = SourceKind::Virtual;
+                    t->monitorPath = vt.monitorPath;
+                    t->displayId = vt.displayId;
+                    qCInfo(lcOrchestrator).noquote()
+                        << QStringLiteral("扩展模式：虚拟屏 %1 (id=%2) 已注册为 Target %3")
+                               .arg(vt.monitorPath)
+                               .arg(vt.displayId)
+                               .arg(targetId);
+                    return *t;
+                }
+            }
+        } else {
+            qCWarning(lcOrchestrator) << "扩展模式创建虚拟屏失败，回退镜像主屏:" << vErr;
+        }
     }
 
     // 新建：默认镜像主屏
@@ -447,6 +550,9 @@ bool SessionOrchestrator::startStream(ControlSession* session, quint16* errorCod
     auto fail = [&](quint16 code, const QString& text) {
         if (errorCode) *errorCode = code;
         if (errorText) *errorText = text;
+        // 开始串流失败必须留下原因：否则客户端只表现为"连上又断开"，无从排查
+        qCWarning(lcOrchestrator).noquote()
+            << QStringLiteral("开始串流失败 0x%1: %2").arg(code, 4, 16, QLatin1Char('0')).arg(text);
         return false;
     };
 

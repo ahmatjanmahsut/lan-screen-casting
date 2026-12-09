@@ -39,6 +39,7 @@ set(LSC_CORE_SOURCES
     src/core/LayoutModel.cpp
     src/core/SourceSupervisor.cpp
     src/core/ScreenTargetManager.cpp
+    src/core/WindowsVirtualDisplayProvider.cpp
     src/core/SessionOrchestrator.cpp
 
     src/protocol/Protocol.cpp

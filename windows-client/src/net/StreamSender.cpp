@@ -167,6 +167,27 @@ void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
             m_pending.push_back(q);
         }
 
+        // 队列硬上限：编码输出长期高于 pacing 速率时（码率被 ABR 压低、对端卡顿）
+        // 必须丢旧分片而不是无限堆积——否则延迟会滚到几十秒，TV 永远追不上。
+        // 上限 ≈ 1s 的码率（至少 256 个分片），丢最老的 P 帧分片。
+        const size_t maxPend = std::max<size_t>(256, size_t(m_bitrateKbps) * 1000 / 8 / 1400);
+        while (m_pending.size() > maxPend) {
+            m_pending.pop_front();
+            ++m_stats.droppedOld;
+        }
+        // 优先队列（IDR + 重传）同样设上限；裁剪后重算 IDR 计数，避免 2 倍速率误判
+        const size_t maxUrgent = maxPend * 2;
+        if (m_urgent.size() > maxUrgent) {
+            while (m_urgent.size() > maxUrgent) {
+                m_urgent.pop_front();
+                ++m_stats.droppedOld;
+            }
+            m_idrQueued = 0;
+            for (const QueuedDatagram& d : m_urgent) {
+                if (d.idr) ++m_idrQueued;
+            }
+        }
+
         // 重传缓存：明文分片 + 头（重封时置 RETRANSMIT），按真实占用记账
         CachedPacket cached;
         cached.plaintext = part;
