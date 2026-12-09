@@ -273,18 +273,27 @@ bool WindowsVirtualDisplayProvider::create(const QString& label, const QSize& si
         }
     }
 
+    // 虚拟屏是"桌面的物理尺寸"，推流尺寸只是编码尺寸——不能因为选了 720p 推流
+    // 就把桌面缩成 720p（窗口会变大、布局被破坏）。这里只增不减：
+    // 桌面已 ≥ 请求尺寸时保持原样，编码侧自行缩放。
+    const QSize desktop = vdd.geometry.size();
+    QSize want = size;
+    if (desktop.width() >= want.width() && desktop.height() >= want.height()) {
+        want = desktop;
+    }
+
     // 已经是目标分辨率就**不要再调 ChangeDisplaySettingsEx**：
     // 这块屏此时可能正被 DXGI 采集占用，切换模式会阻塞数秒，进而拖住 STREAM_START，
     // 表现为 TV 端 rx=0 反复重连。
-    const bool alreadyRight = vdd.geometry.size() == size;
+    const bool alreadyRight = desktop == want;
     if (!alreadyRight) {
         QSize chosen;
         int hz = 0;
-        if (!pickClosestMode(vdd.deviceName, size, &chosen, &hz)) {
+        if (!pickClosestMode(vdd.deviceName, want, &chosen, &hz)) {
             if (error) *error = QStringLiteral("虚拟屏没有可用分辨率（%1）").arg(vdd.deviceName);
             return false;
         }
-        const QString setError = applyMode(vdd.deviceName, size, 60);
+        const QString setError = applyMode(vdd.deviceName, want, 60);
         if (!setError.isEmpty()) {
             if (error) *error = setError;
             return false;
@@ -293,11 +302,11 @@ bool WindowsVirtualDisplayProvider::create(const QString& label, const QSize& si
 
     m_lastMonitorPath = vdd.deviceName;
     if (displayId) *displayId = vdd.id;
-    qCInfo(lcVdd).noquote() << QStringLiteral("虚拟屏就绪 %1 (id=%2) → %3x%4%5")
+    qCInfo(lcVdd).noquote() << QStringLiteral("虚拟屏就绪 %1 (id=%2) → 桌面 %3x%4%5")
                                    .arg(vdd.deviceName)
                                    .arg(vdd.id)
-                                   .arg(size.width())
-                                   .arg(size.height())
+                                   .arg(want.width())
+                                   .arg(want.height())
                                    .arg(alreadyRight ? QStringLiteral("（已是该分辨率，跳过切换）")
                                                      : QString());
     return true;

@@ -136,6 +136,14 @@ class MainActivity : AppCompatActivity() {
         // issue #1 问题 2：双通道扫描入口（mDNS/UDP + 网段 TCP 兜底）与手动添加
         findViewById<View?>(R.id.btn_rescan_full)?.setOnClickListener { rescanWithSubnet() }
         findViewById<View?>(R.id.btn_add_manual)?.setOnClickListener { showAddManualDialog() }
+
+        // TV 焦点表现（§1.3）：设备行此前已挂 TvFocus，但 4 个按钮从未挂载，
+        // 导致 D-pad 移到按钮上没有任何焦点环（审计缺口 2，tv_ui_dump 中 focused=true 为 0）。
+        listOf(R.id.btn_scan, R.id.btn_stop_scan, R.id.btn_rescan_full, R.id.btn_add_manual)
+            .forEach { id -> findViewById<View?>(id)?.let { TvFocus.apply(it) } }
+        // TV 初始焦点：没有它 D-pad 首次按键不生效，用户看不出当前焦点在哪。
+        btnScan?.requestFocus()
+
         restoreManualEntries()
 
         // 导航（§7.3）：底部 Tab 仅 Compact；rail/tv 由 SideRail
@@ -196,7 +204,17 @@ class MainActivity : AppCompatActivity() {
 
     /** 已配对 → 直接播放；未配对 → 进入配对页（指纹确认 + SAS/PIN）。 */
     private fun openDevice(dev: DeviceInfo) {
-        if (dev.trusted) {
+        // 判据不能只看 DeviceInfo.trusted：发现列表里的 trusted 来自上次扫描缓存，
+        // 清过数据/重装后可能为 false，而本地其实已存有该 PC 的 PSK（PC 侧也显示已配对）。
+        // 这种情况再走配对页会与播放会话并行，出现"流已在推、页面卡在 6 位码"的死循环。
+        val pinned = try {
+            com.lanscreen.tv.security.ServerPinStore(
+                com.lanscreen.tv.security.KeystoreAeadStore.getInstance(applicationContext)
+            ).hasPinnedPc(dev.id)
+        } catch (_: Throwable) {
+            false
+        }
+        if (dev.trusted || pinned) {
             openPlayback(dev)
             return
         }
