@@ -1,7 +1,7 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- P-A1 设备列表 TV（§7.1/§5.4）：侧栏 176 + 单列；全部 @dimen 走 tv_ 键（X5）。
-     焦点顺序（§7.1）：C04 设备 → C08 扫描 → C06 首项 → … → C04 设置（nextFocus 由容器顺序决定）。 -->
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!-- P-A1 璁惧鍒楄〃 TV锛埪?.1/搂5.4锛夛細渚ф爮 176 + 鍗曞垪锛涘叏閮?@dimen 璧?tv_ 閿紙X5锛夈€?     鐒︾偣椤哄簭锛埪?.1锛夛細C04 璁惧 鈫?C08 鎵弿 鈫?C06 棣栭」 鈫?鈥?鈫?C04 璁剧疆锛坣extFocus 鐢卞鍣ㄩ『搴忓喅瀹氾級銆?-->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="horizontal"
@@ -93,7 +93,7 @@
                     android:focusable="true" />
             </LinearLayout>
 
-            <!-- 扫描进度胶囊（issue #1 问题 2）：显示网段扫描进度/结果数，与 status_text 复用同一行 -->
+            <!-- 鎵弿杩涘害鑳跺泭锛坕ssue #1 闂 2锛夛細鏄剧ず缃戞鎵弿杩涘害/缁撴灉鏁帮紝涓?status_text 澶嶇敤鍚屼竴琛?-->
             <com.lanscreen.tv.ui.PillView
                 android:id="@+id/scan_progress_pill"
                 android:layout_width="wrap_content"
@@ -105,7 +105,8 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/tv_content_top"
-                android:orientation="horizontal">
+                android:orientation="horizontal"
+                android:clipChildren="false">
 
                 <Button
                     android:id="@+id/btn_scan"
@@ -116,7 +117,7 @@
                     android:paddingEnd="@dimen/tv_inline_gap"
                     android:background="@drawable/bg_button"
                     android:text="@string/action_scan"
-                    android:textColor="@color/text_primary"
+                    android:textColor="?attr/colorOnPrimary"
                     android:textSize="@dimen/tv_font_button"
                     android:textStyle="bold"
                     android:focusable="true" />
@@ -130,8 +131,9 @@
                     android:paddingEnd="@dimen/tv_inline_gap"
                     android:layout_marginStart="@dimen/tv_inline_gap"
                     android:background="@drawable/bg_button_secondary"
+                    app:backgroundTint="@null"
                     android:text="@string/action_scan_full"
-                    android:textColor="@color/text_primary"
+                    android:textColor="@color/accent_text"
                     android:textSize="@dimen/tv_font_button"
                     android:textStyle="bold"
                     android:focusable="true" />
@@ -145,11 +147,28 @@
                     android:paddingEnd="@dimen/tv_inline_gap"
                     android:layout_marginStart="@dimen/tv_inline_gap"
                     android:background="@drawable/bg_button_secondary"
+                    app:backgroundTint="@null"
                     android:text="@string/action_add_manual"
-                    android:textColor="@color/text_primary"
+                    android:textColor="@color/accent_text"
                     android:textSize="@dimen/tv_font_button"
                     android:textStyle="bold"
                     android:focusable="true" />
+
+                    <Button
+                        android:id="@+id/btn_clear_pairing"
+                        android:layout_width="wrap_content"
+                        android:layout_height="@dimen/tv_button_h"
+                        android:minWidth="@dimen/tv_touch_target"
+                        android:paddingStart="@dimen/tv_inline_gap"
+                        android:paddingEnd="@dimen/tv_inline_gap"
+                        android:layout_marginStart="@dimen/tv_inline_gap"
+                        android:background="@drawable/bg_button_secondary"
+                        app:backgroundTint="@null"
+                        android:text="@string/action_clear_pairing"
+                        android:textColor="@color/accent_text"
+                        android:textSize="@dimen/tv_font_button"
+                        android:textStyle="bold"
+                        android:focusable="true" />
             </LinearLayout>
 
             <LinearLayout

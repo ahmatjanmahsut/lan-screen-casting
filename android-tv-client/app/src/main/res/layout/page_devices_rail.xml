@@ -1,6 +1,7 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- P-A1 设备列表 rail（Medium/Expanded 共用，§7.1/§5.4）：C04 侧栏 + 内容区（列数由代码按 §5.4 设置）。 -->
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!-- P-A1 璁惧鍒楄〃 rail锛圡edium/Expanded 鍏辩敤锛屄?.1/搂5.4锛夛細C04 渚ф爮 + 鍐呭鍖猴紙鍒楁暟鐢变唬鐮佹寜 搂5.4 璁剧疆锛夈€?-->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="horizontal"
@@ -84,7 +85,7 @@
                     android:focusable="true" />
             </LinearLayout>
 
-            <!-- 扫描进度胶囊（issue #1 问题 2）：显示网段扫描进度/结果数 -->
+            <!-- 鎵弿杩涘害鑳跺泭锛坕ssue #1 闂 2锛夛細鏄剧ず缃戞鎵弿杩涘害/缁撴灉鏁?-->
             <com.lanscreen.tv.ui.PillView
                 android:id="@+id/scan_progress_pill"
                 android:layout_width="wrap_content"
@@ -121,6 +122,7 @@
                     android:paddingEnd="@dimen/space_5"
                     android:layout_marginStart="@dimen/inline_gap"
                     android:background="@drawable/bg_button_secondary"
+                    app:backgroundTint="@null"
                     android:text="@string/action_scan_full"
                     android:textColor="@color/text_primary"
                     android:textSize="@dimen/font_button"
@@ -136,11 +138,28 @@
                     android:paddingEnd="@dimen/space_5"
                     android:layout_marginStart="@dimen/inline_gap"
                     android:background="@drawable/bg_button_secondary"
+                    app:backgroundTint="@null"
                     android:text="@string/action_add_manual"
                     android:textColor="@color/text_primary"
                     android:textSize="@dimen/font_button"
                     android:textStyle="bold"
                     android:focusable="true" />
+
+                    <Button
+                        android:id="@+id/btn_clear_pairing"
+                        android:layout_width="wrap_content"
+                        android:layout_height="@dimen/tv_button_h"
+                        android:minWidth="@dimen/tv_touch_target"
+                        android:paddingStart="@dimen/tv_inline_gap"
+                        android:paddingEnd="@dimen/tv_inline_gap"
+                        android:layout_marginStart="@dimen/tv_inline_gap"
+                        android:background="@drawable/bg_button_secondary"
+                        app:backgroundTint="@null"
+                        android:text="@string/action_clear_pairing"
+                        android:textColor="@color/accent_text"
+                        android:textSize="@dimen/tv_font_button"
+                        android:textStyle="bold"
+                        android:focusable="true" />
             </LinearLayout>
 
             <LinearLayout

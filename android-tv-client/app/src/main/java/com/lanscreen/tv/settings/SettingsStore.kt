@@ -1,4 +1,4 @@
-package com.lanscreen.tv.settings
+﻿package com.lanscreen.tv.settings
 
 import android.content.Context
 import com.lanscreen.tv.proto.Codec
@@ -52,6 +52,8 @@ class SettingsStore(context: Context) {
 
     fun lastDeviceId(): String? = prefs.getString(K_LAST_DEVICE_ID, null)
     fun setLastDeviceId(id: String) = prefs.edit().putString(K_LAST_DEVICE_ID, id).apply()
+    /** 清除"上次设备"：配合"清除配对"使用，避免启动后自动连一台已需重配的电脑 */
+    fun clearLastDeviceId() = prefs.edit().remove(K_LAST_DEVICE_ID).apply()
 
     /** 手动添加输入框默认值：最近一次成功探测的 IP（order 尾部为最新） */
     fun lastManualHost(): String? {

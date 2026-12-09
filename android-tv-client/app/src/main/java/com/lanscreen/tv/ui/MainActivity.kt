@@ -39,7 +39,7 @@ import kotlinx.coroutines.launch
  * ListView → RecyclerView + ListAdapter + DiffUtil（G4）；底部 Tab 仅 Compact（§7.3）。
  * TV 焦点顺序（§7.1）：C04 设备 → C08 扫描 → C06 首项 → … → C04 设置。
  */
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), com.lanscreen.tv.ui.DangerConfirmDialog.Listener {
 
     private lateinit var discovery: DiscoveryRepository
     private lateinit var pinStore: ServerPinStore
@@ -136,10 +136,21 @@ class MainActivity : AppCompatActivity() {
         // issue #1 问题 2：双通道扫描入口（mDNS/UDP + 网段 TCP 兜底）与手动添加
         findViewById<View?>(R.id.btn_rescan_full)?.setOnClickListener { rescanWithSubnet() }
         findViewById<View?>(R.id.btn_add_manual)?.setOnClickListener { showAddManualDialog() }
+        // 清除配对（放在设备页，不必进设置）：清掉本机保存的 PC 凭据与"上次设备"，
+        // 下次连接必须重新走"人工确认 + 6 位码比对"。
+        findViewById<View?>(R.id.btn_clear_pairing)?.setOnClickListener {
+            DangerConfirmDialog.newInstance(
+                tag = "clear_pairing",
+                title = getString(R.string.danger_clear_title),
+                body = getString(R.string.danger_clear_body),
+                confirm = getString(R.string.danger_clear_confirm),
+            ).show(supportFragmentManager, "danger_clear_pairing")
+        }
 
         // TV 焦点表现（§1.3）：设备行此前已挂 TvFocus，但 4 个按钮从未挂载，
         // 导致 D-pad 移到按钮上没有任何焦点环（审计缺口 2，tv_ui_dump 中 focused=true 为 0）。
-        listOf(R.id.btn_scan, R.id.btn_stop_scan, R.id.btn_rescan_full, R.id.btn_add_manual)
+        listOf(R.id.btn_scan, R.id.btn_stop_scan, R.id.btn_rescan_full, R.id.btn_add_manual,
+            R.id.btn_clear_pairing)
             .forEach { id -> findViewById<View?>(id)?.let { TvFocus.apply(it) } }
         // TV 初始焦点：没有它 D-pad 首次按键不生效，用户看不出当前焦点在哪。
         btnScan?.requestFocus()
@@ -479,4 +490,23 @@ class MainActivity : AppCompatActivity() {
                     java.util.Arrays.equals(a.pcFingerprint, b.pcFingerprint)
         }
     }
-}
+
+    /** 危险操作确认（C17）：目前只有设备页的"清除配对"。 */
+    override fun onDangerConfirmed(tag: String) {
+        if (tag != "clear_pairing") return
+        // 清掉本机保存的全部 PC 凭据与"上次设备"，并清空列表里的 trusted 缓存，
+        // 保证下次连接一定重新配对（与 PC 端"配对不跨重启"策略对齐）。
+        try { pinStore.forgetPc() } catch (_: Throwable) {}
+        try { settings.clearLastDeviceId() } catch (_: Throwable) {}
+        try {
+            discovery.stopScan()
+            discovery.clearList()
+        } catch (_: Throwable) {}
+        android.widget.Toast.makeText(
+            this,
+            getString(R.string.danger_done_toast),
+            android.widget.Toast.LENGTH_LONG
+        ).show()
+        // 立即重新扫描：让用户看到"已确认"状态的设备消失
+        toggleScan()
+    }}

@@ -1,7 +1,7 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- P-A1 设备列表 compact（§7.1）：C01→C02→C18(扫描中)→C05×N/C06×N→C16(空)→C03。
-     手机竖屏无横向滚动（§9 G5）；底部 TabBar 固定（§6.1）。 -->
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!-- P-A1 璁惧鍒楄〃 compact锛埪?.1锛夛細C01鈫扖02鈫扖18(鎵弿涓?鈫扖05脳N/C06脳N鈫扖16(绌?鈫扖03銆?     鎵嬫満绔栧睆鏃犳í鍚戞粴鍔紙搂9 G5锛夛紱搴曢儴 TabBar 鍥哄畾锛埪?.1锛夈€?-->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
@@ -24,7 +24,7 @@
             android:paddingTop="@dimen/page_margin_v"
             android:paddingBottom="@dimen/page_margin_v">
 
-            <!-- C02 页头：标题 + 副标题（§6.2） -->
+            <!-- C02 椤靛ご锛氭爣棰?+ 鍓爣棰橈紙搂6.2锛?-->
             <TextView
                 android:id="@+id/page_title"
                 android:layout_width="wrap_content"
@@ -43,7 +43,7 @@
                 android:textSize="@dimen/font_caption"
                 android:textColor="@color/text_secondary" />
 
-            <!-- C18 扫描行：页头下方，扫描中可见（§6.18） -->
+            <!-- C18 鎵弿琛岋細椤靛ご涓嬫柟锛屾壂鎻忎腑鍙锛埪?.18锛?-->
             <LinearLayout
                 android:id="@+id/scanning_row"
                 android:layout_width="match_parent"
@@ -82,7 +82,7 @@
                     android:focusable="true" />
             </LinearLayout>
 
-            <!-- 扫描进度胶囊（issue #1 问题 2）：显示网段扫描进度/结果数 -->
+            <!-- 鎵弿杩涘害鑳跺泭锛坕ssue #1 闂 2锛夛細鏄剧ず缃戞鎵弿杩涘害/缁撴灉鏁?-->
             <com.lanscreen.tv.ui.PillView
                 android:id="@+id/scan_progress_pill"
                 android:layout_width="wrap_content"
@@ -90,7 +90,7 @@
                 android:layout_marginTop="@dimen/content_top"
                 android:visibility="gone" />
 
-            <!-- C08 primary 扫描按钮（§6.8）+ 重新扫描（含网段）+ 手动添加 -->
+            <!-- C08 primary 鎵弿鎸夐挳锛埪?.8锛? 閲嶆柊鎵弿锛堝惈缃戞锛? 鎵嬪姩娣诲姞 -->
             <Button
                 android:id="@+id/btn_scan"
                 android:layout_width="match_parent"
@@ -115,6 +115,7 @@
                     android:layout_height="@dimen/button_h"
                     android:layout_marginTop="@dimen/space_2"
                     android:background="@drawable/bg_button_secondary"
+                    app:backgroundTint="@null"
                     android:text="@string/action_scan_full"
                     android:textColor="@color/text_primary"
                     android:textSize="@dimen/font_button"
@@ -129,14 +130,31 @@
                     android:layout_marginStart="@dimen/space_2"
                     android:layout_marginTop="@dimen/space_2"
                     android:background="@drawable/bg_button_secondary"
+                    app:backgroundTint="@null"
                     android:text="@string/action_add_manual"
                     android:textColor="@color/text_primary"
                     android:textSize="@dimen/font_button"
                     android:textStyle="bold"
                     android:focusable="true" />
+
+                    <Button
+                        android:id="@+id/btn_clear_pairing"
+                        android:layout_width="wrap_content"
+                        android:layout_height="@dimen/tv_button_h"
+                        android:minWidth="@dimen/tv_touch_target"
+                        android:paddingStart="@dimen/tv_inline_gap"
+                        android:paddingEnd="@dimen/tv_inline_gap"
+                        android:layout_marginStart="@dimen/tv_inline_gap"
+                        android:background="@drawable/bg_button_secondary"
+                        app:backgroundTint="@null"
+                        android:text="@string/action_clear_pairing"
+                        android:textColor="@color/accent_text"
+                        android:textSize="@dimen/tv_font_button"
+                        android:textStyle="bold"
+                        android:focusable="true" />
             </LinearLayout>
 
-            <!-- C16 空态（§6.16）：插画 → 16 → 标题 → 8 → 说明 -->
+            <!-- C16 绌烘€侊紙搂6.16锛夛細鎻掔敾 鈫?16 鈫?鏍囬 鈫?8 鈫?璇存槑 -->
             <LinearLayout
                 android:id="@+id/empty_state"
                 android:layout_width="match_parent"
@@ -171,7 +189,7 @@
                     android:textColor="@color/text_tertiary" />
             </LinearLayout>
 
-            <!-- C06×N 设备列表（RecyclerView + ListAdapter + DiffUtil，§9 G4） -->
+            <!-- C06脳N 璁惧鍒楄〃锛圧ecyclerView + ListAdapter + DiffUtil锛屄? G4锛?-->
             <androidx.recyclerview.widget.RecyclerView
                 android:id="@+id/device_list"
                 android:layout_width="match_parent"
@@ -181,7 +199,7 @@
         </LinearLayout>
     </ScrollView>
 
-    <!-- C03 底部标签栏：仅 Compact（§6.3/§7.3） -->
+    <!-- C03 搴曢儴鏍囩鏍忥細浠?Compact锛埪?.3/搂7.3锛?-->
     <com.lanscreen.tv.ui.BottomTabBar
         android:id="@+id/bottom_tab"
         android:layout_width="match_parent"
