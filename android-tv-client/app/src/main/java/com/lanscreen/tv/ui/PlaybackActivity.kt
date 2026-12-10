@@ -117,6 +117,8 @@ class PlaybackActivity : AppCompatActivity() {
     private var rxLastPackets = 0L
     private var rxLastFrames = 0L
     private var rxLastSampleMs = 0L
+    /** rx/fps 快照落日志的节流（黑屏排查：区分"没收到流"与"收到流但没解出帧"） */
+    private var lastRxLogMs = 0L
 
     private val statsHandler = object : Runnable {
         override fun run() {
@@ -142,6 +144,13 @@ class PlaybackActivity : AppCompatActivity() {
         // TV 强制深色由 LanApp（Application）统一处理（G14 收敛 1 处）
         setContentView(FormResolver.layoutId(this, "page_playback"))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        // 调试日志上报端点 = 当前连接的 PC（日志传给这台电脑的接收服务器）
+        val deviceHost = intent.getStringExtra(EXTRA_DEVICE_HOST) ?: ""
+        com.lanscreen.tv.diagnostics.AppLog.setUploadHost(deviceHost)
+        com.lanscreen.tv.diagnostics.AppLog.event("ui",
+            "PlaybackActivity onCreate host=$deviceHost id=${intent.getStringExtra(EXTRA_DEVICE_ID)} " +
+                "consent=${intent.getBooleanExtra(EXTRA_NEED_CONSENT, false)}")
 
         surfaceView = findViewById(R.id.video_surface)
         overlay = findViewById(R.id.overlay)
@@ -175,8 +184,11 @@ class PlaybackActivity : AppCompatActivity() {
         val r = StreamReceiver(Protocol.PORT_VIDEO, Protocol.PORT_AUDIO)
         var boundPort = r.start()
         if (boundPort < 0) {
+            com.lanscreen.tv.diagnostics.AppLog.event("media", "媒体端口绑定失败（回退 $Protocol.PORT_VIDEO）")
             showOverlay(getString(R.string.playback_media_bind_fail), false)
             boundPort = Protocol.PORT_VIDEO
+        } else {
+            com.lanscreen.tv.diagnostics.AppLog.event("media", "媒体接收端口绑定 OK videoPort=$boundPort")
         }
         receiver = r
         session.updateVideoPort(boundPort)
@@ -299,6 +311,8 @@ class PlaybackActivity : AppCompatActivity() {
             // 协议已定义）。绝不再拿 AVC 解码器去试 HEVC csd/数据（黑屏根因）。
             if (payloadType == Protocol.PAYLOAD_H265 && !supportsHevc) {
                 Log.e(TAG, "lsc.rx: H.265 流但 TV 无硬解 HEVC → 上报 0x1008 UNSUPPORTED_CODEC")
+                com.lanscreen.tv.diagnostics.AppLog.event("decoder",
+                    "H.265 流但 TV 无硬解 HEVC → 上报 0x1008 并显示不支持提示")
                 // 经 SessionController 的 IO 调度发送（socket 写不能在 UDP 接收线程直连）
                 session.sendErrorToServer(Protocol.ERR_UNSUPPORTED_CODEC, "TV 无硬解 HEVC，无法解码 H.265 流")
                 handler.post {
@@ -361,6 +375,7 @@ class PlaybackActivity : AppCompatActivity() {
             decoder = VideoDecoder(surface).also { d ->
                 d.listener = object : VideoDecoder.Listener {
                     override fun onFirstFrame() {
+                        com.lanscreen.tv.diagnostics.AppLog.event("decoder", "★onFirstFrame 回调 → 隐藏 overlay 露出画面")
                         handler.post {
                             overlay.visibility = View.GONE
                             if (settings.showStats()) setStatsVisible(true)
@@ -424,6 +439,7 @@ class PlaybackActivity : AppCompatActivity() {
     private fun observeSession() {
         uiScope.launch {
             session.state.collect { state ->
+                com.lanscreen.tv.diagnostics.AppLog.event("ui", "会话状态=${state}")
                 when (state) {
                     SessionState.CONNECTING -> showOverlay(
                         getString(R.string.playback_connecting, intent.getStringExtra(EXTRA_DEVICE_NAME) ?: ""), false)
@@ -477,6 +493,8 @@ class PlaybackActivity : AppCompatActivity() {
         session.onSessionReady = { tag, feedbackPort ->
             val r = receiver
             val keys = session.sessionKeys()
+            com.lanscreen.tv.diagnostics.AppLog.event("media",
+                "onSessionReady tag=$tag feedbackPort=$feedbackPort keys=${if (keys != null) "OK" else "null"}")
             if (r != null && keys != null) {
                 r.applySession(tag, keys)
                 feedback?.setSession(tag, keys.ctrlKeyC2S)
@@ -548,6 +566,8 @@ class PlaybackActivity : AppCompatActivity() {
     }
 
     private fun showOverlay(text: String, showRetry: Boolean) {
+        com.lanscreen.tv.diagnostics.AppLog.event("ui",
+            "overlay: \"$text\" retry=$showRetry（用户当前看到的画面提示）")
         overlayText.text = text
         if (!awaitingTrust) {
             btnRetry.text = getString(R.string.playback_retry_now)
@@ -573,6 +593,13 @@ class PlaybackActivity : AppCompatActivity() {
             val dt = now - rxLastSampleMs
             pps = ((packets - rxLastPackets).coerceAtLeast(0) * 1000L / dt).toInt()
             fps = ((frames - rxLastFrames).coerceAtLeast(0) * 1000L / dt).toInt()
+            // 黑屏排查核心数据：每 5 秒打一条 rx/fps 快照（pps>0 fps=0 = 收到包但没解出帧；
+            // pps=0 = 根本没收到媒体流）。日志量可控（12 条/分钟），上传压力可忽略。
+            if (now - lastRxLogMs >= 5000L) {
+                lastRxLogMs = now
+                com.lanscreen.tv.diagnostics.AppLog.event("stats",
+                    "rx快照 pps=$pps fps=$fps 累计包=$packets 累计帧=$frames 状态=${session.state.value}")
+            }
         }
         rxLastPackets = packets
         rxLastFrames = frames
@@ -660,6 +687,7 @@ class PlaybackActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        com.lanscreen.tv.diagnostics.AppLog.event("ui", "PlaybackActivity onDestroy")
         handler.removeCallbacks(statsHandler)
         handler.removeCallbacks(statsAutoHide)
         handler.removeCallbacks(rxTicker)

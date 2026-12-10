@@ -11,6 +11,10 @@ import androidx.appcompat.app.AppCompatDelegate
 class LanApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        // 日志总线最早期初始化：事件直写 + logcat 采集 + 定时上传（见 AppLog 注释）
+        com.lanscreen.tv.diagnostics.AppLog.init(this)
+        com.lanscreen.tv.diagnostics.AppLog.event("app",
+            "进程启动 pid=${android.os.Process.myPid()} version=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})")
         installCrashLogger()
         resetPairingOnLaunch()
         val uiMode = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK
@@ -37,8 +41,10 @@ class LanApp : Application() {
                 .remove("last_device_id")
                 .apply()
             Log.i("LanApp", "启动清理：已清除本机保存的 PC 配对信息（每次启动需重新配对）")
+            com.lanscreen.tv.diagnostics.AppLog.event("pairing", "启动清理：已清除 PC 配对信息")
         } catch (t: Throwable) {
             Log.e("LanApp", "启动清理失败: ${t.javaClass.name}: ${t.message}", t)
+            com.lanscreen.tv.diagnostics.AppLog.event("pairing", "启动清理失败: ${t.message}")
         }
     }
 
@@ -57,6 +63,9 @@ class LanApp : Application() {
                         "${throwable.javaClass.name}: ${throwable.message}",
                     throwable
                 )
+                com.lanscreen.tv.diagnostics.AppLog.event("crash",
+                    "FATAL thread=${thread.name}: ${throwable.javaClass.name}: ${throwable.message}\n" +
+                        android.util.Log.getStackTraceString(throwable))
             } catch (_: Throwable) {}
             previous?.uncaughtException(thread, throwable)
         }

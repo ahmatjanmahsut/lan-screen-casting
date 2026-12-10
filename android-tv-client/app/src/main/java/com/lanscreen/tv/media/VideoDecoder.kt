@@ -247,10 +247,14 @@ class VideoDecoder(private val surface: Surface) {
                 // lsc.rx：codec 名 / 宽高 / csd 长度，一眼确认"解码器是否真的配起来了"
                 Log.i(TAG, "lsc.rx: 解码器就绪 codec=${info.name} mime=$mime ${width}x${height} " +
                     "csd0=${csd0?.size ?: 0}B fps=$fps")
+                com.lanscreen.tv.diagnostics.AppLog.event("decoder",
+                    "解码器就绪 codec=${info.name} mime=$mime ${width}x${height} csd0=${csd0?.size ?: 0}B fps=$fps")
                 listener?.onReconfigured(currentCodec)
                 return true
             } catch (e: Exception) {
                 Log.w(TAG, "lsc.rx: configure 失败 ${info.name}", e)
+                com.lanscreen.tv.diagnostics.AppLog.event("decoder",
+                    "configure 失败 ${info.name}: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
         return false
@@ -339,6 +343,8 @@ class VideoDecoder(private val surface: Surface) {
                     Log.i(TAG, "lsc.rx: 首帧解码输出 size=${info.size} " +
                         "flags=0x${Integer.toHexString(info.flags)} ptsUs=${info.presentationTimeUs} " +
                         "codec=${currentMime ?: "-"}")
+                    com.lanscreen.tv.diagnostics.AppLog.event("decoder",
+                        "★首帧解码输出 size=${info.size} ptsUs=${info.presentationTimeUs} codec=${currentMime ?: "-"}")
                     listener?.onFirstFrame()
                 }
                 // 真实解码耗时：从输入 PTS（单调时钟 us）到输出时刻
@@ -366,6 +372,9 @@ class VideoDecoder(private val surface: Surface) {
             Log.e(TAG, "lsc.rx: 解码异常 errorCode=$code(${codecErrorName(code)}) " +
                 "recoverable=$recoverable transient=${e.isTransient} " +
                 "diagnostic=${e.diagnosticInfo}")
+            com.lanscreen.tv.diagnostics.AppLog.event("decoder",
+                "解码异常 errorCode=$code(${codecErrorName(code)}) recoverable=$recoverable " +
+                    "transient=${e.isTransient} diag=${e.diagnosticInfo}")
             // 通知宿主触发一次关键帧请求（codec 重建后需要新的 IDR 才能出画面）
             val nowMs = SystemClock.elapsedRealtime()
             if (nowMs - lastKeyframeReqMs >= 1000L) {
@@ -388,9 +397,13 @@ class VideoDecoder(private val surface: Surface) {
         val attempt = rebuildAttempts.incrementAndGet()
         if (attempt > 3) {
             running.set(false)
+            com.lanscreen.tv.diagnostics.AppLog.event("decoder",
+                "重建失败上限（第 $attempt 次）→ onError 放弃重建")
             listener?.onError(attempt)
             return
         }
+        com.lanscreen.tv.diagnostics.AppLog.event("decoder",
+            "rebuildOrDegrade 第 $attempt 次 mime=${lastMime ?: "video/avc(默认)"} ${lastWidth}x${lastHeight}")
         try {
             // 复核修复（跨 mime 黑屏之二）：重建永远按 **last* 记忆的 mime**（上一轮成功配置
             // 的编码），绝不拿 currentMime（可能为 null）或当前轮失败的参数跨 mime 配 csd。

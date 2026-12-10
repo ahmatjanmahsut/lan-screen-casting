@@ -171,6 +171,8 @@ class SessionController(
 
     fun connect(deviceId: DeviceInfo) {
         this.device = deviceId
+        com.lanscreen.tv.diagnostics.AppLog.event("session",
+            "connect(${deviceId.name}) host=${deviceId.host}:${deviceId.controlPort} id=${deviceId.id}")
         _lastError.value = null
         _state.value = SessionState.CONNECTING
         _stateText.value = "正在连接 ${deviceId.name}…"
@@ -190,6 +192,8 @@ class SessionController(
         client = c
         observeEvents(c)
         val token = resumeToken
+        com.lanscreen.tv.diagnostics.AppLog.event("session",
+            "startClient videoPort=$videoPort resume=${if (token.isNotEmpty()) "yes(${token.size}B)" else "no"}")
         scope.launch {
             try {
                 _state.value = SessionState.CONNECTING
@@ -213,6 +217,8 @@ class SessionController(
                 scheduleReconnect()
             } catch (e: Exception) {
                 Log.w(TAG, "连接失败", e)
+                com.lanscreen.tv.diagnostics.AppLog.event("session",
+                    "连接失败: ${e.javaClass.simpleName}: ${e.message}")
                 _lastError.value = Protocol.ERR_NETWORK to (e.message ?: "网络错误")
                 _state.value = SessionState.RECONNECTING
                 scheduleReconnect()
@@ -227,15 +233,18 @@ class SessionController(
             c.events.collect { ev ->
                 when (ev) {
                     is ControlEvent.TrustPrompt -> {
+                        com.lanscreen.tv.diagnostics.AppLog.event("session", "状态→TRUST_PROMPT")
                         _state.value = SessionState.TRUST_PROMPT
                         _stateText.value = ev.fingerprint
                     }
                     is ControlEvent.PairingCode -> {
+                        com.lanscreen.tv.diagnostics.AppLog.event("session", "状态→PAIRING policy=${ev.policy}")
                         _pairingPolicy.value = ev.policy
                         _state.value = SessionState.PAIRING
                         _stateText.value = ev.digits
                     }
                     is ControlEvent.PairResult -> {
+                        com.lanscreen.tv.diagnostics.AppLog.event("session", "状态→AUTH（配对成功）")
                         _state.value = SessionState.AUTH
                         _stateText.value = "配对成功，正在认证…"
                     }
@@ -255,6 +264,8 @@ class SessionController(
                         }
                     }
                     is ControlEvent.AuthOk -> {
+                        com.lanscreen.tv.diagnostics.AppLog.event("session",
+                            "状态→STREAMING sessionTag=${ev.sessionTag} feedbackPort=${ev.feedbackPort} resumeToken=${ev.resumeToken.size}B")
                         reconnect.reset()
                         resumeToken = if (ev.resumeToken.isNotEmpty()) ev.resumeToken else ByteArray(0)
                         _state.value = SessionState.STREAMING
@@ -263,9 +274,12 @@ class SessionController(
                     }
                     is ControlEvent.StreamConfigAck -> {
                         negotiatedCodec = com.lanscreen.tv.proto.Codec.from(ev.codec)
+                        com.lanscreen.tv.diagnostics.AppLog.event("session",
+                            "STREAM_CONFIG_ACK codec=${negotiatedCodec} ${ev.width}x${ev.height}@${ev.fps}")
                         _stateText.value = "画质已生效 ${ev.width}x${ev.height}@${ev.fps}"
                     }
                     is ControlEvent.StreamStart -> {
+                        com.lanscreen.tv.diagnostics.AppLog.event("session", "STREAM_START（等待视频流）")
                         _stateText.value = "等待视频流…"
                     }
                     is ControlEvent.LayoutUpdate -> {
@@ -277,6 +291,8 @@ class SessionController(
                         }
                     }
                     is ControlEvent.Error -> {
+                        com.lanscreen.tv.diagnostics.AppLog.event("session",
+                            "ERROR code=0x${Integer.toHexString(ev.code)} text=${ev.text}")
                         _lastError.value = ev.code to ev.text
                         when (ev.code) {
                             Protocol.ERR_IDENTITY_MISMATCH -> {
@@ -309,6 +325,8 @@ class SessionController(
                         }
                     }
                     is ControlEvent.Disconnected -> {
+                        com.lanscreen.tv.diagnostics.AppLog.event("session",
+                            "Disconnected → RECONNECTING（当前状态=${_state.value}）")
                         if (_state.value != SessionState.CLOSED) {
                             _state.value = SessionState.RECONNECTING
                             scheduleReconnect()
@@ -331,6 +349,8 @@ class SessionController(
      */
     private fun authFailSelfHeal(client: ControlClient, text: String, pskMismatch: Boolean) {
         Log.w(TAG, "认证/配对失败，清除本地凭据后重新配对${if (pskMismatch) "（PC 报告 psk_mismatch）" else ""}: $text")
+        com.lanscreen.tv.diagnostics.AppLog.event("session",
+            "自愈：认证/配对失败 pskMismatch=$pskMismatch text=$text")
         try { pinStore.forgetPc() } catch (_: Exception) {}
         resumeToken = ByteArray(0)
         _state.value = SessionState.RECONNECTING
