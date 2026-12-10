@@ -186,17 +186,22 @@ void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
             return;
         }
 
+        // CONFIG 包虽然 keyframe=true，但不是 IDR：它绝不能参与 IDR 合并，也享受不到
+        // 2 倍速率。否则会话启动时"编码器自带的 frameId=0 CONFIG"会被紧跟着注入的
+        // CONFIG（另一个 frameId）当成旧 IDR 删掉，TV 永远收不到参数集（1.3.7 真机回归）。
+        const bool isIdr = packet.keyframe && !packet.configPacket;
         QueuedDatagram q;
         q.bytes = datagram;
         q.enqueuedMs = nowMs;
-        q.idr = packet.keyframe;
+        q.idr = isIdr;
+        q.config = packet.configPacket;
         q.frameId = frameId;
         q.seq = header.packetSeq;
         if (packet.keyframe) {
             // IDR 合并：队列里最多保留一个还没发出的 IDR。旧 IDR 的分片已被部分覆盖/必然
             // 凑不齐，继续排队只会和新 IDR 抢带宽（真机：ABR 掉到 800kbps 后 IDR 越堆越多，
             // TV 连一个关键帧都凑不齐，累计帧永久停在同一個值）。
-            if (m_idrQueued > 0) {
+            if (isIdr && m_idrQueued > 0) {
                 // 注意：目的是合并**不同帧**的 IDR。同一帧的后续分片必须原样追加，
                 // 否则会把刚排进去的前几片当成"旧 IDR"删掉（自测已捕获该回归）。
                 bool sameFrameQueued = false;
@@ -219,7 +224,7 @@ void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
                 }
             }
             m_urgent.push_back(q);
-            ++m_idrQueued;
+            if (isIdr) ++m_idrQueued;
         } else {
             m_pending.push_back(q);
         }
@@ -244,7 +249,8 @@ void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
         // 优先队列（IDR + 重传）：只裁剪非 IDR 的重传分片；IDR 已由合并逻辑保证至多一个
         const size_t maxUrgent = std::max<size_t>(
             160, size_t(rateBytes * kQueueWindowSeconds * 1.5 / proto::kMediaDatagramMax));
-        while (m_urgent.size() > maxUrgent && !m_urgent.empty() && !m_urgent.front().idr) {
+        while (m_urgent.size() > maxUrgent && !m_urgent.empty() && !m_urgent.front().idr &&
+               !m_urgent.front().config) {
             dropQueuedDatagram(m_urgent.front());
             m_urgent.pop_front();
         }

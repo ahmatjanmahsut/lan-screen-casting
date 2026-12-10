@@ -310,6 +310,9 @@ class StreamReceiver(
         // 新 sessionTag 是新 epoch：清空重放窗口、组帧状态与缺片请求节流
         videoReplay.reset()
         audioReplay.reset()
+        // 组帧窗口也必须复位：发送端重建后 frameId 从头开始，旧的 highestFrameId 会把
+        // 新 epoch 的所有分片判成"窗口外旧帧"丢掉（重连后 fps 恒 0 的真机根因）。
+        videoAssembler.reset()
         keyframeGate.reset()
         gapNack.reset()
         consecutiveLostFrames = 0
@@ -329,6 +332,7 @@ class StreamReceiver(
         videoKey = ByteArray(0); videoSalt = ByteArray(0)
         audioKey = ByteArray(0); audioSalt = ByteArray(0)
         videoReplay.reset(); audioReplay.reset()
+        videoAssembler.reset()
         keyframeGate.reset()
         gapNack.reset()
         consecutiveLostFrames = 0

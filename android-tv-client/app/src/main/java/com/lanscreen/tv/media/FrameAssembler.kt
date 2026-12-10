@@ -55,6 +55,19 @@ class FrameAssembler(private val fragSize: Int, private val callback: Callback) 
     private var highestFrameId = -1
     @Volatile private var timeoutMs = FRAME_TIMEOUT_MS
 
+    /**
+     * 新会话 / 编码器重建：清空组帧状态与重排窗口。
+     *
+     * frameId 由发送端单调分配，但**进程/采集组重建后会从头开始**。旧实现不复位
+     * highestFrameId，新 epoch 的所有分片都命中"窗口外旧帧"被永久丢弃——
+     * 真机表现：重连后 rx 包数/解密都正常，fps=0、累计帧不增长，停在"等待视频流"。
+     */
+    @Synchronized
+    fun reset() {
+        pending.clear()
+        highestFrameId = -1
+    }
+
     /** 帧超时自适应：丢包率升高时放宽到 100ms */
     fun setAdaptiveTimeout(lostPermille: Int) {
         timeoutMs = when {
@@ -83,8 +96,17 @@ class FrameAssembler(private val fragSize: Int, private val callback: Callback) 
     fun offer(frameId: Int, fragIndex: Int, fragCount: Int, payload: ByteArray,
               keyframe: Boolean, config: Boolean, marker: Boolean, sendTsUs: Long) {
         if (fragCount < 1 || fragIndex < 0 || fragIndex >= fragCount) return
-        // 窗口外旧帧丢弃
-        if (highestFrameId >= 0 && frameId < highestFrameId - MAX_FRAMES) return
+        // 窗口外分片：
+        // - 普通过期 P 帧 → 丢弃（真正的乱序旧包）
+        // - 关键帧 / CONFIG 出现在窗口后方 → 新 epoch（编码器/采集组重建后 frameId
+        //   从头开始），必须重置窗口；否则整条流被永久丢弃（真机：重连后 fps 恒 0）。
+        if (highestFrameId >= 0 && frameId < highestFrameId - MAX_FRAMES) {
+            if (config || keyframe) {
+                reset()
+            } else {
+                return
+            }
+        }
         val existing = pending[frameId]
         // 同一 frameId 的 fragCount 前后不一致 → 视为畸形帧（与 C++ 行为一致）
         if (existing != null && existing.fragCount != fragCount) return

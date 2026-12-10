@@ -98,6 +98,7 @@ private:
         QByteArray bytes;
         qint64 enqueuedMs = 0;
         bool idr = false;       // 关键帧分片（非重传）→ 触发 2 倍速率
+        bool config = false;    // CONFIG 参数集分片：绝不参与 IDR 合并/队列裁剪
         quint32 frameId = 0;    // 所属帧（整帧丢弃/IDR 合并用）
         quint32 seq = 0;        // packetSeq（丢弃时同步清缓存，避免 NACK 复活）
     };

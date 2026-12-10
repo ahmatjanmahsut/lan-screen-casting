@@ -1110,7 +1110,11 @@ SessionOrchestrator::Group* SessionOrchestrator::createGroup(const ScreenTarget&
                     cfg.config = group->lastConfig;
                     cfg.configPacket = true;
                     cfg.keyframe = true;
-                    cfg.frameId = packet.frameId;
+                    // CONFIG 使用保留 frameId=0，绝不能和随后 IDR 同 frameId：
+                    // 接收端组帧器按 frameId 建 pending，若 CONFIG 和 IDR 同 id，
+                    // 任何一次轻微的 UDP 乱序都会让 CONFIG 被判"fragCount 不一致"丢弃
+                    // （真机：1.3.6 能出画、某个会话起再也收不到 CONFIG）。
+                    cfg.frameId = 0;
                     cfg.ptsUs = packet.ptsUs;
                     cfg.width = packet.width;
                     cfg.height = packet.height;
