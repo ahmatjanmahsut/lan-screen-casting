@@ -86,6 +86,10 @@ class PairingActivity : AppCompatActivity() {
         pill.setState(PillView.State.WAITING_PC, getString(R.string.pill_waiting_pc))
         TvFocus.apply(btnConfirm)
         TvFocus.apply(btnCancel)
+        // TV 初始焦点：此前无 requestFocus()，D-pad 首次按键不生效，用户看不出焦点在哪
+        // （tv_ui_dump 中 focused=true 为 0）。默认焦点给"取消"——与 C17 危险确认一致，
+        // 避免误触"信任此电脑"。
+        btnCancel.requestFocus()
         showOsdIfTv()
 
         startPairing()

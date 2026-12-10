@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 在线更新确认对话框 TV 变体：同 compact 结构，全部取 tv_ 键（X5：tv 变体 @dimen 必须 tv_ 前缀）。
+     左「以后再说」/ 右「立即更新」（primary accent）。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:background="@drawable/bg_dialog"
+    android:padding="@dimen/space_6">
+
+    <TextView
+        android:id="@+id/update_title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:textSize="@dimen/tv_font_section"
+        android:textStyle="bold"
+        android:textColor="@color/text_primary" />
+
+    <TextView
+        android:id="@+id/update_body"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/tv_inline_gap"
+        android:textSize="@dimen/tv_font_caption"
+        android:textColor="@color/text_secondary"
+        android:maxLines="4"
+        android:ellipsize="end" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/tv_section_gap"
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <Button
+            android:id="@+id/update_later"
+            android:layout_width="0dp"
+            android:layout_weight="1.4"
+            android:layout_height="@dimen/tv_button_h"
+            android:background="@drawable/bg_button_secondary"
+            android:text="@string/update_later"
+            android:textColor="@color/accent_text"
+            android:textSize="@dimen/tv_font_button"
+            android:textStyle="bold"
+            android:focusable="true" />
+
+        <Button
+            android:id="@+id/update_now"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="@dimen/tv_button_h"
+            android:layout_marginStart="@dimen/tv_inline_gap"
+            android:background="@drawable/bg_button"
+            android:text="@string/update_now"
+            android:textColor="?attr/colorOnPrimary"
+            android:textSize="@dimen/tv_font_button"
+            android:textStyle="bold"
+            android:focusable="true" />
+    </LinearLayout>
+</LinearLayout>

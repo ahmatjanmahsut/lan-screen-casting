@@ -3,23 +3,44 @@ package com.lanscreen.tv.settings
 import android.os.Bundle
 import android.view.View
 import android.widget.Switch
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import com.lanscreen.tv.R
 import com.lanscreen.tv.proto.Codec
 import com.lanscreen.tv.security.KeystoreAeadStore
 import com.lanscreen.tv.security.ServerPinStore
 import com.lanscreen.tv.ui.DangerConfirmDialog
 import com.lanscreen.tv.ui.FormResolver
+import com.lanscreen.tv.update.UpdateChecker
+import com.lanscreen.tv.update.UpdateDialog
+import com.lanscreen.tv.update.UpdateFlow
+import com.lanscreen.tv.update.UpdateInstallRouter
+import com.lanscreen.tv.update.UpdateInstaller
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * P-A5 设置页（§7.1）：C01→C02→C05 组×5→C09/C10→C17。
  * 危险行（忘记这台电脑 / 清空所有配对）必须经 C17 二次确认（§6.17；SettingsActivity.kt:49-50 旧实现迁移）。
+ * 「检查更新」行（row_check_update）：点击立即检查 GitHub Releases（/releases 列表取最新
+ * android-v*），结果三态反馈（有更新弹 UpdateDialog / 已是最新 / 检查失败稍后再试）；
+ * 确认后走 UpdateFlow 下载 + PackageInstaller 安装。
  */
-class SettingsActivity : AppCompatActivity(), com.lanscreen.tv.ui.DangerConfirmDialog.Listener {
+class SettingsActivity : AppCompatActivity(),
+    com.lanscreen.tv.ui.DangerConfirmDialog.Listener,
+    UpdateDialog.Listener,
+    UpdateFlow.Host {
 
     private lateinit var settings: SettingsStore
     private lateinit var pinStore: ServerPinStore
+
+    /** 检查/下载状态文案（row_check_update 右侧值文本；tv/rail/compact 变体均带该 id） */
+    private var tvCheckUpdateState: TextView? = null
+
+    /** 检查更新重入保护：连续点击不叠加网络任务 */
+    private var checkingUpdate = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -102,13 +123,104 @@ class SettingsActivity : AppCompatActivity(), com.lanscreen.tv.ui.DangerConfirmD
                 confirm = getString(R.string.danger_clear_confirm),
             ).show(supportFragmentManager, "danger_clear")
         }
+
+        // 检查更新（row_forget 附近新增行）：点击立即检查；有更新弹 UpdateDialog
+        tvCheckUpdateState = findViewById(R.id.tv_check_update_state)
+        findViewById<View>(R.id.row_check_update)?.setOnClickListener {
+            checkForUpdate(manual = true)
+        }
+    }
+
+    /**
+     * 检查更新入口。manual=true（设置页点击）：三态反馈（检查中/已是最新/失败稍后再试）；
+     * manual=false（启动静默检查）：失败与无更新都不打扰用户。
+     * 网络在 IO 子线程，结果回主线程；UpdateChecker.check 内部已收敛全部异常。
+     */
+    private fun checkForUpdate(manual: Boolean) {
+        if (checkingUpdate) return
+        checkingUpdate = true
+        if (manual) tvCheckUpdateState?.setText(R.string.update_checking)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val outcome = UpdateChecker.check(com.lanscreen.tv.BuildConfig.VERSION_NAME)
+            launch(Dispatchers.Main) {
+                checkingUpdate = false
+                when (outcome) {
+                    is UpdateChecker.CheckOutcome.Failed -> {
+                        // 三态：检查失败 ≠ 已是最新。手动点击时提示稍后再试；静默检查不弹。
+                        if (manual) tvCheckUpdateState?.setText(R.string.update_check_failed)
+                    }
+                    UpdateChecker.CheckOutcome.UpToDate -> {
+                        if (manual) tvCheckUpdateState?.setText(R.string.update_no_update)
+                    }
+                    is UpdateChecker.CheckOutcome.Available -> {
+                        if (manual) tvCheckUpdateState?.text =
+                            getString(R.string.update_found_title, outcome.version)
+                        // 更新对话框：显示"发现新版本 X.Y.Z（当前 A.B.C）"，确认后下载并安装
+                        UpdateDialog.newInstance(outcome.version, outcome.apkUrl)
+                            .show(supportFragmentManager, "update_confirm")
+                    }
+                }
+            }
+        }
+    }
+
+    /** UpdateDialog 确认回调：走共享 UpdateFlow（下载 → 完整性校验 → PackageInstaller） */
+    override fun onUpdateConfirmed(version: String, apkUrl: String) {
+        UpdateFlow.start(this, applicationContext, this, apkUrl)
+    }
+
+    // ---- UpdateFlow.Host（回调已在主线程） ----
+
+    override fun onDownloadStarted() {
+        tvCheckUpdateState?.setText(R.string.update_downloading)
+    }
+
+    override fun onDownloadProgress(percent: Int) {
+        tvCheckUpdateState?.text = getString(R.string.update_download_progress, percent)
+    }
+
+    override fun onDownloadFailed() {
+        tvCheckUpdateState?.setText(R.string.update_download_failed)
+        Toast.makeText(this, R.string.update_download_failed, Toast.LENGTH_LONG).show()
+    }
+
+    override fun onSessionCommitted() {
+        UpdateFlow.markDone()
+        // 不 Toast：系统确认页即将弹出，避免遮挡
+    }
+
+    override fun onNeedUnknownSourcePermission() {
+        tvCheckUpdateState?.setText(R.string.update_need_unknown_source)
+        Toast.makeText(this, R.string.update_need_unknown_source, Toast.LENGTH_LONG).show()
+        UpdateInstaller(applicationContext).openUnknownSourceSettings()
+    }
+
+    override fun onFailed(message: String) {
+        UpdateFlow.markDone()
+        tvCheckUpdateState?.text = getString(R.string.update_install_failed, message)
+        Toast.makeText(this,
+            getString(R.string.update_install_failed, message), Toast.LENGTH_LONG).show()
+    }
+
+    /** 安装状态广播路由：本页在前台时由 manifest receiver 分发到这里 */
+    override fun onStart() {
+        super.onStart()
+        UpdateInstallRouter.register(this)
+    }
+
+    override fun onStop() {
+        UpdateInstallRouter.unregister(this)
+        super.onStop()
     }
 
     /** C17 确认回调：执行不可逆动作并 Toast（§6.17） */
     override fun onDangerConfirmed(tag: String) {
         when (tag) {
+            // B3：与 ui/MainActivity.kt 的清除配对保持一致 —— 除 forgetPc() 外还要清
+            // "上次设备"，否则自动连接仍会拉起一台已清除凭据、需重新配对的电脑。
             "forget", "clear" -> {
                 pinStore.forgetPc()
+                settings.clearLastDeviceId()
                 Toast.makeText(this, getString(R.string.danger_done_toast), Toast.LENGTH_LONG).show()
             }
         }

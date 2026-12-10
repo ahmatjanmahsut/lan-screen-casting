@@ -11,6 +11,8 @@
 #include "capture/FramePipeline.h"
 #include "capture/GdiDisplaySource.h"
 #include "core/LayoutModel.h"
+#include "core/DeviceRegistry.h"
+#include "core/SessionOrchestrator.h"
 #include "core/WindowsVirtualDisplayProvider.h"
 #include "encode/AnnexB.h"
 #include "encode/EncoderManager.h"
@@ -26,6 +28,7 @@
 #include "net/StreamSender.h"
 #include "protocol/Protocol.h"
 #include "security/Crypto.h"
+#include "update/UpdateChecker.h"
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -47,6 +50,8 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QSysInfo>
+#include <QTemporaryDir>
+#include <QDir>
 #include <QTcpSocket>
 #include <QThread>
 #include <QTimer>
@@ -1904,6 +1909,468 @@ void testControlPairDuringConsent() {
     server.stop();
 }
 
+// ---------------------------------------------------------------- B1/B2/B4 恢复语义
+// 已知设备（PC 侧已有 PSK / identity_pub）：用于模拟"PC 有旧配对"的各种漂移场景。
+class KnownDeviceHost : public StubHost {
+public:
+    QByteArray deviceId;
+    QByteArray storedIdentityPub;
+    QByteArray psk;
+    bool known = true;
+    bool clearOnForget = false;  // true=forget 后视为已清除（身份漂移）；false=保留以便重复模拟
+    int forgetCalls = 0;
+    QByteArray lastForgotten;
+
+    bool lookupDevice(const QByteArray&, bool* blocked, bool* autoAllow, QString* name,
+                      QByteArray* identityPub) override {
+        if (!known) {
+            if (blocked) *blocked = false;
+            if (autoAllow) *autoAllow = false;
+            if (name) *name = QString();
+            if (identityPub) *identityPub = QByteArray();
+            return false;
+        }
+        if (blocked) *blocked = false;
+        if (autoAllow) *autoAllow = true;
+        if (name) *name = QStringLiteral("测试电视");
+        if (identityPub) *identityPub = storedIdentityPub;
+        return true;
+    }
+    QByteArray storedPsk(const QByteArray&) override { return known ? psk : QByteArray(); }
+    void forgetPairing(const QByteArray& id) override {
+        ++forgetCalls;
+        lastForgotten = id;
+        if (clearOnForget) {
+            known = false;
+            psk.clear();
+        }
+    }
+};
+
+struct HelloResult {
+    bool ok = false;
+    QByteArray deviceId;
+    QByteArray nonceC;
+    QByteArray nonceS;
+    QByteArray transcript;
+    QByteArray pairingSecret;
+    crypto::PairKeyMaterial pairKeys;
+};
+
+// 完整 HELLO/HELLO_ACK 交换并派生 pairing_secret / 配对密钥。
+HelloResult doHello(QTcpSocket* socket, FrameReader* reader, const crypto::EcdsaKey& clientIdentity,
+                    const QByteArray& deviceId, quint64 caps) {
+    HelloResult r;
+    r.deviceId = deviceId;
+    r.nonceC = crypto::randomBytes(16);
+    const crypto::EcdhKey clientEph = crypto::EcdhKey::generate();
+    proto::HelloInfo hello;
+    hello.deviceId = deviceId;
+    hello.ephPub = clientEph.publicKey();
+    hello.nonce = r.nonceC;
+    hello.identityPub = clientIdentity.publicKey();
+    hello.mediaPort = 47822;
+    hello.caps = caps;
+    socket->write(proto::buildControlFrame(proto::MsgType::Hello, 1, 0, 0, proto::encodeHello(hello)));
+    socket->flush();
+
+    proto::ControlFrame ackFrame;
+    QByteArray ackBody;
+    if (!reader->readType(proto::MsgType::HelloAck, &ackFrame, &ackBody)) return r;
+    QVector<proto::TlvField> ack;
+    if (!proto::parseTlv(ackBody, &ack)) return r;
+
+    proto::TranscriptInput ti;
+    ti.proto = 1;
+    ti.serverId = proto::tlvBytes(ack, proto::Tag::DeviceId);
+    ti.deviceId = deviceId;
+    ti.identityPubS = proto::tlvBytes(ack, proto::Tag::IdentityPub);
+    ti.identityPubC = clientIdentity.publicKey();
+    ti.ephPubS = proto::tlvBytes(ack, proto::Tag::EphPub);
+    ti.ephPubC = clientEph.publicKey();
+    ti.nonceS = proto::tlvBytes(ack, proto::Tag::Nonce);
+    ti.nonceC = r.nonceC;
+    ti.pairingPolicy = proto::tlvU8(ack, proto::Tag::PairingPolicy, 0);
+    r.transcript = proto::transcriptHash(ti);
+    r.nonceS = ti.nonceS;
+
+    const crypto::EcdhKey serverEph = crypto::EcdhKey::fromPublicKey(ti.ephPubS);
+    if (!serverEph.isValid()) return r;
+    const QByteArray shared = clientEph.deriveShared(serverEph);
+    r.pairingSecret =
+        crypto::hkdfSha256(shared, r.transcript, QByteArrayLiteral("LanScreen-PSK-v1"), 32);
+    r.pairKeys = crypto::PairKeyMaterial::derive(r.pairingSecret, r.transcript);
+    r.ok = r.pairingSecret.size() == 32 && r.pairKeys.keyC2S.size() == 32;
+    return r;
+}
+
+QByteArray makePairConfirmBody(const QByteArray& deviceId, const QByteArray& transcript,
+                               const QByteArray& psk, quint64 caps) {
+    proto::TlvWriter w;
+    w.addBytes(proto::Tag::DeviceId, deviceId);
+    w.addStr(proto::Tag::DeviceName, QStringLiteral("测试电视"));
+    w.addStr(proto::Tag::Model, QStringLiteral("Android TV"));
+    w.addU64(proto::Tag::Caps, caps);
+    w.addU8(proto::Tag::SasAck, 1);
+    QByteArray body = w.take();
+    QByteArray input("LSPAIR1/client");
+    input.append(transcript);
+    input.append(char(0x03));
+    input.append(char(body.size() & 0xFF));
+    input.append(char((body.size() >> 8) & 0xFF));
+    input.append(body);
+    proto::TlvWriter pw;
+    pw.addBytes(proto::Tag::Proof, crypto::hmacSha256(psk, input));
+    return body + pw.take();
+}
+
+// B1：首次解密失败 + 本端有 storedPsk → 明文 ERROR 0x1005 带 psk_mismatch_please_repair；
+//     该恢复路径不计入 5 次/IP 封禁；跨会话阈值兜底为 8。
+void testPskMismatchRecovery() {
+    std::printf("\n== B1: PSK 不一致一次连接内恢复 ==\n");
+    KnownDeviceHost host;
+    host.deviceId = crypto::randomBytes(16);
+    const crypto::EcdsaKey tvIdentity = crypto::EcdsaKey::generate();
+    host.storedIdentityPub = tvIdentity.publicKey();
+    host.psk = crypto::randomBytes(32);
+    host.clearOnForget = false;  // 保留 PSK 以复现"每次重连都撞同一问题"的计数场景
+
+    ControlServer server;
+    const crypto::EcdsaKey identity = crypto::EcdsaKey::generate();
+    const QByteArray serverId = crypto::randomBytes(16);
+    server.setHost(&host);
+    server.setIdentity(serverId, identity);
+    ControlServerOptions options;
+    options.serverId = serverId;
+    options.alias = QStringLiteral("TestPC");
+    options.preferredPort = 0;
+    options.allowFallback = false;
+    QString startError;
+    if (!server.start(options, &startError) || server.port() == 0) {
+        ++g_environmentUnavailable;
+        return;
+    }
+
+    auto runRound = [&](bool inspectCaps) -> QString {
+        QTcpSocket socket;
+        socket.connectToHost(QHostAddress::LocalHost, server.port());
+        if (!socket.waitForConnected(3000)) return QStringLiteral("connect failed");
+        FrameReader reader(&socket);
+        const HelloResult hr =
+            doHello(&socket, &reader, tvIdentity, host.deviceId, proto::caps::kH265Dec);
+        if (!hr.ok) return QStringLiteral("hello failed");
+        if (inspectCaps) {
+            const QVector<ControlSession*> sessions = server.sessions();
+            check(!sessions.isEmpty() && sessions.first()->clientCaps() == proto::caps::kH265Dec,
+                  QStringLiteral("HELLO 的 caps 已解析并存入会话（D1）"));
+        }
+        // 用"仅 pairing_secret 派生"的配对密钥加密：服务端因 storedPsk 组合了 PSK，
+        // 这对密钥必然解不开 → 走 psk mismatch 恢复分支。
+        proto::TlvWriter w;
+        w.addBytes(proto::Tag::DeviceId, host.deviceId);
+        w.addU8(proto::Tag::SasAck, 1);
+        socket.write(sealWith(hr.pairKeys.keyC2S, hr.pairKeys.saltC2S, 1,
+                              proto::MsgType::PairConfirm, w.take()));
+        socket.flush();
+        proto::ControlFrame errFrame;
+        QByteArray errBody;
+        if (!reader.readType(proto::MsgType::Error, &errFrame, &errBody))
+            return QStringLiteral("no error frame");
+        QVector<proto::TlvField> f;
+        if (!proto::parseTlv(errBody, &f)) return QStringLiteral("bad error tlv");
+        const quint16 code = proto::tlvU16(f, proto::Tag::ErrorCode, 0);
+        const QString text = proto::tlvStr(f, proto::Tag::ErrorText);
+        const bool plaintext = (errFrame.flags & proto::kFlagEncrypted) == 0;
+        if (!plaintext) return QStringLiteral("error frame encrypted (peer cannot read it)");
+        if (code != proto::ErrAuthFailed) return QStringLiteral("code=0x%1").arg(int(code), 4, 16);
+        if (errFrame.status != proto::ErrAuthFailed) return QStringLiteral("status mismatch");
+        if (!text.contains(QStringLiteral("psk_mismatch_please_repair")))
+            return QStringLiteral("missing marker: %1").arg(text);
+        socket.disconnectFromHost();
+        return QString();
+    };
+
+    const QString firstError = runRound(true);
+    check(firstError.isEmpty(), QStringLiteral("首次解密失败即回明文 0x1005 + psk_mismatch_please_repair"),
+          firstError);
+    check(host.forgetCalls == 1 && host.lastForgotten == host.deviceId,
+          QStringLiteral("PSK 不一致时自动清除本端旧配对"));
+
+    bool roundsOk = true;
+    QString roundsDetail;
+    for (int i = 0; i < 4; ++i) {
+        const QString err = runRound(false);
+        if (!err.isEmpty()) {
+            roundsOk = false;
+            roundsDetail = QStringLiteral("第 %1 轮: %2").arg(i + 2).arg(err);
+            break;
+        }
+    }
+    check(roundsOk, QStringLiteral("重复 PSK 恢复路径均返回明确错误（5 次连接）"), roundsDetail);
+    const QString peerIp = QHostAddress(QHostAddress::LocalHost).toString();
+    check(!server.isBanned(peerIp),
+          QStringLiteral("psk_mismatch 恢复流程不计入 5 次/IP 封禁"),
+          QStringLiteral("ip=%1 banned=1").arg(peerIp));
+    server.stop();
+}
+
+// B2：HELLO identity 公钥漂移 → 0x100D + 自动 forget（不再保留 stale 注册项）。
+void testIdentityMismatchAutoForget() {
+    std::printf("\n== B2: 0x100D 身份漂移自动 forget ==\n");
+    KnownDeviceHost host;
+    host.deviceId = crypto::randomBytes(16);
+    const crypto::EcdsaKey oldIdentity = crypto::EcdsaKey::generate();
+    const crypto::EcdsaKey newIdentity = crypto::EcdsaKey::generate();
+    host.storedIdentityPub = oldIdentity.publicKey();
+    host.psk = crypto::randomBytes(32);
+    host.clearOnForget = true;
+
+    ControlServer server;
+    const crypto::EcdsaKey serverIdentity = crypto::EcdsaKey::generate();
+    const QByteArray serverId = crypto::randomBytes(16);
+    server.setHost(&host);
+    server.setIdentity(serverId, serverIdentity);
+    ControlServerOptions options;
+    options.serverId = serverId;
+    options.alias = QStringLiteral("TestPC");
+    options.preferredPort = 0;
+    options.allowFallback = false;
+    QString startError;
+    if (!server.start(options, &startError) || server.port() == 0) {
+        ++g_environmentUnavailable;
+        return;
+    }
+
+    QTcpSocket socket;
+    socket.connectToHost(QHostAddress::LocalHost, server.port());
+    check(socket.waitForConnected(3000), QStringLiteral("TCP 连接"));
+    FrameReader reader(&socket);
+    const crypto::EcdhKey clientEph = crypto::EcdhKey::generate();
+    proto::HelloInfo hello;
+    hello.deviceId = host.deviceId;
+    hello.ephPub = clientEph.publicKey();
+    hello.nonce = crypto::randomBytes(16);
+    hello.identityPub = newIdentity.publicKey();  // 与 storedIdentityPub 不同
+    hello.mediaPort = 47822;
+    hello.caps = proto::caps::kH265Dec;
+    socket.write(proto::buildControlFrame(proto::MsgType::Hello, 1, 0, 0, proto::encodeHello(hello)));
+    socket.flush();
+
+    proto::ControlFrame firstFrame;
+    QByteArray firstBody;
+    check(reader.read(&firstFrame, &firstBody),
+          QStringLiteral("identity 漂移时服务端立即回帧（未进入 HELLO_ACK/确认流程）"));
+    check(firstFrame.msgType() == proto::MsgType::Error,
+          QStringLiteral("首帧是 ERROR（0x100D）"),
+          QStringLiteral("type=0x%1").arg(int(firstFrame.type), 2, 16));
+    QVector<proto::TlvField> f;
+    proto::parseTlv(firstBody, &f);
+    const quint16 code = proto::tlvU16(f, proto::Tag::ErrorCode, 0);
+    const QString text = proto::tlvStr(f, proto::Tag::ErrorText);
+    check(code == proto::ErrIdentityMismatch, QStringLiteral("错误码 0x100D"),
+          QStringLiteral("code=0x%1").arg(int(code), 4, 16));
+    check(text.contains(QStringLiteral("已清除旧配对")),
+          QStringLiteral("error_text 明确说明已清除旧配对"), text);
+    check(host.forgetCalls == 1 && host.lastForgotten == host.deviceId,
+          QStringLiteral("自动 forget 命中同一 deviceId"));
+    check(!host.known, QStringLiteral("stale 注册项已清除（下次握手退回人工确认）"));
+
+    socket.disconnectFromHost();
+    server.stop();
+}
+
+// D1：clampConfig/AUTO 按 TV caps + PC 硬 HEVC 解析（caps 有/无 H265_DEC 各一例）。
+void testCodecNegotiationByCaps() {
+    std::printf("\n== D1: 流配置 codec 按 caps/硬编协商 ==\n");
+    StreamConfig autoReq;
+    autoReq.codec = Codec::Auto;
+    autoReq.width = 1920;
+    autoReq.height = 1080;
+    autoReq.fps = 60;
+    autoReq.bitrateKbps = 16000;
+    autoReq.gopMs = 2000;
+
+    const quint64 capsBoth = proto::caps::kH264Dec | proto::caps::kH265Dec;
+    const quint64 capsH264Only = proto::caps::kH264Dec;
+    quint16 err = 0;
+    QString text;
+
+    StreamConfig withCaps = SessionOrchestrator::negotiateStreamConfig(autoReq, 50000, capsBoth, true,
+                                                                      &err, &text);
+    check(withCaps.codec == Codec::H265 && err == 0,
+          QStringLiteral("AUTO + TV 有 H265_DEC + PC 硬 HEVC → H265"),
+          QStringLiteral("codec=%1 err=0x%2").arg(int(withCaps.codec)).arg(int(err), 4, 16));
+
+    err = 0;
+    text.clear();
+    StreamConfig withoutH265 = SessionOrchestrator::negotiateStreamConfig(autoReq, 50000,
+                                                                         capsH264Only, true, &err,
+                                                                         &text);
+    check(withoutH265.codec == Codec::H264 && err == 0,
+          QStringLiteral("AUTO + caps 无 H265_DEC → H264"),
+          QStringLiteral("codec=%1 err=0x%2").arg(int(withoutH265.codec)).arg(int(err), 4, 16));
+
+    err = 0;
+    text.clear();
+    StreamConfig noPcHw = SessionOrchestrator::negotiateStreamConfig(autoReq, 50000, capsBoth, false,
+                                                                   &err, &text);
+    check(noPcHw.codec == Codec::H264 && err == 0,
+          QStringLiteral("AUTO + PC 无硬 HEVC → H264"),
+          QStringLiteral("codec=%1 err=0x%2").arg(int(noPcHw.codec)).arg(int(err), 4, 16));
+
+    StreamConfig explicitH265;
+    explicitH265.codec = Codec::H265;
+    err = 0;
+    text.clear();
+    StreamConfig downgraded = SessionOrchestrator::negotiateStreamConfig(explicitH265, 50000,
+                                                                        capsH264Only, true, &err,
+                                                                        &text);
+    check(downgraded.codec == Codec::H264 && err == proto::ErrUnsupportedCodec && !text.isEmpty(),
+          QStringLiteral("显式 H265 但 caps 无 H265_DEC → 回填 H264 + 0x1008"),
+          QStringLiteral("codec=%1 err=0x%2 text=%3").arg(int(downgraded.codec)).arg(int(err), 4, 16).arg(text));
+
+    err = 0;
+    text.clear();
+    StreamConfig downgradedHw = SessionOrchestrator::negotiateStreamConfig(explicitH265, 50000,
+                                                                          capsBoth, false, &err,
+                                                                          &text);
+    check(downgradedHw.codec == Codec::H264 && err == proto::ErrUnsupportedCodec && !text.isEmpty(),
+          QStringLiteral("显式 H265 但 PC 无硬 HEVC → 回填 H264 + 0x1008"),
+          QStringLiteral("err=0x%1").arg(int(err), 4, 16));
+}
+
+// B4：forget 后 resume token 立即作废（不等 30s 自然过期）。
+void testResumeTokenRevocation() {
+    std::printf("\n== B4: forget 撤销 resume token ==\n");
+    StubHost host;
+    ControlServer server;
+    const crypto::EcdsaKey identity = crypto::EcdsaKey::generate();
+    const QByteArray serverId = crypto::randomBytes(16);
+    server.setHost(&host);
+    server.setIdentity(serverId, identity);
+    ControlServerOptions options;
+    options.serverId = serverId;
+    options.alias = QStringLiteral("TestPC");
+    options.preferredPort = 0;
+    options.allowFallback = false;
+    QString startError;
+    if (!server.start(options, &startError) || server.port() == 0) {
+        ++g_environmentUnavailable;
+        return;
+    }
+
+    QTcpSocket socket;
+    socket.connectToHost(QHostAddress::LocalHost, server.port());
+    if (!socket.waitForConnected(3000)) {
+        ++g_environmentUnavailable;
+        server.stop();
+        return;
+    }
+    FrameReader reader(&socket);
+    const crypto::EcdsaKey tvIdentity = crypto::EcdsaKey::generate();
+    const QByteArray deviceId = crypto::randomBytes(16);
+    const HelloResult hr = doHello(&socket, &reader, tvIdentity, deviceId,
+                                   proto::caps::kH264Dec | proto::caps::kH265Dec);
+    check(hr.ok, QStringLiteral("HELLO 完成并派生配对密钥"));
+    if (!hr.ok) {
+        server.stop();
+        return;
+    }
+
+    socket.write(sealWith(hr.pairKeys.keyC2S, hr.pairKeys.saltC2S, 1, proto::MsgType::PairConfirm,
+                          makePairConfirmBody(deviceId, hr.transcript, hr.pairingSecret,
+                                              proto::caps::kH264Dec | proto::caps::kH265Dec)));
+    socket.flush();
+    proto::ControlFrame resultFrame;
+    QByteArray resultBody;
+    check(reader.readType(proto::MsgType::PairResult, &resultFrame, &resultBody),
+          QStringLiteral("配对完成（PAIR_RESULT）"));
+
+    const QByteArray nonceC2 = crypto::randomBytes(16);
+    QByteArray authBody;
+    {
+        proto::TlvWriter w;
+        w.addBytes(proto::Tag::DeviceId, deviceId);
+        w.addBytes(proto::Tag::Nonce, nonceC2);
+        w.addU16(proto::Tag::MediaPort, 47822);
+        QByteArray proofIn("LSAUTH1");
+        proofIn.append(deviceId);
+        proofIn.append(nonceC2);
+        proofIn.append(hr.nonceS);
+        w.addBytes(proto::Tag::Proof, crypto::hmacSha256(hr.pairingSecret, proofIn));
+        authBody = w.take();
+    }
+    socket.write(sealWith(hr.pairKeys.keyC2S, hr.pairKeys.saltC2S, 2, proto::MsgType::AuthReq,
+                          authBody));
+    socket.flush();
+    proto::ControlFrame okFrame;
+    QByteArray okBody;
+    check(reader.readType(proto::MsgType::AuthOk, &okFrame, &okBody),
+          QStringLiteral("认证完成（AUTH_OK）"));
+    const crypto::SessionKeyMaterial sessionKeys =
+        crypto::SessionKeyMaterial::derive(hr.pairingSecret, nonceC2, hr.nonceS);
+    QByteArray okPlain;
+    const bool okOpened = openWith(sessionKeys.ctrlKeyS2C, sessionKeys.ctrlSaltS2C, okFrame.seq,
+                                   okFrame, &okPlain);
+    check(okOpened, QStringLiteral("AUTH_OK 可用会话密钥解密"));
+    QVector<proto::TlvField> okFields;
+    proto::parseTlv(okPlain, &okFields);
+    const QByteArray resumeToken = proto::tlvBytes(okFields, proto::Tag::ResumeToken);
+    check(resumeToken.size() == 16, QStringLiteral("AUTH_OK 含 16B resume token"));
+    if (resumeToken.size() != 16) {
+        server.stop();
+        return;
+    }
+
+    const QByteArray nonceC3 = crypto::randomBytes(16);
+    auto connectAndResume = [&](QTcpSocket* s) {
+        s->connectToHost(QHostAddress::LocalHost, server.port());
+        if (!s->waitForConnected(3000)) return;
+        proto::TlvWriter w;
+        w.addBytes(proto::Tag::ResumeToken, resumeToken);
+        w.addBytes(proto::Tag::Nonce, nonceC3);
+        s->write(proto::buildControlFrame(proto::MsgType::ResumeReq, 0, 0, 0, w.take()));
+        s->flush();
+    };
+
+    // 撤销前：token 有效，RESUME_REQ → RESUME_OK（明文）
+    QTcpSocket resumeBefore;
+    connectAndResume(&resumeBefore);
+    {
+        FrameReader rr(&resumeBefore);
+        proto::ControlFrame f;
+        QByteArray b;
+        check(rr.readType(proto::MsgType::ResumeOk, &f, &b, 2000),
+              QStringLiteral("撤销前 resume token 有效（收到 RESUME_OK）"));
+    }
+
+    // forget 路径的等效接口：按 deviceId 撤销全部 resume token/幂等缓存
+    server.revokeResumeTokens(deviceId);
+
+    // 撤销后：同一 token + nonce 必须立即失效（0x100B），不能等到 30s 过期
+    QTcpSocket resumeAfter;
+    connectAndResume(&resumeAfter);
+    {
+        FrameReader rr(&resumeAfter);
+        proto::ControlFrame f;
+        QByteArray b;
+        const bool got = rr.read(&f, &b, 2000);
+        check(got && f.msgType() == proto::MsgType::Error,
+              QStringLiteral("撤销后 RESUME_REQ 被拒（ERROR）"),
+              QStringLiteral("type=0x%1").arg(int(f.type), 2, 16));
+        QVector<proto::TlvField> ef;
+        proto::parseTlv(b, &ef);
+        const quint16 code = proto::tlvU16(ef, proto::Tag::ErrorCode, 0);
+        check(code == proto::ErrResumeExpired, QStringLiteral("错误码 0x100B（RESUME_EXPIRED）"),
+              QStringLiteral("code=0x%1").arg(int(code), 4, 16));
+    }
+
+    resumeBefore.disconnectFromHost();
+    resumeAfter.disconnectFromHost();
+    socket.disconnectFromHost();
+    server.stop();
+}
+
 // ---------------------------------------------------------------- UDP 视频发送
 void testStreamSender() {
     std::printf("\n== UDP 视频分片/加密 ==\n");
@@ -2555,6 +3022,89 @@ static void probeMf() {
     }
 }
 
+// ---------------------------------------------------------------- 显示模式选择
+// 设备匹配后不自动定副屏方式：按设备记「复制/扩展」偏好并持久化；
+// 扩展需虚拟显示驱动，未装驱动时切换必须明确失败而非静默回退。
+void testDisplayMode() {
+    std::printf("\n== 显示模式（按设备） ==\n");
+
+    // 1) DeviceRegistry 持久化往返
+    {
+        QTemporaryDir dir;
+        check(dir.isValid(), QStringLiteral("临时目录可用"));
+        const QString path = QDir(dir.path()).filePath(QStringLiteral("devices.json"));
+        DeviceRegistry reg;
+        check(reg.load(path), QStringLiteral("空设备表加载"));
+
+        DeviceInfo info;
+        info.id = QStringLiteral("aa11bb22cc33dd44");
+        info.name = QStringLiteral("客厅电视");
+        reg.upsert(info, true, false);
+
+        check(!reg.find(info.id)->extendMode.has_value(),
+              QStringLiteral("新设备默认无模式偏好（沿用复制）"));
+        check(reg.setExtendMode(info.id, true), QStringLiteral("设置扩展模式"));
+        check(reg.find(info.id)->extendMode.value_or(false),
+              QStringLiteral("扩展模式已写入"));
+        check(reg.setExtendMode(info.id, false), QStringLiteral("设置复制模式"));
+        check(!reg.find(info.id)->extendMode.value_or(true),
+              QStringLiteral("复制模式已写入"));
+        check(!reg.setExtendMode(QStringLiteral("nonexistent"), true),
+              QStringLiteral("未知设备拒绝设置"));
+
+        // 重开验证落盘
+        DeviceRegistry reg2;
+        check(reg2.load(path), QStringLiteral("重新加载设备表"));
+        check(reg2.find(info.id)->extendMode.has_value() &&
+                  !reg2.find(info.id)->extendMode.value_or(true),
+              QStringLiteral("复制模式持久化往返"));
+    }
+
+    // 2) SessionOrchestrator::displayMode 解析优先级
+    {
+        QTemporaryDir dir;
+        DeviceRegistry reg;
+        const QString path = QDir(dir.path()).filePath(QStringLiteral("devices.json"));
+        reg.load(path);
+        DeviceInfo info;
+        info.id = QStringLiteral("bb22cc33dd44ee55");
+        reg.upsert(info, true, false);
+
+        SessionOrchestrator orch(&reg, nullptr);
+        check(orch.displayMode(info.id) == SessionOrchestrator::DisplayMode::Mirror,
+              QStringLiteral("无偏好时默认复制"));
+
+        check(orch.setDeviceMode(info.id, SessionOrchestrator::DisplayMode::Extend),
+              QStringLiteral("setDeviceMode 成功"));
+        check(orch.displayMode(info.id) == SessionOrchestrator::DisplayMode::Extend,
+              QStringLiteral("扩展覆盖生效"));
+        // 运行时覆盖写入 registry，也应持久化
+        check(reg.find(info.id)->extendMode.value_or(false),
+              QStringLiteral("运行时覆盖同步写 registry"));
+
+        check(orch.setDeviceMode(info.id, SessionOrchestrator::DisplayMode::Mirror),
+              QStringLiteral("切回复制"));
+        check(orch.displayMode(info.id) == SessionOrchestrator::DisplayMode::Mirror,
+              QStringLiteral("复制覆盖生效"));
+        // 空设备 id
+        check(!orch.setDeviceMode(QString(), SessionOrchestrator::DisplayMode::Extend),
+              QStringLiteral("空设备 id 拒绝"));
+    }
+
+    // 3) 未初始化编排器：applyDisplayMode 幂等 + 非幂等行为
+    {
+        SessionOrchestrator orch(nullptr, nullptr);
+        QString err;
+        // 同模式重复请求直接成功（幂等短路）
+        check(orch.applyDisplayMode(QStringLiteral("cc33"), SessionOrchestrator::DisplayMode::Mirror, &err),
+              QStringLiteral("同模式切换幂等成功"));
+        // 未初始化 targets 时切扩展：失败但给出原因，不得崩溃
+        check(!orch.applyDisplayMode(QStringLiteral("cc33"), SessionOrchestrator::DisplayMode::Extend, &err),
+              QStringLiteral("无驱动时切扩展失败"));
+        check(!err.isEmpty(), QStringLiteral("失败必须给出原因"), err);
+    }
+}
+
 // ---------------------------------------------------------------- 虚拟显示（扩展屏）
 // 覆盖"TV 当第二显示器"的接入层：识别虚拟屏、模式挑选、本机驱动状态。
 void testVirtualDisplay() {
@@ -2612,6 +3162,85 @@ void testVirtualDisplay() {
     check(!real.deviceName.isEmpty(), QStringLiteral("虚拟屏设备名非空"));
 }
 
+// ---------------------------------------------------------------- 在线更新
+// 只测纯函数（版本比较 / Release JSON 解析），网络下载不在自测范围内。
+void testUpdateVersionCompare() {
+    std::printf("\n== 在线更新：版本比较 ==\n");
+    check(UpdateChecker::compareVersions(QStringLiteral("1.2.0"), QStringLiteral("1.1.0")) > 0,
+          QStringLiteral("1.2.0 > 1.1.0"));
+    check(UpdateChecker::compareVersions(QStringLiteral("1.1.0"), QStringLiteral("1.1.0")) == 0,
+          QStringLiteral("1.1.0 == 1.1.0"));
+    check(UpdateChecker::compareVersions(QStringLiteral("1.0.9"), QStringLiteral("1.1.0")) < 0,
+          QStringLiteral("1.0.9 < 1.1.0"));
+    check(UpdateChecker::compareVersions(QStringLiteral("1.1"), QStringLiteral("1.0.15")) > 0,
+          QStringLiteral("1.1 > 1.0.15（段数不同）"));
+    check(UpdateChecker::compareVersions(QStringLiteral("1.1"), QStringLiteral("1.1.0")) == 0,
+          QStringLiteral("1.1 == 1.1.0（缺段按 0）"));
+
+    check(UpdateChecker::versionFromTag(QStringLiteral("windows-v1.2.0")) == QStringLiteral("1.2.0"),
+          QStringLiteral("tag windows-v1.2.0 -> 1.2.0"));
+    check(UpdateChecker::versionFromTag(QStringLiteral("nightly")).isEmpty(),
+          QStringLiteral("无法解析的 tag 返回空串"));
+}
+
+void testUpdateAssetPick() {
+    std::printf("\n== 在线更新：Release JSON 解析 ==\n");
+
+    // 固定 GitHub releases/latest 响应（形状与真实响应一致，只保留解析用字段）。
+    const QByteArray releaseJson = QByteArray(R"JSON({
+  "url": "https://api.github.com/repos/ahmatjanmahsut/lan-screen-casting/releases/1",
+  "tag_name": "windows-v1.2.0",
+  "name": "LanScreen Windows 1.2.0",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {"name": "source.zip", "browser_download_url": "https://example.invalid/source.zip", "size": 11},
+    {"name": "lanscreen_portable_setup.exe", "browser_download_url": "https://example.invalid/portable.exe", "size": 22},
+    {"name": "lanscreen.exe", "browser_download_url": "https://example.invalid/plain.exe", "size": 33},
+    {"name": "LanScreen-Setup-1.2.0.exe", "browser_download_url": "https://github.com/ahmatjanmahsut/lan-screen-casting/releases/download/windows-v1.2.0/LanScreen-Setup-1.2.0.exe", "size": 4567},
+    {"name": "LanScreen-Setup-1.2.0.exe.sha256", "browser_download_url": "https://example.invalid/sha256", "size": 80}
+  ]
+})JSON");
+
+    QString error = QStringLiteral("(未清零)");
+    const UpdateRelease release = UpdateChecker::parseReleaseJson(releaseJson, &error);
+    check(release.found, QStringLiteral("解析成功且找到安装包"));
+    check(error.isEmpty(), QStringLiteral("成功时 error 为空"), error);
+    check(release.version == QStringLiteral("1.2.0"), QStringLiteral("从 tag_name 解析版本 1.2.0"),
+          release.version);
+    check(release.assetName == QStringLiteral("LanScreen-Setup-1.2.0.exe"),
+          QStringLiteral("优先选 LanScreen-Setup-*.exe（跳过裸 exe / .sha256）"),
+          release.assetName);
+    check(release.downloadUrl.endsWith(QStringLiteral("/LanScreen-Setup-1.2.0.exe")),
+          QStringLiteral("下载直链取自 browser_download_url"), release.downloadUrl);
+    check(release.assetSize == 4567, QStringLiteral("资产大小 4567 字节"),
+          QString::number(release.assetSize));
+
+    // 退化匹配：只有名字含 setup 的 exe
+    const QByteArray fallbackJson = QByteArray(R"JSON({
+  "tag_name": "windows-v1.2.0",
+  "assets": [
+    {"name": "lanscreen_portable_setup.exe", "browser_download_url": "https://example.invalid/portable.exe", "size": 22}
+  ]
+})JSON");
+    const UpdateRelease fallback = UpdateChecker::parseReleaseJson(fallbackJson, nullptr);
+    check(fallback.found && fallback.downloadUrl == QStringLiteral("https://example.invalid/portable.exe"),
+          QStringLiteral("没有标准命名时退化匹配 setup.exe"), fallback.assetName);
+
+    // 没有 exe：必须明确失败，不能给出空直链当成功
+    const QByteArray noExeJson = QByteArray(R"JSON({
+  "tag_name": "windows-v1.2.0",
+  "assets": [{"name": "source.zip", "browser_download_url": "https://example.invalid/source.zip"}]
+})JSON");
+    const UpdateRelease noExe = UpdateChecker::parseReleaseJson(noExeJson, nullptr);
+    check(!noExe.found && !noExe.error.isEmpty(), QStringLiteral("无 exe asset 时报错"), noExe.error);
+
+    // GitHub 404 / 限流响应：找到 tag 为空，但不得崩溃
+    const QByteArray notFound = QByteArray(R"JSON({"message": "Not Found"})JSON");
+    const UpdateRelease missing = UpdateChecker::parseReleaseJson(notFound, nullptr);
+    check(!missing.found && !missing.error.isEmpty(), QStringLiteral("404 响应解析为失败"), missing.error);
+}
+
 // ---------------------------------------------------------------- main
 int main(int argc, char* argv[]) {
     setvbuf(stdout, nullptr, _IONBF, 0);  // 便于崩溃时保留输出
@@ -2636,6 +3265,9 @@ int main(int argc, char* argv[]) {
     testProtocol();
     testCrypto();
     testLayout();
+    testUpdateVersionCompare();
+    testUpdateAssetPick();
+    testDisplayMode();
     testCapture(skipCapture);
     testGdiCapture(skipCapture);
     testCaptureFallback(skipCapture);
@@ -2652,6 +3284,10 @@ int main(int argc, char* argv[]) {
     testFeedbackKeyframe();
     if (!skipControl) testControlLoopback();
     if (!skipControl) testControlPairDuringConsent();
+    testCodecNegotiationByCaps();
+    if (!skipControl) testPskMismatchRecovery();
+    if (!skipControl) testIdentityMismatchAutoForget();
+    if (!skipControl) testResumeTokenRevocation();
 
     std::printf("\n==== 结果：%d 通过，%d 失败，%d 环境跳过 ====\n", g_passes, g_failures,
                 g_environmentUnavailable);

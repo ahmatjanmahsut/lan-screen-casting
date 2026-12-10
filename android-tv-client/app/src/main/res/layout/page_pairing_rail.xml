@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- P-A2 配对 rail（Medium/Expanded 共用，§7.1） -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
@@ -103,6 +104,7 @@
                     android:layout_weight="1"
                     android:layout_height="@dimen/button_h"
                     android:background="@drawable/bg_button_secondary"
+                    app:backgroundTint="@null"
                     android:text="@string/action_cancel"
                     android:textColor="@color/accent_text"
                     android:textSize="@dimen/font_button"

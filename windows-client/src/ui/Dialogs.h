@@ -23,4 +23,14 @@ public:
                         Token accent = Token::AccentText);
 };
 
+// 是/否确认（非危险操作，如“下载并安装更新”）：默认焦点在「取消」，Esc 取消。
+class QuestionDialog : public OverlayDialog {
+public:
+    QuestionDialog(QWidget* parent, const QString& title, const QString& body,
+                   const QString& confirmText, const QString& cancelText = QStringLiteral("取消"));
+    // 返回 true 表示用户点了确认。
+    static bool ask(QWidget* parent, const QString& title, const QString& body,
+                    const QString& confirmText);
+};
+
 }  // namespace lsc

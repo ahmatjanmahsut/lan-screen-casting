@@ -31,16 +31,22 @@ class BottomTabBar @JvmOverloads constructor(
         View.inflate(context, R.layout.view_bottom_tab_bar, this)
         val container = findViewById<LinearLayout>(R.id.tab_container)
         val entries = listOf(
+            // DuplicateIds 门禁（lintVitalRelease）：同一布局内 id 必须唯一，
+            // icon/label 按页命名（tab_devices 组保持通用 tab_icon/tab_label 命名会重复）。
             Triple(R.id.tab_devices, R.drawable.ic_nav_devices, R.string.nav_devices),
             Triple(R.id.tab_playback, R.drawable.ic_nav_playback, R.string.nav_playback),
             Triple(R.id.tab_settings, R.drawable.ic_nav_settings, R.string.nav_settings),
         )
+        val iconIds = intArrayOf(
+            R.id.tab_icon, R.id.tab_icon_playback, R.id.tab_icon_settings)
+        val labelIds = intArrayOf(
+            R.id.tab_label, R.id.tab_label_playback, R.id.tab_label_settings)
         entries.forEachIndexed { index, (id, iconRes, labelRes) ->
             val root = findViewById<LinearLayout>(id)
             val holder = TabHolder(
                 root,
-                root.findViewById(R.id.tab_icon),
-                root.findViewById(R.id.tab_label),
+                root.findViewById(iconIds[index]),
+                root.findViewById(labelIds[index]),
                 index,
             )
             holder.icon.setImageResource(iconRes)
@@ -62,6 +68,11 @@ class BottomTabBar @JvmOverloads constructor(
                 getColor(if (active) R.color.accent_text else R.color.text_secondary)
             )
             t.label.setTextColor(getColor(if (active) R.color.accent_text else R.color.text_secondary))
+            // 选中背景指示（§6.3）：此前仅改图标/文字颜色，手机上读不出"当前页"。
+            // 选中 = bg_elevated_2 圆角块（inset 留边，不铺满整格）；未选中 = 透明 + 按下涟漪。
+            t.root.setBackgroundResource(
+                if (active) R.drawable.bg_tab_selected else R.drawable.bg_nav_item
+            )
         }
         if (notify) onTabSelected?.invoke(index)
     }

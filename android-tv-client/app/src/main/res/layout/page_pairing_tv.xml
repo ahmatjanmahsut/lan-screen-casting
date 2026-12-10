@@ -2,6 +2,7 @@
 <!-- P-A2 配对 TV（§7.1）：font_code 64sp 验算 315dp ≤ 672dp 内容宽（§5.4）；全部 tv_ 键。
      TV 焦点顺序（§7.1）：C12（只读，不可聚焦）→ C08 取消/信任 → 返回。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
@@ -9,7 +10,8 @@
 
     <ScrollView
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
         android:fillViewport="true"
         android:scrollbars="none">
 
@@ -109,38 +111,49 @@
                 android:visibility="gone"
                 android:focusable="false"
                 android:importantForAccessibility="no" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/tv_section_gap"
-                android:orientation="horizontal">
-
-                <Button
-                    android:id="@+id/btn_cancel"
-                    android:layout_width="0dp"
-                    android:layout_weight="1"
-                    android:layout_height="@dimen/tv_button_h"
-                    android:background="@drawable/bg_button_secondary"
-                    android:text="@string/action_cancel"
-                    android:textColor="@color/accent_text"
-                    android:textSize="@dimen/tv_font_button"
-                    android:textStyle="bold"
-                    android:focusable="true" />
-
-                <Button
-                    android:id="@+id/btn_confirm"
-                    android:layout_width="0dp"
-                    android:layout_weight="1.4"
-                    android:layout_height="@dimen/tv_button_h"
-                    android:layout_marginStart="@dimen/tv_inline_gap"
-                    android:background="@drawable/bg_button"
-                    android:text="@string/pairing_trust_confirm"
-                    android:textColor="@color/text_primary"
-                    android:textSize="@dimen/tv_font_button"
-                    android:textStyle="bold"
-                    android:focusable="true" />
-            </LinearLayout>
         </LinearLayout>
     </ScrollView>
+
+    <!-- 按钮区固定在滚动区之外（自适应修复）：
+         TV 960x540dp 面板可用高 444dp，而本页内容累计约 659dp（标题 48 + 状态 30 + 码提示 54
+         + 配对码 121 + 胶囊 60 + 指纹标签 54 + 指纹 32 + OSD 68 + 按钮 96），溢出约 215dp。
+         按钮原在 ScrollView 内，1080p 下被推到屏幕外不可见（必须滚动才能看到）。
+         现固定在底部，任何分辨率下取消/信任都可见可聚焦；中间内容仍可滚动。 -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingStart="@dimen/tv_page_margin_h"
+        android:paddingEnd="@dimen/tv_page_margin_h"
+        android:paddingTop="@dimen/tv_inline_gap"
+        android:paddingBottom="@dimen/tv_page_margin_v"
+        android:background="@color/bg_base"
+        android:clipChildren="false">
+
+        <Button
+            android:id="@+id/btn_cancel"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="@dimen/tv_button_h"
+            android:background="@drawable/bg_button_secondary"
+            app:backgroundTint="@null"
+            android:text="@string/action_cancel"
+            android:textColor="@color/accent_text"
+            android:textSize="@dimen/tv_font_button"
+            android:textStyle="bold"
+            android:focusable="true" />
+
+        <Button
+            android:id="@+id/btn_confirm"
+            android:layout_width="0dp"
+            android:layout_weight="1.4"
+            android:layout_height="@dimen/tv_button_h"
+            android:layout_marginStart="@dimen/tv_inline_gap"
+            android:background="@drawable/bg_button"
+            android:text="@string/pairing_trust_confirm"
+            android:textColor="?attr/colorOnPrimary"
+            android:textSize="@dimen/tv_font_button"
+            android:textStyle="bold"
+            android:focusable="true" />
+    </LinearLayout>
 </LinearLayout>

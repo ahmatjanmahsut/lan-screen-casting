@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.lanscreen.tv.proto.Codec
+import com.lanscreen.tv.proto.Protocol
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
@@ -39,9 +40,31 @@ class VideoDecoder(private val surface: Surface) {
 
         private fun isHardwareStatic(info: MediaCodecInfo): Boolean {
             if (android.os.Build.VERSION.SDK_INT >= 29) return info.isHardwareAccelerated
+            // API 28 及以下：按组件名排除 AOSP 软解。AOSP 软解命名有两族：
+            //   OMX.google.*（旧）、c2.android.*（Codec2，含 c2.android.hevc.decoder —— 名字里
+            //   并不含 "sw"，旧实现漏掉了它，导致 Android 9 电视把软 HEVC 当硬解虚假通告）。
+            //   （A2 复核修复：显式排除 c2.android.* 整族，而不是只匹配含 sw 的子集。）
             val name = info.name
-            return !(name.startsWith("OMX.google") || name.startsWith("c2.android.software") ||
-                    name.startsWith("c2.android.") && name.contains("sw"))
+            return isLikelyHardwareCodecName(name)
+        }
+
+        /**
+         * 组件名 → 是否大概率硬件解码器（纯函数，JVM 单测覆盖）。
+         * AOSP 软解两族前缀（OMX.google.、c2.android.）全排除 —— 前缀必须带 "."，
+         * 否则会误伤 "c2.androidlike.*"/"OMX.googlevendor.*" 这类第三方命名。
+         * 第三方硬件解码器（QCOM/Exynos/Intel/Amlogic/MStar 等）不在名单内。
+         * （单测 DecoderMimeSelectionTest.prefixDoesNotOvermatch 已捕获前实现
+         *  `startsWith("c2.android")` 少一个 "." 的误伤 —— 测试先于修复发现真 bug。）
+         */
+        internal fun isLikelyHardwareCodecName(name: String): Boolean {
+            return !name.startsWith("OMX.google.") && !name.startsWith("c2.android.")
+        }
+
+        /** C1(b)：媒体包 payloadType（协议 0x005=H264/0x006=H265）→ 本端解码 mime（纯映射，单测覆盖） */
+        fun mimeForPayload(payloadType: Int): String? = when (payloadType) {
+            Protocol.PAYLOAD_H264 -> "video/avc"
+            Protocol.PAYLOAD_H265 -> "video/hevc"
+            else -> null   // 未知 payloadType：无法确定码流 mime，宿主必须另行处理
         }
 
         /** Annex-B（00 00 01 / 00 00 00 01）→ AVCC（每 NAL 前置 4B 大端长度） */
@@ -115,6 +138,15 @@ class VideoDecoder(private val surface: Surface) {
     /** 解码异常触发关键帧请求的节流（≥1s 才再次请求，避免错误风暴刷爆反馈通道） */
     private var lastKeyframeReqMs = 0L
 
+    /**
+     * C1(a)：宿主触发既有重建路径（与解码异常后的 rebuildOrDegrade 同一逻辑，
+     * 含 3 次重建上限与 onError 降级回调）。configure 返回 false 时由宿主调用，
+     * 不在宿主侧自行换 codec 重配。
+     */
+    fun requestRebuild() {
+        handler.post { rebuildOrDegrade() }
+    }
+
     private fun hardwareDecoders(mime: String): List<MediaCodecInfo> {
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         return list.codecInfos.filter { info ->
@@ -127,26 +159,55 @@ class VideoDecoder(private val surface: Surface) {
 
     /**
      * 配置解码器（首个 CONFIG/IDR 前调用）。
-     * codec 优先级：H265 → H264（supports* 为 false 时自动降级）。
+     *
+     * C1(b)：mime 严格按码流实际编码（codecPref）选择，绝不做"流是 HEVC 却用 video/avc
+     * 去试"的跨 mime 兜底 —— HEVC csd 配给 AVC 解码器必然 configure 失败/输出黑屏
+     * （真机根因）。仅存在 codecPref==AUTO 的请求级降级：先 HEVC 后 AVC，均限硬件解码器。
+     *
+     * @return 解码就绪；失败（含硬解缺失）走 listener.onError，由宿主决定上报/降级
      */
     @Synchronized
     fun configure(codecPref: Codec, width: Int, height: Int, csd0: ByteArray?, fps: Int = 60): Boolean {
-        val mime = when {
-            codecPref != Codec.H264 && supportsH265() -> "video/hevc"
-            supportsH264() -> "video/avc"
-            supportsH265() -> "video/hevc"
-            else -> {
-                Log.e(TAG, "无可用硬件解码器")
-                listener?.onError(rebuildAttempts.get())
-                return false
+        val mime = when (codecPref) {
+            Codec.H265 -> {
+                if (!supportsH265()) {
+                    Log.e(TAG, "TV 无硬解 HEVC（流为 H.265），拒绝用 AVC 试配 HEVC csd")
+                    listener?.onError(rebuildAttempts.get())
+                    return false
+                }
+                "video/hevc"
+            }
+            Codec.H264 -> {
+                if (!supportsH264()) {
+                    Log.e(TAG, "TV 无硬解 H.264（流为 H.264），拒绝继续配置")
+                    listener?.onError(rebuildAttempts.get())
+                    return false
+                }
+                "video/avc"
+            }
+            // AUTO：仅此处按能力顺序降级（仍是硬解优先，均不含软解候选）
+            else -> when {
+                supportsH265() -> "video/hevc"
+                supportsH264() -> "video/avc"
+                else -> {
+                    Log.e(TAG, "无可用硬件解码器")
+                    listener?.onError(rebuildAttempts.get())
+                    return false
+                }
             }
         }
+        return configureWithMime(mime, codecPref, width, height, csd0, fps)
+    }
+
+    /**
+     * 按**已确定**的 mime 配置（mime→候选→逐个尝试）。
+     * last* 重建记忆只在**某个候选成功**后提交 —— 失败轮次绝不污染重建记忆
+     * （复核修复：否则"硬解 HEVC 存在但首个候选 configure 抛异常"时 currentMime 仍为 null，
+     * rebuildOrDegrade 会拿本轮 HEVC csd 去配 video/avc，跨 mime 黑屏根因之二）。
+     */
+    private fun configureWithMime(mime: String, codecPref: Codec, width: Int, height: Int, csd0: ByteArray?, fps: Int): Boolean {
         val candidates = hardwareDecoders(mime)
         if (candidates.isEmpty()) return false
-
-        lastWidth = width
-        lastHeight = height
-        lastCsd = csd0
 
         for (info in candidates) {
             try {
@@ -177,6 +238,12 @@ class VideoDecoder(private val surface: Surface) {
                 running.set(true)
                 firstFrameEmitted = false
                 rebuildAttempts.set(0)   // 成功后计数归零，避免长会话累计误判
+                // 成功才提交重建记忆（失败轮次不覆盖旧记忆，rebuildOrDegrade 才不会跨 mime）
+                lastWidth = width
+                lastHeight = height
+                lastCsd = csd0
+                lastFps = fps
+                lastMime = mime
                 // lsc.rx：codec 名 / 宽高 / csd 长度，一眼确认"解码器是否真的配起来了"
                 Log.i(TAG, "lsc.rx: 解码器就绪 codec=${info.name} mime=$mime ${width}x${height} " +
                     "csd0=${csd0?.size ?: 0}B fps=$fps")
@@ -325,17 +392,24 @@ class VideoDecoder(private val surface: Surface) {
             return
         }
         try {
-            val mime = currentMime ?: "video/avc"
-            configure(if (mime == "video/hevc") Codec.H265 else Codec.H264, lastWidth, lastHeight, lastCsd)
+            // 复核修复（跨 mime 黑屏之二）：重建永远按 **last* 记忆的 mime**（上一轮成功配置
+            // 的编码），绝不拿 currentMime（可能为 null）或当前轮失败的参数跨 mime 配 csd。
+            // lastCsd 为空时按无 csd（等流内 IDR 自带参数集）重配，但 mime 必与记忆一致。
+            val mime = lastMime ?: "video/avc"
+            val pref = if (mime == "video/hevc") Codec.H265 else Codec.H264
+            configureWithMime(mime, pref, lastWidth, lastHeight, lastCsd, lastFps)
         } catch (e: Exception) {
             listener?.onError(attempt)
         }
     }
 
-    // 重建参数（configure 时更新）
+    // 重建参数（configure 时更新）：last* 记忆的语义是"**上一轮成功配置**所用的参数"，
+    // 由 configureWithMime 在候选成功后提交（复核修复：失败轮次不得污染重建记忆）。
     @Volatile private var lastWidth = 1920
     @Volatile private var lastHeight = 1080
     @Volatile private var lastCsd: ByteArray? = null
+    @Volatile private var lastFps: Int = 60
+    @Volatile private var lastMime: String? = null
 
     fun lastDecodeMsAvg(): Int = decodeMsAvg.get()
     fun lastDecodeMsMax(): Int = decodeMsMax.get()

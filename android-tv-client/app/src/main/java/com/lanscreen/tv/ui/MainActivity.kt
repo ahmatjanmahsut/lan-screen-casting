@@ -39,7 +39,10 @@ import kotlinx.coroutines.launch
  * ListView → RecyclerView + ListAdapter + DiffUtil（G4）；底部 Tab 仅 Compact（§7.3）。
  * TV 焦点顺序（§7.1）：C04 设备 → C08 扫描 → C06 首项 → … → C04 设置。
  */
-class MainActivity : AppCompatActivity(), com.lanscreen.tv.ui.DangerConfirmDialog.Listener {
+class MainActivity : AppCompatActivity(),
+    com.lanscreen.tv.ui.DangerConfirmDialog.Listener,
+    com.lanscreen.tv.update.UpdateDialog.Listener,
+    com.lanscreen.tv.update.UpdateFlow.Host {
 
     private lateinit var discovery: DiscoveryRepository
     private lateinit var pinStore: ServerPinStore
@@ -187,6 +190,71 @@ class MainActivity : AppCompatActivity(), com.lanscreen.tv.ui.DangerConfirmDialo
                 if (err != null) Toast.makeText(this@MainActivity, err, Toast.LENGTH_SHORT).show()
             }
         }
+
+        // 一次性启动检查更新：子线程检查，结果回主线程；有更新才弹 UpdateDialog，
+        // 失败/无更新静默不打断当前操作（UpdateChecker.check 内部收敛全部异常）。
+        // MainActivity 必须实现 UpdateDialog.Listener：UpdateDialog 通过
+        // parentFragment/activity 拿回调，否则用户点「立即更新」会无动作。
+        if (savedInstanceState == null) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val outcome = com.lanscreen.tv.update.UpdateChecker.check(
+                    com.lanscreen.tv.BuildConfig.VERSION_NAME)
+                if (outcome is com.lanscreen.tv.update.UpdateChecker.CheckOutcome.Available) {
+                    launch(Dispatchers.Main) {
+                        com.lanscreen.tv.update.UpdateDialog
+                            .newInstance(outcome.version, outcome.apkUrl)
+                            .show(supportFragmentManager, "update_confirm")
+                    }
+                }
+            }
+        }
+    }
+
+    /** UpdateDialog 确认回调：走共享 UpdateFlow（下载 → 校验 → PackageInstaller） */
+    override fun onUpdateConfirmed(version: String, apkUrl: String) {
+        com.lanscreen.tv.update.UpdateFlow.start(this, applicationContext, this, apkUrl)
+    }
+
+    // ---- UpdateFlow.Host（回调已在主线程；Toast 反馈，启动场景不打断当前页面文案） ----
+
+    override fun onDownloadStarted() {
+        Toast.makeText(this, R.string.update_downloading, Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onDownloadProgress(percent: Int) {
+        // 主页不展示进度条（Pill 被扫描状态占用）；偶尔 Toast 会被节流覆盖，静默即可
+    }
+
+    override fun onDownloadFailed() {
+        com.lanscreen.tv.update.UpdateFlow.markDone()
+        Toast.makeText(this, R.string.update_download_failed, Toast.LENGTH_LONG).show()
+    }
+
+    override fun onSessionCommitted() {
+        com.lanscreen.tv.update.UpdateFlow.markDone()
+    }
+
+    override fun onNeedUnknownSourcePermission() {
+        com.lanscreen.tv.update.UpdateFlow.markDone()
+        Toast.makeText(this, R.string.update_need_unknown_source, Toast.LENGTH_LONG).show()
+        com.lanscreen.tv.update.UpdateInstaller(applicationContext).openUnknownSourceSettings()
+    }
+
+    override fun onFailed(message: String) {
+        com.lanscreen.tv.update.UpdateFlow.markDone()
+        Toast.makeText(this,
+            getString(R.string.update_install_failed, message), Toast.LENGTH_LONG).show()
+    }
+
+    /** 安装状态广播路由：本页在前台时由 manifest receiver 分发到这里 */
+    override fun onStart() {
+        super.onStart()
+        com.lanscreen.tv.update.UpdateInstallRouter.register(this)
+    }
+
+    override fun onStop() {
+        com.lanscreen.tv.update.UpdateInstallRouter.unregister(this)
+        super.onStop()
     }
 
     /** 一级导航跳转（§7.3）：设备/画面/设置 */

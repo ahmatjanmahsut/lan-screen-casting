@@ -16,7 +16,7 @@ DangerConfirmDialog::DangerConfirmDialog(QWidget* parent, const QString& title,
                     Theme::Metrics::DialogMinHeightDanger) {
     auto* titleLabel = new QLabel(title, this);
     titleLabel->setObjectName(QStringLiteral("SectionTitle"));
-    titleLabel->setFont(Theme::font(TypeToken::Section, 700));
+    titleLabel->setFont(Theme::font(TypeToken::Section, 600));
     titleLabel->setWordWrap(true);
     cardLayout()->addWidget(titleLabel);
 
@@ -78,7 +78,7 @@ MessageDialog::MessageDialog(QWidget* parent, const QString& title, const QStrin
     head->addWidget(new IconView(iconName, 28, accent, this), 0, Qt::AlignTop);
     auto* titleLabel = new QLabel(title, this);
     titleLabel->setObjectName(QStringLiteral("SectionTitle"));
-    titleLabel->setFont(Theme::font(TypeToken::Section, 700));
+    titleLabel->setFont(Theme::font(TypeToken::Section, 600));
     titleLabel->setWordWrap(true);
     head->addWidget(titleLabel, 1);
     cardLayout()->addLayout(head);
@@ -115,6 +115,66 @@ void MessageDialog::present(QWidget* parent, const QString& title, const QString
                             Token accent) {
     MessageDialog dialog(parent, title, body, accent);
     dialog.exec();
+}
+
+QuestionDialog::QuestionDialog(QWidget* parent, const QString& title, const QString& body,
+                               const QString& confirmText, const QString& cancelText)
+    : OverlayDialog(parent, Theme::Metrics::DialogWidthDanger,
+                    Theme::Metrics::DialogMinHeightDanger) {
+    auto* titleLabel = new QLabel(title, this);
+    titleLabel->setObjectName(QStringLiteral("SectionTitle"));
+    titleLabel->setFont(Theme::font(TypeToken::Section, 600));
+    titleLabel->setWordWrap(true);
+    cardLayout()->addWidget(titleLabel);
+
+    auto* bodyLabel = new QLabel(body, this);
+    bodyLabel->setObjectName(QStringLiteral("Caption"));
+    bodyLabel->setFont(Theme::font(TypeToken::Caption));
+    bodyLabel->setWordWrap(true);
+    {
+        const int textWidth =
+            Theme::Metrics::DialogWidthDanger - 2 * Theme::Metrics::DialogPadding;
+        const int wrapped = bodyLabel->heightForWidth(textWidth);
+        if (wrapped > 0) bodyLabel->setMinimumHeight(wrapped);
+    }
+    cardLayout()->addWidget(bodyLabel);
+    cardLayout()->addStretch(1);
+
+    auto* cancel = new QPushButton(cancelText, this);
+    cancel->setObjectName(QStringLiteral("Text"));
+    cancel->setFont(Theme::font(TypeToken::Button, 600));
+    cancel->setMinimumHeight(Theme::Metrics::ButtonHeight);
+    cancel->setCursor(Qt::PointingHandCursor);
+
+    auto* confirm = new QPushButton(confirmText, this);
+    confirm->setObjectName(QStringLiteral("Primary"));
+    confirm->setFont(Theme::font(TypeToken::Button, 600));
+    confirm->setMinimumHeight(Theme::Metrics::ButtonHeight);
+    confirm->setCursor(Qt::PointingHandCursor);
+
+    auto* buttons = new QHBoxLayout();
+    buttons->setContentsMargins(0, 0, 0, 0);
+    buttons->setSpacing(Theme::Metrics::InlineGap);
+    buttons->addWidget(cancel);
+    buttons->addStretch(1);
+    buttons->addWidget(confirm);
+    cardLayout()->addLayout(buttons);
+
+    QObject::connect(cancel, &QPushButton::clicked, this, [this]() { reject(); });
+    QObject::connect(confirm, &QPushButton::clicked, this, [this]() { accept(); });
+
+    // 与 DangerConfirmDialog 一致：默认焦点 = 取消（误触不会直接开始下载/安装）。
+    cancel->setDefault(true);
+    cancel->setAutoDefault(true);
+    confirm->setAutoDefault(false);
+    confirm->setDefault(false);
+    cancel->setFocus();
+}
+
+bool QuestionDialog::ask(QWidget* parent, const QString& title, const QString& body,
+                         const QString& confirmText) {
+    QuestionDialog dialog(parent, title, body, confirmText);
+    return dialog.exec() == QDialog::Accepted;
 }
 
 }  // namespace lsc

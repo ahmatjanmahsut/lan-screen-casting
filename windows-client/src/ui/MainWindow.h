@@ -25,6 +25,9 @@ class SegmentedControl;
 class Stepper;
 class ToggleSwitch;
 class EmptyState;
+class UpdateChecker;
+class UpdateDownloader;
+struct UpdateRelease;
 
 class MainWindow : public WindowChrome {
     Q_OBJECT
@@ -37,6 +40,8 @@ public:
     void setDiscoverableChecked(bool on);
     void setInputPausedChecked(bool on);
     QString pcFingerprint() const;
+    // 启动后的一次性在线更新检查（AppShell 延迟 5s 调用；失败静默）。
+    void autoCheckForUpdates();
 
 signals:
     void discoverableToggled(bool on);
@@ -61,6 +66,7 @@ private:
     void refreshDiagnostics();
     void refreshSettingsState();
     void refreshQualityFromSelection();
+    void refreshDisplayMode();
     void updateDeviceActions();
     void updateCaptureBackend();
 
@@ -69,10 +75,18 @@ private:
     void rotateSelectedTarget();
     void deleteSelectedTarget();
     void applyQuality();
+    void applyDisplayMode(int index);
     void clearAllPairings();
     void copyPcFingerprint();
     void openLicense();
     void setStatusText(const QString& text);
+
+    // 在线更新（设置页「检查更新」+ 启动自动检查）
+    void checkForUpdates(bool silent);
+    void onUpdateChecked(const UpdateRelease& release);
+    void beginUpdateDownload(const UpdateRelease& release);
+    void onUpdateDownloaded(const QString& path);
+    void setUpdateStatus(const QString& text);
 
     QString selectedDeviceId() const;
     QString selectedTargetId() const;
@@ -96,6 +110,9 @@ private:
     QPushButton* m_blockBtn = nullptr;
     QPushButton* m_autoAllowBtn = nullptr;
     QPushButton* m_forgetBtn = nullptr;
+    SegmentedControl* m_modeSeg = nullptr;      // 显示模式：复制 / 扩展
+    QLabel* m_modeHint = nullptr;               // 模式说明 + 切换进度/异常提示
+    bool m_switchingMode = false;               // 切换进行中（禁用按钮防抖）
 
     QListWidget* m_targetList = nullptr;
     CardListDelegate* m_targetDelegate = nullptr;
@@ -122,6 +139,14 @@ private:
     QLabel* m_portValue = nullptr;
     QLabel* m_pairedCount = nullptr;
     QLabel* m_pcFingerprintLabel = nullptr;
+
+    // 在线更新
+    QPushButton* m_updateBtn = nullptr;
+    QLabel* m_updateStatus = nullptr;
+    UpdateChecker* m_updateChecker = nullptr;
+    UpdateDownloader* m_updateDownloader = nullptr;
+    bool m_updateBusy = false;    // 检查/下载进行中，防重复触发
+    bool m_updateSilent = false;  // 启动自动检查：失败不弹窗
 
     StreamConfig m_defaultConfig;
 };

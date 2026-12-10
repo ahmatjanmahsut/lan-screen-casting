@@ -117,6 +117,9 @@ struct EncoderCapacity {
     int maxFps = 0;
     bool hevc = false;
     bool hardware = false;
+    // 本机硬件 HEVC 编码器厂商（"NVIDIA"/"AMD"/"Intel"）；空 = 无硬件 HEVC。
+    // H.265 硬约束（D2）：为空时流配置协商不允许落到 H.265，避免静默软件编码。
+    QString hwHevcVendor;
 };
 
 // ---------------------------------------------------------------- 授权

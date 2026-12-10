@@ -148,6 +148,16 @@ private:
     bool m_havePresent = false;
     quint8 m_presentSource = 0;  // 1=DXGI output 统计，2=DWM 合成计数
 
+    // 桌面静止时的"重发最后一帧"：TV 解码器必须收到新编码帧才能维持参考链
+    // 与首帧就绪；桌面不动时 DXGI 不出帧，发送端 idle，TV 端表现为永远黑屏。
+    TexturePtr m_lastNv12;       // 最近一次交付的 NV12 帧（GPU，保留引用）
+    int m_lastWidth = 0;
+    int m_lastHeight = 0;
+    quint64 m_lastFrameId = 0;
+    qint64 m_lastEmitUs = 0;
+    // 静止重发间隔 = 1s（新会话/丢包后重建参考链靠 KEYFRAME_REQ，这里兜底保活）
+    static constexpr qint64 kIdleRepeatUs = 1000000;
+
     bool desktopIsAdvancing();
     void requestFallback(quint32 reasonCode, const QString& reason);
 };
@@ -494,6 +504,26 @@ void DxgiWorker::run() {
             // 静止画面属正常；只有「桌面在更新却连续取不到帧」才判定为卡死。
             if (!desktopIsAdvancing()) {
                 m_consecutiveTimeouts = 0;
+                // 桌面静止：每 1s 重发最后一帧，让 TV 端解码器保持参考链，
+                // 也让"会话建立后才加入的接收端"尽快拿到可解码内容。
+                // （真机复现：桌面不动时 DXGI 零输出，TV 永远黑屏、帧组装停滞）
+                const qint64 idleNow = nowUs();
+                if (m_lastNv12 && idleNow - m_lastEmitUs >= kIdleRepeatUs) {
+                    CapturedFrame repeat;
+                    repeat.texture = m_lastNv12;
+                    repeat.device = m_devicePtr;
+                    repeat.width = m_lastWidth;
+                    repeat.height = m_lastHeight;
+                    repeat.ptsUs = idleNow;
+                    repeat.frameId = ++m_lastFrameId;
+                    repeat.displayId = m_monitor.id;
+                    repeat.monitorPath = m_monitor.deviceName;
+                    repeat.sourceKey =
+                        m_cfg.sourceKey.isEmpty() ? m_monitor.deviceName : m_cfg.sourceKey;
+                    repeat.cursorOnly = true;  // 桌面内容未变，仅保活
+                    if (m_frameCb) m_frameCb(repeat);
+                    m_lastEmitUs = idleNow;
+                }
                 continue;
             }
             const qint64 now = nowUs();
@@ -602,6 +632,13 @@ void DxgiWorker::run() {
             continue;
         }
         lastEmitUs = now;
+
+        // 保留最近一帧供"桌面静止重发"使用（引用 GPU 纹理，无拷贝）
+        m_lastNv12 = nv12;
+        m_lastWidth = m_pipeline->outputWidth();
+        m_lastHeight = m_pipeline->outputHeight();
+        m_lastFrameId = frameId;
+        m_lastEmitUs = now;
 
         CapturedFrame frame;
         frame.texture = nv12;

@@ -223,7 +223,10 @@ void ToggleSwitch::paintEvent(QPaintEvent*) {
     const QRectF track((width() - trackW) / 2.0, (height() - trackH) / 2.0, trackW, trackH);
     const bool on = isChecked();
 
-    p.setPen(QPen(Theme::color(Token::Outline), 1.0));
+    // 悬停：轨道描边提亮到 accent_text（审计缺口 4，此前 m_hover 被 Q_UNUSED 丢弃）。
+    // 只改描边色，不改尺寸与填充——hover 是快速颜色变化，不是缩放。
+    p.setPen(QPen(m_hover ? Theme::color(Token::AccentText) : Theme::color(Token::Outline),
+                  m_hover ? 1.5 : 1.0));
     p.setBrush(on ? Theme::color(Token::Accent)
                   : Theme::color(Token::BgElevated2));
     p.drawRoundedRect(track.adjusted(0.5, 0.5, -0.5, -0.5), trackH / 2.0, trackH / 2.0);
@@ -241,7 +244,6 @@ void ToggleSwitch::paintEvent(QPaintEvent*) {
         p.drawRoundedRect(track.adjusted(-3, -3, 3, 3), trackH / 2.0 + 3.0,
                           trackH / 2.0 + 3.0);
     }
-    Q_UNUSED(m_hover)
 }
 
 // ---------------------------------------------------------------- SegmentedControl

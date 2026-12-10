@@ -1,0 +1,3 @@
+# gradlew 必须保持 LF：POSIX shell 脚本在 CI (ubuntu) 上带 CRLF 会直接报错
+android-tv-client/gradlew text eol=lf
+*.bat text eol=crlf

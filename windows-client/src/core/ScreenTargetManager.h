@@ -53,6 +53,8 @@ public:
 
     void setVirtualDisplayProvider(std::shared_ptr<IVirtualDisplayProvider> provider);
     QString virtualDisplayStatus() const;
+    // 虚拟显示驱动是否可用（未注入或驱动缺失时为 false）；status 可取人类可读原因
+    bool virtualDisplayAvailable(QString* status = nullptr) const;
     bool createVirtualDisplayTarget(ScreenTarget* target, QString* error);
 
     static QVector<MonitorInfo> enumerateMonitors() { return CaptureEngine::enumerateMonitors(); }

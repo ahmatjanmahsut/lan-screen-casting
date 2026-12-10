@@ -96,6 +96,8 @@ class PlaybackActivity : AppCompatActivity() {
     // 会话参数缓存（surface 重建 / resume 后需要重新 configure）
     @Volatile private var lastCsd: ByteArray? = null
     @Volatile private var lastConfig: StreamConfig = StreamConfig()
+    /** 最近一个配置帧声明的视频编码（C1(c) 数据面守卫判定源；AUTO 时不拦截） */
+    @Volatile private var lastVideoCodec: Codec = Codec.AUTO
 
     /** H.265 能力只探测一次（避免每 500ms 在主线程枚举 MediaCodecList） */
     private val supportsHevc: Boolean by lazy { VideoDecoder.probeHardwareDecoder("video/hevc") }
@@ -259,6 +261,10 @@ class PlaybackActivity : AppCompatActivity() {
 
     private fun mediaListener() = object : StreamReceiver.Listener {
         override fun onVideoFrame(frameId: Int, data: ByteArray, keyframe: Boolean, sendTsUs: Long) {
+            // C1(c) 复核修复：数据面守卫 —— H.265 流 + 本机无硬解 HEVC 时，HEVC 帧一律不进
+            // 解码链路（否则上一会话遗留的 AVC 解码器仍会被灌入 HEVC NAL，触发异常/重建风暴）。
+            // lastVideoCodec 只由配置帧（权威来源）更新，见 onVideoConfig。
+            if (lastVideoCodec == Codec.H265 && !supportsHevc) return
             // UDP 接收线程不做解码/阻塞；交给单线程执行器（submit 本身只入队，不阻塞）
             decodeExecutor.execute {
                 jitter.push(JitterBuffer.VideoFrame(frameId, data, keyframe, sendTsUs, System.nanoTime() / 1000))
@@ -283,13 +289,44 @@ class PlaybackActivity : AppCompatActivity() {
                     else -> requested.codec
                 }
                 lastConfig = requested.copy(codec = effective)
+                lastVideoCodec = effective   // C1(c)：数据面守卫的判定源（onVideoFrame）
                 Log.i("PlaybackActivity", "lsc.rx: 配置帧 payloadType=$payloadType → 解码 codec=$effective")
             } catch (_: Exception) {}
+
+            // C1(c)：流 payloadType=H265 但本机无硬解 HEVC → 上报 ERROR 0x1008 UNSUPPORTED_CODEC
+            // 让 PC 尽快感知（感知到与否由 PC 端实现决定，TV 端职责是把错误送出去），
+            // 同时 UI 明示、本端丢 HEVC 数据（onVideoFrame 守卫）并请求新 IDR（reason=3 解码错误，
+            // 协议已定义）。绝不再拿 AVC 解码器去试 HEVC csd/数据（黑屏根因）。
+            if (payloadType == Protocol.PAYLOAD_H265 && !supportsHevc) {
+                Log.e(TAG, "lsc.rx: H.265 流但 TV 无硬解 HEVC → 上报 0x1008 UNSUPPORTED_CODEC")
+                // 经 SessionController 的 IO 调度发送（socket 写不能在 UDP 接收线程直连）
+                session.sendErrorToServer(Protocol.ERR_UNSUPPORTED_CODEC, "TV 无硬解 HEVC，无法解码 H.265 流")
+                handler.post {
+                    showOverlay(getString(R.string.playback_unsupported_codec), showRetry = false)
+                }
+                // 本端同步要一个新 IDR：换编码后的首个关键帧（reason=3 解码错误）
+                feedback?.requestKeyframe(KEYFRAME_REASON_DECODE_ERROR)
+                return
+            }
+
             decodeExecutor.execute {
                 val d = decoder ?: return@execute
                 val cfg = lastConfig
                 if (!d.configure(cfg.codec, cfg.width, cfg.height, configData, cfg.fps)) {
-                    d.configure(Codec.H264, cfg.width.coerceAtMost(1920), cfg.height.coerceAtMost(1080), configData, cfg.fps)
+                    // C1(a) 复核修复（恢复计划语义）：仅 H.264 流保留"降到 ≤1080p 重配"的兜底
+                    // （部分 4K H.264 电视只能硬解 1080p）；csd 是 AVC 的，换 mime 才安全。
+                    // H.265 流失败绝不换 codec —— HEVC csd 配 AVC 解码器必然二次失败（黑屏根因），
+                    // 改走既有重建/降级路径（rebuildOrDegrade，按 last* 记忆的同 mime 重试 3 次），
+                    // 并请求新关键帧（reason=3 解码错误；100ms/200ms 无 IDR 自动回退 TCP）。
+                    if (cfg.codec == Codec.H264) {
+                        Log.w(TAG, "lsc.rx: H.264 配置失败 → 降分辨率 ≤1080p 重配")
+                        d.configure(Codec.H264, cfg.width.coerceAtMost(1920), cfg.height.coerceAtMost(1080),
+                            configData, cfg.fps)
+                    } else {
+                        Log.w(TAG, "lsc.rx: 解码器配置失败 codec=${cfg.codec}，走重建/降级 + 关键帧请求")
+                        d.requestRebuild()
+                        feedback?.requestKeyframe(KEYFRAME_REASON_DECODE_ERROR)
+                    }
                 }
             }
         }
@@ -350,6 +387,8 @@ class PlaybackActivity : AppCompatActivity() {
             val cfg = lastConfig
             d.configure(cfg.codec, cfg.width, cfg.height, csd, cfg.fps)
         }
+        // 补建场景：decoder 就绪前排空 jitter 里已堆积的帧（此前 drainJitter 因 decoder 为 null 直接丢弃）
+        if (existing == null) drainJitter()
     }
 
     private fun releaseDecoder() {
@@ -460,7 +499,12 @@ class PlaybackActivity : AppCompatActivity() {
                     handler.removeCallbacks(statsHandler)
                     handler.post(statsHandler)
                 }
-                // 断线恢复/新会话：PC 可能不重发 csd，使用缓存重新配置
+                // 断线恢复/新会话：PC 可能不重发 csd，使用缓存重新配置。
+                // 注意 decoder 可能为 null：surfaceCreated 只在 SurfaceView 首次创建时回调，
+                // 之后每次会话结束 releaseDecoder() 把它置空，新会话必须在这里补建
+                // （真机复现：TV 进程常驻、activity 复用，第二次会话起 decoder 无人创建，
+                //  RX 持续收流但 FPS 恒 0，卡"等待视频流"）。
+                ensureDecoder()
                 val csd = lastCsd
                 val d = decoder
                 if (csd != null && d != null) {

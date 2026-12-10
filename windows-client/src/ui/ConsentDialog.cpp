@@ -37,7 +37,7 @@ ConsentDialog::ConsentDialog(const DeviceInfo& device, const QString& pcFingerpr
 
     auto* title = new QLabel(QStringLiteral("有新的电视请求连接这台电脑"), this);
     title->setObjectName(QStringLiteral("SectionTitle"));
-    title->setFont(Theme::font(TypeToken::Section, 700));
+    title->setFont(Theme::font(TypeToken::Section, 600));
     title->setWordWrap(true);
     cardLayout()->addWidget(title);
 

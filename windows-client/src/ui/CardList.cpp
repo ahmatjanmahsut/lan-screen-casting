@@ -25,20 +25,33 @@ void CardListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     const bool selected = option.state & QStyle::State_Selected;
     const bool hovered = option.state & QStyle::State_MouseOver;
 
+    // 选中态与悬停态必须可区分（审计缺口 3）：选中 = BgElevated2 + 2dp accent 描边 + 左侧竖条；
+    // 悬停 = 仅底色提亮一级，不加描边。两者不再共用同一底色。
     QPainterPath shape;
     shape.addRoundedRect(card, Theme::Metrics::RadiusInput, Theme::Metrics::RadiusInput);
     painter->setPen(Qt::NoPen);
-    painter->setBrush(Theme::color(selected || hovered ? Token::BgElevated2
-                                                       : Token::BgElevated));
+    painter->setBrush(selected ? Theme::color(Token::BgElevated2)
+                               : hovered ? Theme::color(Token::BgElevated2).lighter(108)
+                                         : Theme::color(Token::BgElevated));
     painter->drawPath(shape);
 
     painter->setBrush(Qt::NoBrush);
     if (selected) {
-        painter->setPen(QPen(Theme::color(Token::Accent), 1));
+        painter->setPen(QPen(Theme::color(Token::Accent), 2));
     } else {
         painter->setPen(QPen(Theme::color(Token::Separator), 1));
     }
     painter->drawPath(shape);
+
+    // 选中指示：左侧 3dp accent 竖条，与侧栏 NavButton 的选中语言一致（§6.4）
+    if (selected) {
+        const qreal barW = Theme::Metrics::RailAccentWidth;
+        const qreal barH = Theme::Metrics::RailAccentHeight;
+        const QRectF bar(card.left() + 1, card.center().y() - barH / 2.0, barW, barH);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(Theme::color(Token::Accent));
+        painter->drawRoundedRect(bar, barW / 2.0, barW / 2.0);
+    }
 
     // 左侧 40dp 圆形图标底
     const qreal avatar = Theme::Metrics::DeviceAvatar;
@@ -129,10 +142,12 @@ void CardListDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
                       Qt::AlignVCenter | Qt::AlignLeft,
                       subFm.elidedText(subtitle, Qt::ElideRight, int(textWidth)));
 
-    if ((option.state & QStyle::State_HasFocus) && !selected) {
+    // 焦点环：选中时不再抑制（审计缺口 3）——键盘用户选中行仍需可见焦点指示。
+    // 选中行已有 2dp accent 描边，焦点环内缩 4dp 画在描边内侧，两者不重叠。
+    if (option.state & QStyle::State_HasFocus) {
         painter->setBrush(Qt::NoBrush);
         painter->setPen(QPen(Theme::color(Token::FocusRing), 2));
-        painter->drawRoundedRect(card.adjusted(2, 2, -2, -2), 10, 10);
+        painter->drawRoundedRect(card.adjusted(4, 4, -4, -4), 8, 8);
     }
 
     painter->restore();

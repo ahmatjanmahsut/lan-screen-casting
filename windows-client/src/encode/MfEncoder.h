@@ -57,6 +57,9 @@ public:
     // 厂商偏好（NVIDIA/AMD/Intel），空表示不限制
     void setVendorHint(const QString& vendor) { m_vendorHint = vendor; }
     QString vendorHint() const { return m_vendorHint; }
+    // 硬约束：true 时只尝试硬件候选，绝不回退软件 MFT（H.265 专用，D2）
+    void setRequireHardware(bool on) { m_requireHardware = on; }
+    bool requireHardware() const { return m_requireHardware; }
 
 private:
     // 单个候选的完整初始化（ActivateObject → 事件/属性 → D3D 设备管理器 →
@@ -92,6 +95,7 @@ private:
     EncoderConfig m_config;
     int m_candidateIndex = -1;
     QString m_vendorHint;
+    bool m_requireHardware = false;
     bool m_useD3DSurface = true;
     // true：输入走系统内存 NV12 buffer（SET_D3D_MANAGER/DXGISurface 被拒后的回退），
     // 输入媒体类型需带 MF_MT_DEFAULT_STRIDE=width；false：DXGI surface 零拷贝。

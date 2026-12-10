@@ -1,0 +1,156 @@
+name: Windows CI
+
+# Windows 客户端：配置（Qt 6 + vcpkg FFmpeg + Ninja）→ 构建 → 无显示器自测 → NSIS 安装包。
+# tag windows-vX.Y.Z 推送时把安装包挂到 GitHub Release（在线更新检查读的就是它）。
+
+on:
+  push:
+    branches: [main]
+    tags: ['windows-v*']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  APP_VERSION: '1.2.0'
+  QT_VERSION: '6.7.2'
+
+permissions:
+  contents: write   # softprops/action-gh-release 需要
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Qt 6.7.2 msvc2019_64：find_package 只要 Core Gui Widgets Network，
+      # 都在 Qt 基础包里，无需额外 modules（编码走 Media Foundation / FFmpeg，不用 QtMultimedia）。
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2019_64
+          cache: true
+
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Add Qt to PATH
+        run: |
+          "$env:QT_ROOT_DIR\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      # vcpkg manifest（windows-client/vcpkg.json：ffmpeg 的 distribution 特性集）
+      - name: Cache vcpkg installed tree
+        uses: actions/cache@v4
+        with:
+          path: windows-client/vcpkg_installed
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('windows-client/vcpkg.json') }}
+
+      - name: Install FFmpeg via vcpkg
+        run: |
+          $vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
+          if (-not (Test-Path $vcpkg)) { throw "找不到 vcpkg: $vcpkg" }
+          & $vcpkg install --triplet x64-windows `
+            --x-manifest-root="$PWD/windows-client" `
+            --x-install-root="$PWD/windows-client/vcpkg_installed"
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install 失败: $LASTEXITCODE" }
+          $root = "$PWD/windows-client/vcpkg_installed/x64-windows"
+          "LSC_FFMPEG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Configure CMake (Ninja, Release)
+        run: |
+          cmake -S windows-client -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" `
+            -DLSC_WITH_FFMPEG=ON `
+            -DLSC_FFMPEG_ROOT="$env:LSC_FFMPEG_ROOT"
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      # CI 没有 GPU/显示器：跳过采集与编码，其余（协议/密码学/布局/控制闭环）照常跑。
+      - name: Run self test (headless)
+        run: |
+          & .\build\lsc_selftest.exe --skip-capture --skip-encode
+          if ($LASTEXITCODE -ne 0) { throw "lsc_selftest 失败，退出码 $LASTEXITCODE" }
+
+      - name: Stage installer payload
+        run: |
+          $payload = 'windows-client/installer/payload'
+          New-Item -ItemType Directory -Force -Path $payload | Out-Null
+          Copy-Item .\build\lanscreen.exe $payload -Force
+          # FFmpeg 运行库（CMake POST_BUILD 已拷到 build 目录）
+          Get-ChildItem .\build\*.dll -ErrorAction SilentlyContinue |
+            Copy-Item -Destination $payload -Force
+          & windeployqt --release --no-translations --compiler-runtime `
+            --dir $payload "$payload\lanscreen.exe"
+          if ($LASTEXITCODE -ne 0) { throw "windeployqt 失败: $LASTEXITCODE" }
+          # 在线更新走 HTTPS：Qt 官方包在 Windows 上用 Schannel 后端（不依赖 OpenSSL DLL）。
+          # 保底把 TLS 插件放进 payload，否则更新检查会在用户机上 TLS initialization failed。
+          $tls = Join-Path $payload 'tls'
+          if (-not (Test-Path (Join-Path $tls 'qschannelbackend.dll'))) {
+            New-Item -ItemType Directory -Force -Path $tls | Out-Null
+            Copy-Item "$env:QT_ROOT_DIR\plugins\tls\qschannelbackend.dll" $tls -Force
+          }
+
+      # 虚拟显示器驱动 payload 需要 WDK 的 devcon.exe；runner 上没有时脚本会失败，
+      # 这里允许失败，后面按 payload\driver\MttVDD.inf 是否存在决定 /DDRIVER_PAYLOAD。
+      - name: Prepare driver payload (best effort)
+        continue-on-error: true
+        run: powershell -ExecutionPolicy Bypass -File scripts\prepare-driver-payload.ps1
+
+      - name: Detect driver payload
+        id: driver
+        run: |
+          # VirtualDisplay section 需要 MttVDD.inf + devcon.exe（WDK）；缺一就不打包驱动。
+          $inf = 'windows-client/installer/payload/driver/MttVDD.inf'
+          $devcon = 'windows-client/installer/payload/driver/devcon.exe'
+          if ((Test-Path $inf) -and (Test-Path $devcon)) {
+            'enabled=1' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Output 'driver payload 可用：安装包包含虚拟显示驱动。'
+          } else {
+            'enabled=0' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            Write-Output 'driver payload 不可用（runner 无 WDK/devcon）：用 /DDRIVER_PAYLOAD=0 出包。'
+          }
+
+      - name: Install NSIS
+        run: |
+          choco install nsis -y --no-progress
+          'C:\Program Files (x86)\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build installer
+        run: |
+          $flags = @("/DDRIVER_PAYLOAD=${{ steps.driver.outputs.enabled }}")
+          Push-Location windows-client/installer
+          try {
+            & makensis @flags lanscreen.nsi
+            if ($LASTEXITCODE -ne 0) { throw "makensis 失败: $LASTEXITCODE" }
+          } finally {
+            Pop-Location
+          }
+          $exe = "windows-client/installer/LanScreen-Setup-$env:APP_VERSION.exe"
+          if (-not (Test-Path $exe)) { throw "安装包未生成: $exe" }
+          Get-Item $exe | Format-List Name, Length
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanScreen-Setup-${{ env.APP_VERSION }}
+          path: windows-client/installer/LanScreen-Setup-${{ env.APP_VERSION }}.exe
+          if-no-files-found: error
+
+      # 在线更新（UpdateChecker）读 releases/latest，要求 asset 名 LanScreen-Setup-<版本>.exe
+      - name: Publish GitHub Release (tag windows-v*)
+        if: startsWith(github.ref, 'refs/tags/windows-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: LanScreen Windows ${{ env.APP_VERSION }}
+          files: windows-client/installer/LanScreen-Setup-${{ env.APP_VERSION }}.exe
+          fail_on_unmatched_files: true

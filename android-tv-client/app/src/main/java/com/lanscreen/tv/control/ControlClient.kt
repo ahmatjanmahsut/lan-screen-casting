@@ -93,15 +93,26 @@ class ControlClient(
 
     // TV 能力（构造时探测）
     val caps: Long by lazy {
-        val h264 = hasDecoder("video/avc")
-        val h265 = hasDecoder("video/hevc")
-        tvCaps(h265 = h265, h264 = h264, gamepad = true, wideRes = h265, lowLatency = true, mouse = true)
+        // A2：解码位必须按**硬解**过滤（VideoDecoder.probeHardwareDecoder 已排除 OMX.google /
+        // c2.android.* 软件编解码器）。旧实现 hasDecoder 只看 supportedTypes，软 HEVC 也会
+        // 通告 CAP_H265_DEC，PC 据此推 4K H.265 → TV 无硬解必黑屏。
+        // 输入类能力位（gamepad/mouse）维持原语义恒定通告（复核回归项：不得顺带删除）。
+        tvCaps(
+            h265 = hwH265Supported(),
+            h264 = hwH264Supported(),
+            gamepad = true,
+            wideRes = hwH265Supported(),
+            lowLatency = true,
+            mouse = true,
+        )
     }
 
-    private fun hasDecoder(mime: String): Boolean {
-        val list = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
-        return list.codecInfos.any { !it.isEncoder && it.supportedTypes.contains(mime) }
-    }
+    private fun hwH264Supported(): Boolean = probeHardware("video/avc")
+    private fun hwH265Supported(): Boolean = probeHardware("video/hevc")
+
+    /** 复用 VideoDecoder 的硬解探测（static，已按 hw 过滤）；不持有 VideoDecoder 实例 */
+    private fun probeHardware(mime: String): Boolean =
+        com.lanscreen.tv.media.VideoDecoder.probeHardwareDecoder(mime)
 
     // ================= 建立连接与握手 =================
 

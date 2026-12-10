@@ -13,6 +13,9 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- 保持屏幕常亮（副屏语义） -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 在线更新：PackageInstaller MODE_FULL_INSTALL 发起系统安装确认需要此权限
+         （用户还需在系统设置允许"安装未知应用"；未授权时 installSession 捕获异常走 onFailed） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- leanback 非必需：支持手机/平板安装（TV 检测走 UI mode + hasSystemFeature） -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
@@ -64,5 +67,14 @@
             android:name=".settings.SettingsActivity"
             android:exported="false"
             android:screenOrientation="sensor" />
+
+        <!-- 在线更新：PackageInstaller 状态广播（显式 setPackage 本包；Android 12+ 必须显式声明 exported） -->
+        <receiver
+            android:name="com.lanscreen.tv.update.UpdateInstaller$StatusReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.lanscreen.tv.UPDATE_INSTALL_STATUS" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

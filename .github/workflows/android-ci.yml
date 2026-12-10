@@ -1,0 +1,93 @@
+# LanScreen Android TV 客户端 CI（update-android 模块）
+#
+# JDK 说明：用 JDK 17 而不是 21 —— AGP 8.2 的 JdkImageTransform 走 jmod/jlink 链，
+# JDK 21.0.13 的 jlink 会拒绝 Android platform 的 ModuleTarget "android"
+#（"ModuleTarget is malformed: platformString missing delimiter: android"），
+# AGP 8.2 官方支持且已在 JDK 17 上验证（本地 :app:testDebugUnitTest + assembleRelease 全过）。
+#
+# 签名说明（v1 现状）：
+#   在线更新要求覆盖安装：APK 证书必须与已安装版本一致，而 runner 的 ~/.android/debug.keystore
+#   每个 run 都会重新生成、证书不同 → debug 签名的更新包无法覆盖安装（INSTALL_FAILED_UPDATE_INCOMPATIBLE）。
+#   因此本工作流把仓库内固定 keystore 注入构建（app/build.gradle.kts 读取 lsc.release.* gradle 属性）：
+#     - keystore: android-tv-client/keystore/lanscreen-release.jks（PKCS12，密码/alias 见仓库 RELEASE-KEYSTORE.txt）
+#     - v1 分发性质：自签名、密码随仓库提交，只为"证书固定可覆盖安装"；升级为正式签名时
+#       生成新 keystore 后更新 RELEASE-KEYSTORE.txt 与下方参数即可（换证书 = 用户需卸载重装）。
+#     - 本地无 lsc.release.* 属性时构建回退 debug 签名，不影响日常开发。
+name: android-ci
+
+on:
+  push:
+    branches: [main]
+    # android-v* tag：构建后把 APK 上传到对应 release（见 upload-release job）
+    tags: ['android-v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Test & assemble release
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        # Gradle 根目录是 android-tv-client/（settings.gradle.kts 所在处）
+        working-directory: android-tv-client
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # 协议一致性门禁：app/src/test 的 VectorsTest 直接读取 shared-protocol/vectors/*.json，
+      # 仓库根即工作区根，相对路径 ../shared-protocol/vectors 在 CI 上同样成立。
+      - name: Unit tests
+        run: ./gradlew :app:testDebugUnitTest
+
+      # 注入仓库内固定分发 keystore（见文件头注释）：CI 产物证书跨 run 一致，更新包可覆盖安装
+      - name: Assemble release APK
+        run: >
+          ./gradlew :app:assembleRelease
+          -Plsc.release.storeFile=keystore/lanscreen-release.jks
+          -Plsc.release.storePassword=lanscreen2026
+          -Plsc.release.keyAlias=lanscreen-release
+          -Plsc.release.keyPassword=lanscreen2026
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release-apk
+          path: android-tv-client/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+  # 仅 android-v* tag：把 app-release.apk 上传到该 tag 对应的 GitHub Release。
+  # Release 本体由 push tag 自动创建；prerelease: false，softprops/action-gh-release
+  # 在 release 不存在时会按 tag 创建。fail_on_unmatched_files: files 里任何文件缺失
+  # 都让 action 失败，避免创建没有 apk asset 的空 release（客户端会静默"无更新"）。
+  upload-release:
+    name: Upload APK to release
+    runs-on: ubuntu-latest
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/android-v')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built APK
+        uses: actions/download-artifact@v4
+        with:
+          name: app-release-apk
+          path: dist
+
+      - name: Attach APK to release
+        uses: softprops/action-gh-release@v2
+        with:
+          # 不传 tag_name：由触发 tag（GITHUB_REF）自动定位/创建对应 release
+          files: dist/app-release.apk
+          prerelease: false
+          fail_on_unmatched_files: true

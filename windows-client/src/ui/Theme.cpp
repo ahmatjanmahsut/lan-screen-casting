@@ -410,6 +410,9 @@ QPushButton#Text {
 QPushButton#Text:hover {
     background: %bg_elevated_2%;
 }
+QPushButton#Text:pressed {
+    background: %bg_elevated_2_hover%;
+}
 QPushButton#Text:disabled {
     color: %text_tertiary%;
 }
@@ -425,12 +428,22 @@ QPushButton#Segment {
     padding-right: 16px;
 }
 QPushButton#Segment:hover:!checked {
+    background: %bg_elevated_hover%;
     color: %text_primary%;
 }
-QPushButton#Segment:checked {
-    background: %bg_elevated%;
+QPushButton#Segment:pressed:!checked {
+    background: %bg_elevated_2%;
     color: %text_primary%;
-    border: 1px solid %outline%;
+}
+/* 选中段：accent 描边 + 抬升一级底色。SegmentBar 容器是 bg_elevated_2，
+   选中段必须比容器更亮才能读出"当前项"（此前用 bg_elevated 反而更暗）。 */
+QPushButton#Segment:checked {
+    background: %bg_elevated_2_hover%;
+    color: %text_primary%;
+    border: 1px solid %accent%;
+}
+QPushButton#Segment:checked:hover {
+    background: %bg_elevated_2_hover%;
 }
 QPushButton#StepperButton {
     background: %bg_elevated_2%;
@@ -531,6 +544,33 @@ QToolTip {
     color: %text_primary%;
     border: 1px solid %outline%;
     padding: 6px;
+}
+/* 托盘菜单：此前无任何 QSS，勾选态与悬停高亮全靠系统原生绘制（审计缺口 1）。
+   补齐后 3 个 checkable 项的选中态与悬停态跟随主题色。 */
+QMenu {
+    background: %bg_elevated%;
+    color: %text_primary%;
+    border: 1px solid %outline%;
+    border-radius: %r_input%px;
+    padding: 6px;
+}
+QMenu::item {
+    background: transparent;
+    border-radius: 6px;
+    padding: 6px 24px 6px 12px;
+    min-height: 24px;
+}
+QMenu::item:selected {
+    background: %bg_elevated_2%;
+    color: %text_primary%;
+}
+QMenu::item:disabled {
+    color: %text_tertiary%;
+}
+QMenu::separator {
+    height: 1px;
+    background: %separator%;
+    margin: 6px 8px;
 }
 )QSS");
 

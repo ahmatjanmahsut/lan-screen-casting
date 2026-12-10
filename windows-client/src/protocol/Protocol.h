@@ -211,6 +211,15 @@ enum ErrorCode : quint16 {
 
 QString errorText(quint16 code);
 
+// ---------------------------------------------------------------- 能力位（协议 §12）
+namespace caps {
+constexpr quint64 kH264Dec = 1ULL << 0;
+constexpr quint64 kH265Dec = 1ULL << 1;
+constexpr quint64 kH264Enc = 1ULL << 2;
+constexpr quint64 kH265Enc = 1ULL << 3;
+constexpr quint64 kMultiTarget = 1ULL << 13;
+}  // namespace caps
+
 // ---------------------------------------------------------------- 字节读写
 class ByteWriter {
 public:
@@ -448,6 +457,8 @@ struct HelloInfo {
     QByteArray nonce;        // 16B
     QByteArray identityPub;  // 65B
     quint16 mediaPort = kVideoPort;
+    // 能力位（协议 §12，HELLO 中为可选字段；旧端省略时为 0）
+    quint64 caps = 0;
 };
 
 QByteArray encodeHello(const HelloInfo& h);

@@ -41,3 +41,4 @@ Thumbs.db
 !test-screenshots/**/*.txt
 !test-screenshots/**/*.xml
 !test-screenshots/**/*.ps1
+shared-protocol/kotlin/.gradle/

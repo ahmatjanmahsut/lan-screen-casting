@@ -25,6 +25,7 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QSysInfo>
+#include <QTimer>
 
 #include <cstdio>
 
@@ -284,6 +285,12 @@ bool AppShell::initialize(QString* error) {
         !m_tray->isAvailable() ||
         QSettings().value(QStringLiteral("ui/startMinimized"), false).toBool();
     if (!startMinimized) showWindow();
+
+    // 启动后的一次性在线更新检查：延迟 5s，避开采集/网络初始化，不打断启动。
+    // 失败静默；发现新版本时若窗口可见才弹确认框（窗口在托盘时只更新设置页状态）。
+    QTimer::singleShot(5000, m_window.get(), [this]() {
+        if (m_window) m_window->autoCheckForUpdates();
+    });
 
     qInfo() << "初始化完成，数据目录" << m_dataDir << "别名" << alias;
     return true;

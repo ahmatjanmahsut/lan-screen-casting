@@ -55,6 +55,12 @@ TrayController::~TrayController() {
 
 void TrayController::buildMenu() {
     auto* menu = new QMenu();
+    // 菜单无 parent，不在 Theme::apply 的根节点覆盖范围内；显式套用主题样式表，
+    // 否则勾选/悬停态完全由系统原生绘制，与主题色脱节（审计缺口 1）。
+    menu->setStyleSheet(Theme::qss());
+    // 主题切换时同步刷新菜单样式（Theme::refresh 只重刷已 apply 的根节点）。
+    QObject::connect(ThemeSignals::instance(), &ThemeSignals::changed, menu,
+                     [menu]() { menu->setStyleSheet(Theme::qss()); });
 
     m_status = menu->addAction(QStringLiteral("状态：未连接"));
     m_status->setEnabled(false);

@@ -41,10 +41,58 @@ class SessionController(
         private const val TAG = "SessionController"
         /** DISCONNECT reason：1=用户正常断开，2=超时/网络错误（规范 tags.md 0x0032） */
         const val DISCONNECT_REASON_USER = 1
+
+        /**
+         * B1-TV：PC 端检测到双端 PSK 不一致时回 ERROR 0x1005，
+         * error_text 固定携带该标记（见 windows-client ControlServer.cpp:208）。
+         * TV 收到即清除本端凭据并走全新配对（一次连接内完成重配）。
+         */
+        const val PSK_MISMATCH_MARKER = "psk_mismatch_please_repair"
+
+        /**
+         * B1-TV 自愈判定的**纯文本半边**（复核修复：拆码/文本两个函数）——
+         * error_text 带 psk_mismatch 标记即视为 PC 端明确报告双端 PSK 不一致，
+         * 不限定错误码（防御 PC 端改用其它错误码携带同一标记）。
+         * 在 `when(ev.code)` 的任何分支都可安全调用（不再有恒 false 死分支）。
+         */
+        fun textIndicatesPskMismatch(text: String): Boolean = text.contains(PSK_MISMATCH_MARKER)
+
+        /** 完整判定（0x1005 AUTH_FAILED 且带标记）；供单测与"是否 pskMismatch 语义"确认 */
+        fun isPskMismatchAuthFailed(code: Int, text: String): Boolean =
+            code == Protocol.ERR_AUTH_FAILED && textIndicatesPskMismatch(text)
     }
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * B3：forgetPc() 时的"断开存活会话"接线 —— 注册到 ServerPinStore 的进程级槽位。
+     * 清除配对（设置页/设备页/自愈）会触发这里：先清内存 resumeToken（旧 token 已无对应
+     * PSK，继续 RESUME 必失败），再发 DISCONNECT 并断开当前连接、取消重连计划。
+     * 状态置回 RECONNECTING（复核修复：否则播放页仍存活时 UI 停在 STREAMING"已连接"假象，
+     * 统计定时器继续跑而 socket 已断）。退避计数一并清零，使后续重建立即进行。
+     * 注意：调用方可能是本控制器自身（自愈路径先 forgetPc），所有操作都必须可重入。
+     */
+    private val sessionDisconnector = object : ServerPinStore.SessionDisconnector {
+        override fun onPairingCredentialsCleared() {
+            Log.w(TAG, "配对凭据已清除 → 断开存活会话并清 resume token")
+            resumeToken = ByteArray(0)
+            try { client?.sendDisconnect() } catch (_: Exception) {}
+            client?.close()
+            client = null
+            reconnectJob?.cancel()
+            reconnectJob = null
+            reconnect.reset()
+            _reconnectIn.value = 0
+            _state.value = SessionState.RECONNECTING
+        }
+    }
+
+    init {
+        // B3：经本次构造传入的 pinStore 实例注册（register/unregister 是 ServerPinStore
+        // 实例方法；槽位本身是伴生对象持有的进程级单槽）
+        pinStore.registerActiveSession(sessionDisconnector)
+    }
 
     /** 视频接收端口：媒体 socket 实际绑定后再更新（可能因端口冲突回退） */
     @Volatile var videoPort: Int = videoPort
@@ -245,15 +293,18 @@ class SessionController(
                             Protocol.ERR_AUTH_FAILED, Protocol.ERR_PAIRING_TIMEOUT -> {
                                 // 自愈：双方凭据不一致（重装/清数据/残留 resume）。
                                 // 清掉本地 PSK 后走完整配对，避免"以为已配对"死循环。
-                                Log.w(TAG, "认证/配对失败，清除本地凭据后重新配对: ${ev.text}")
-                                try { pinStore.forgetPc() } catch (_: Exception) {}
-                                resumeToken = ByteArray(0)
-                                _state.value = SessionState.RECONNECTING
-                                startClient()
+                                // pskMismatch=文本带标记（PC 端明确报告双端 PSK 不一致）。
+                                authFailSelfHeal(c, ev.text, textIndicatesPskMismatch(ev.text))
                             }
                             else -> {
-                                _state.value = SessionState.RECONNECTING
-                                scheduleReconnect()
+                                // B1-TV 防御兜底（复核修复：改为"仅看文本"，不再恒 false）——
+                                // PC 端若改用其它错误码携带 psk_mismatch 标记，同样触发自愈。
+                                if (textIndicatesPskMismatch(ev.text)) {
+                                    authFailSelfHeal(c, ev.text, pskMismatch = true)
+                                } else {
+                                    _state.value = SessionState.RECONNECTING
+                                    scheduleReconnect()
+                                }
                             }
                         }
                     }
@@ -270,6 +321,23 @@ class SessionController(
     }
 
     // ================= 重连 =================
+
+    /**
+     * B1-TV 认证/配对失败自愈（原 245-253 分支提取复用，不新增状态机）：
+     * forgetPc() 清全部配对凭据 → 清内存 resumeToken → RECONNECTING + startClient() 全新握手。
+     * pskMismatch=true 表示 PC 端明确报告双端 PSK 不一致（psk_mismatch_please_repair）：
+     * PC 已同步清掉本端旧配对（ControlServer.cpp），此时必须 reconnect.reset() 让全新配对
+     * 立刻进行（0.5s 退避起步），不沿用对"网络抖动"的退避计数。
+     */
+    private fun authFailSelfHeal(client: ControlClient, text: String, pskMismatch: Boolean) {
+        Log.w(TAG, "认证/配对失败，清除本地凭据后重新配对${if (pskMismatch) "（PC 报告 psk_mismatch）" else ""}: $text")
+        try { pinStore.forgetPc() } catch (_: Exception) {}
+        resumeToken = ByteArray(0)
+        _state.value = SessionState.RECONNECTING
+        if (pskMismatch) reconnect.reset()
+        client.close()   // 该连接的 epoch/transcript 已不可用，全新连接重新握手
+        startClient()
+    }
 
     private fun scheduleReconnect() {
         if (reconnectJob?.isActive == true) return
@@ -334,6 +402,16 @@ class SessionController(
         }
     }
 
+    /**
+     * TV→PC ERROR 上报（C1(c)：如 0x1008 UNSUPPORTED_CODEC）。
+     * 调用方可能在 UDP 接收线程 —— socket 写必须经 IO 调度（与其他上行一致），避免并发写坏帧。
+     */
+    fun sendErrorToServer(code: Int, text: String) {
+        scope.launch {
+            try { client?.sendError(code, text) } catch (e: Exception) { Log.w(TAG, "ERROR 上报失败", e) }
+        }
+    }
+
     /** 统计上报（STATS_REPORT，500ms 周期）；仅在已认证后发送，避免密钥未就绪抛异常 */
     fun reportStats(intervalMs: Int, recv: Long, lost: Long, recovered: Long,
                     decodeAvg: Int, decodeMax: Int, fps: Int, jitterMs: Int, rttMs: Int, bufferMs: Int) {
@@ -374,6 +452,9 @@ class SessionController(
 
     /** 页面销毁：释放协程作用域（避免 Activity 重建时泄漏） */
     fun close() {
+        // B3：注销进程级活跃会话槽 —— 本控制器已销毁，forgetPc() 不应再经它断开（否则
+        // 会对一个已 close() 的实例重复调用，且 WeakReference 反而是善后问题的来源）
+        pinStore.unregisterActiveSession(sessionDisconnector)
         closeAll()
         eventsJob?.cancel(); eventsJob = null
         reconnectJob?.cancel(); reconnectJob = null

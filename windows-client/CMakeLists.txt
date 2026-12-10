@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(LanScreenWindowsClient VERSION 1.1.0 LANGUAGES CXX)
+project(LanScreenWindowsClient VERSION 1.2.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # LanScreen Windows 客户端（Qt 6 + CMake + vcpkg）
@@ -74,6 +74,11 @@ set(LSC_CORE_SOURCES
     src/ui/MainWindow.cpp
     src/ui/ConsentDialog.cpp
     src/ui/ConsentUiGate.cpp
+
+    src/update/UpdateChecker.h
+    src/update/UpdateChecker.cpp
+    src/update/UpdateDownloader.h
+    src/update/UpdateDownloader.cpp
 )
 
 add_library(lsc_core STATIC ${LSC_CORE_SOURCES})

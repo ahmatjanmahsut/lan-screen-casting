@@ -21,22 +21,53 @@ Q_LOGGING_CATEGORY(lcOrchestrator, "lsc.core.orchestrator")
 
 namespace lsc {
 namespace {
-StreamConfig clampConfig(const StreamConfig& in, quint32 maxBitrateKbps) {
-    StreamConfig c = in;
+proto::PayloadType payloadFor(Codec codec) {
+    return codec == Codec::H265 ? proto::PayloadType::H265 : proto::PayloadType::H264;
+}
+}  // namespace
+
+StreamConfig SessionOrchestrator::negotiateStreamConfig(const StreamConfig& requested,
+                                                        quint32 maxBitrateKbps, quint64 tvCaps,
+                                                        bool pcHasHardwareHevc, quint16* errorCode,
+                                                        QString* errorText) {
+    StreamConfig c = requested;
     c.width = quint16(std::clamp<int>((int(c.width) & ~1), 640, 2560));
     c.height = quint16(std::clamp<int>((int(c.height) & ~1), 360, 1440));
     c.fps = quint8(std::clamp<int>(int(c.fps), 24, 60));
     c.bitrateKbps = std::clamp<quint32>(c.bitrateKbps, 1000, maxBitrateKbps);
     c.gopMs = quint16(std::clamp<int>(int(c.gopMs), 500, 5000));
     // 1080p 以上不允许 60fps 之外的组合问题由编码器校验；这里只做数值钳制
-    if (c.codec == Codec::Auto) c.codec = Codec::H264;
+    if (errorCode) *errorCode = 0;
+    if (errorText) errorText->clear();
+
+    const bool tvHevc = (tvCaps & quint64(proto::caps::kH265Dec)) != 0;
+    switch (requested.codec) {
+        case Codec::H265:
+            if (!tvHevc) {
+                c.codec = Codec::H264;
+                if (errorCode) *errorCode = proto::ErrUnsupportedCodec;
+                if (errorText)
+                    *errorText = QStringLiteral("TV 未声明 H265_DEC，已回填 H264");
+            } else if (!pcHasHardwareHevc) {
+                c.codec = Codec::H264;
+                if (errorCode) *errorCode = proto::ErrUnsupportedCodec;
+                if (errorText)
+                    *errorText = QStringLiteral("PC 无硬件 HEVC 编码器，已回填 H264");
+            } else {
+                c.codec = Codec::H265;
+            }
+            break;
+        case Codec::H264:
+            c.codec = Codec::H264;
+            break;
+        case Codec::Auto:
+        default:
+            // 默认链路：双端硬 H.265 才升级；TV 恒有硬 H264 解码器兜底（协议 §12）
+            c.codec = (tvHevc && pcHasHardwareHevc) ? Codec::H265 : Codec::H264;
+            break;
+    }
     return c;
 }
-
-proto::PayloadType payloadFor(Codec codec) {
-    return codec == Codec::H265 ? proto::PayloadType::H265 : proto::PayloadType::H264;
-}
-}  // namespace
 
 struct SessionOrchestrator::Group {
     QString key;
@@ -68,12 +99,13 @@ bool SessionOrchestrator::init(const QString& layoutPath, QString* error) {
     m_targets = std::make_unique<ScreenTargetManager>(m_capture.get(), m_layout.get(), this);
     // 虚拟显示驱动（IddCx）：装了就把 Provider 挂上，"扩展屏"模式才能用
     m_targets->setVirtualDisplayProvider(std::make_shared<WindowsVirtualDisplayProvider>());
-    // 测试/无 UI 场景可用 LSC_EXTEND=1 直接进扩展模式
+    // 测试/无 UI 场景可用 LSC_EXTEND=1 让「未设置偏好」的设备默认走扩展模式；
+    // 用户在设备页为设备显式选择「扩展/复制」后，以设备偏好为准。
     if (qEnvironmentVariableIsSet("LSC_EXTEND")) {
-        m_extendMode = qEnvironmentVariableIntValue("LSC_EXTEND") != 0;
+        m_extendModeDefault = qEnvironmentVariableIntValue("LSC_EXTEND") != 0;
     }
     qCInfo(lcOrchestrator) << "虚拟显示:" << m_targets->virtualDisplayStatus()
-                           << "模式:" << (m_extendMode ? "扩展" : "复制");
+                           << "默认模式:" << (m_extendModeDefault ? "扩展" : "复制");
     m_feedback = std::make_unique<FeedbackReceiver>(this);
 
     QString layoutError;
@@ -264,6 +296,181 @@ void SessionOrchestrator::setInputPaused(bool paused) {
     emit inputIndicatorChanged(!paused && anyStreaming, deviceName);
 }
 
+// ---------------------------------------------------------------- 显示模式
+SessionOrchestrator::DisplayMode SessionOrchestrator::displayMode(const QString& deviceId) const {
+    // 优先级：运行时覆盖（UI 刚切换、registry 已写入）→ registry 持久化偏好 → 全局默认
+    const auto overrideIt = m_deviceModeOverride.constFind(deviceId);
+    if (overrideIt != m_deviceModeOverride.constEnd()) return overrideIt.value();
+    if (m_registry) {
+        if (const DeviceRecord* rec = m_registry->find(deviceId)) {
+            if (rec->extendMode.has_value()) {
+                return *rec->extendMode ? DisplayMode::Extend : DisplayMode::Mirror;
+            }
+        }
+    }
+    return m_extendModeDefault ? DisplayMode::Extend : DisplayMode::Mirror;
+}
+
+bool SessionOrchestrator::setDeviceMode(const QString& deviceId, DisplayMode mode) {
+    if (deviceId.isEmpty()) return false;
+    m_deviceModeOverride.insert(deviceId, mode);
+    if (m_registry) {
+        m_registry->setExtendMode(deviceId, mode == DisplayMode::Extend);
+    }
+    qCInfo(lcOrchestrator) << "设备显示模式偏好" << deviceId << (mode == DisplayMode::Extend ? "扩展" : "复制");
+    return true;
+}
+
+bool SessionOrchestrator::isDeviceStreaming(const QString& deviceId) const {
+    if (!m_control) return false;
+    for (ControlSession* s : m_control->sessions()) {
+        if (s->deviceIdHex().compare(deviceId, Qt::CaseInsensitive) == 0 && s->isStreaming()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SessionOrchestrator::applyDisplayMode(const QString& deviceId, DisplayMode mode,
+                                           QString* error) {
+    auto fail = [error](const QString& text) {
+        if (error) *error = text;
+        return false;
+    };
+    if (deviceId.isEmpty()) return fail(QStringLiteral("设备未选中"));
+
+    const DisplayMode oldMode = displayMode(deviceId);
+    if (oldMode == mode) return true;  // 幂等：同模式重复点击不做任何事
+
+    const QString modeName = mode == DisplayMode::Extend ? QStringLiteral("扩展") : QStringLiteral("复制");
+    qCInfo(lcOrchestrator).noquote()
+        << QStringLiteral("切换设备 %1 显示模式：%2 → %3")
+               .arg(deviceId.left(8), oldMode == DisplayMode::Extend ? QStringLiteral("扩展")
+                                                                     : QStringLiteral("复制"),
+                    modeName);
+
+    // 编排器未初始化（无 targets）时无法执行任何重建，直接拒绝
+    if (!m_targets) {
+        return fail(QStringLiteral("编排器未初始化，无法切换显示模式"));
+    }
+    // 扩展模式需要虚拟显示驱动；未装驱动直接拒绝（不落入半切换状态）
+    if (mode == DisplayMode::Extend) {
+        QString status;
+        if (!m_targets->virtualDisplayAvailable(&status)) {
+            return fail(status);
+        }
+    }
+
+    // 先记偏好，再重建会话；重建失败时回滚偏好
+    m_deviceModeOverride.insert(deviceId, mode);
+    if (m_registry) m_registry->setExtendMode(deviceId, mode == DisplayMode::Extend);
+
+    QString lastError;
+    bool allOk = true;
+    // 模式切换必须重绑 target 的采集源：复制→镜像主屏，扩展→虚拟屏。
+    // rebindIfStale 只救"显示器消失"，虚拟屏活着时切回复制会被它原样复用
+    // （真机复现：切回复制后 target 仍绑 DISPLAY33，TV 无画面）。
+    if (ScreenTarget* t = m_layout->findByDevice(deviceId)) {
+        const QVector<MonitorInfo> monitors = CaptureEngine::enumerateMonitors();
+        MonitorInfo primary;
+        bool havePrimary = false;
+        for (const MonitorInfo& m : monitors) {
+            if (m.primary) { primary = m; havePrimary = true; break; }
+        }
+        if (!havePrimary && !monitors.isEmpty()) {
+            primary = monitors.first();
+            havePrimary = true;
+        }
+        if (mode == DisplayMode::Mirror) {
+            if (!havePrimary) {
+                lastError = QStringLiteral("没有可用显示器");
+            } else {
+                m_layout->setSourceMirror(t->id, primary.id, primary.deviceName);
+                t->sourceKind = SourceKind::Mirror;
+                t->sourceRect = QRect();
+                qCInfo(lcOrchestrator).noquote()
+                    << QStringLiteral("目标 %1 重绑主屏 %2（复制模式）")
+                           .arg(t->id, primary.deviceName);
+            }
+        } else if (t->sourceKind != SourceKind::Virtual) {
+            ScreenTarget vt;
+            vt.alias = t->alias;
+            vt.config = t->config;
+            QString verr;
+            if (m_targets->createVirtualDisplayTarget(&vt, &verr)) {
+                m_layout->setSourceMirror(t->id, vt.displayId, vt.monitorPath);
+                t->sourceKind = SourceKind::Virtual;
+                t->sourceRect = QRect();
+                qCInfo(lcOrchestrator).noquote()
+                    << QStringLiteral("目标 %1 切到扩展屏 %2（扩展模式）")
+                           .arg(t->id, vt.monitorPath);
+            } else {
+                lastError = verr;
+            }
+        }
+    }
+
+    // 对该设备的每个在线会话做无损切换：
+    // stopStream 摘掉旧 StreamGroup（同源多会话共享时只摘本会话），
+    // startStream 按 ensureTargetForSession 用新模式重建 target/采集/编码器，
+    // 首帧冗余 IDR burst 保证 TV 端参考链立刻重建。
+    if (m_control) {
+        QVector<ControlSession*> targets;
+        for (ControlSession* s : m_control->sessions()) {
+            if (s->deviceIdHex().compare(deviceId, Qt::CaseInsensitive) == 0) targets.append(s);
+        }
+        for (ControlSession* s : targets) {
+            if (!s->isStreaming()) {
+                // 未串流的会话下次 startStream 时自然走新模式；清掉旧 target 绑定，
+                // 否则 ensureTargetForSession 会复用旧模式的 monitorPath
+                s->setLayoutTarget(QString());
+                continue;
+            }
+            const StreamConfig config = m_sessionConfig.value(s->sessionId(), s->config());
+            stopStream(s, 0);  // detach + destroy 旧组（若空）
+            quint16 errCode = 0;
+            QString errText;
+            if (!startStream(s, &errCode, &errText)) {
+                qCWarning(lcOrchestrator) << "模式切换后重开会话失败 0x" << QString::number(errCode, 16)
+                                          << errText;
+                lastError = errText;
+                allOk = false;
+            }
+        }
+    }
+
+    if (!allOk) {
+        // 回滚到旧模式并把会话救回来；救不回来只能如实报告
+        m_deviceModeOverride.insert(deviceId, oldMode);
+        if (m_registry) {
+            m_registry->setExtendMode(deviceId, oldMode == DisplayMode::Extend);
+        }
+        if (m_control) {
+            for (ControlSession* s : m_control->sessions()) {
+                if (s->deviceIdHex().compare(deviceId, Qt::CaseInsensitive) == 0) {
+                    s->setLayoutTarget(QString());
+                    if (!s->isStreaming()) {
+                        quint16 errCode = 0;
+                        QString errText;
+                        const StreamConfig config = m_sessionConfig.value(s->sessionId(), s->config());
+                        if (!startStream(s, &errCode, &errText)) {
+                            qCWarning(lcOrchestrator) << "回退旧模式后重开会话也失败:" << errText;
+                            s->sendError(errCode, errText);
+                        }
+                    }
+                }
+            }
+        }
+        return fail(QStringLiteral("切换失败：%1").arg(lastError.isEmpty()
+                                                          ? QStringLiteral("重建串流会话失败")
+                                                          : lastError));
+    }
+
+    emit displayModeChanged(deviceId, mode == DisplayMode::Extend, true, QString());
+    emit devicesChanged();
+    return true;
+}
+
 // ---------------------------------------------------------------- IControlHost
 bool SessionOrchestrator::lookupDevice(const QByteArray& deviceId, bool* blocked, bool* autoAllow,
                                       QString* name, QByteArray* identityPub) {
@@ -293,6 +500,15 @@ void SessionOrchestrator::forgetPairing(const QByteArray& deviceId) {
     const QString hex = QString::fromLatin1(deviceId.toHex());
     if (m_trust) m_trust->removePsk(hex);
     if (m_registry) m_registry->forget(hex);
+    // 自动 forget（密钥不一致 / 身份漂移）：
+    //   - 撤销该设备的 resume token，堵住 30s 内旧 PSK 仍可 RESUME_REQ 的窗口；
+    //   - 清掉"刚授权过"的复用缓存，身份变化后必须重新弹窗人工确认；
+    //   - 不写 denied-consent 冷却（那是 UI 手动"移除设备"的语义，见 forgetDevice）。
+    if (m_control) {
+        m_control->revokeResumeTokens(deviceId);
+        m_control->clearDecryptFailures(deviceId);
+    }
+    m_allowConsentUntil.remove(hex);
     qCWarning(lcOrchestrator) << "密钥/凭据不一致：已清除该设备配对信息，下次握手将重新人工确认 device="
                               << hex.left(8);
     emit devicesChanged();
@@ -408,7 +624,25 @@ void SessionOrchestrator::onSessionHeartbeat(ControlSession* session, int level)
 StreamConfig SessionOrchestrator::applyStreamConfig(ControlSession* session,
                                                     const StreamConfig& requested,
                                                     quint16* errorCode, QString* errorText) {
-    StreamConfig actual = clampConfig(requested, maxBitrateKbps());
+    // 能力协商（D1/D2）：AUTO 只在"TV 声明 H265_DEC 且 PC 有硬件 HEVC 编码器"时升级；
+    // 显式 H265 但任一侧不满足 → 回填实际生效的 H264 + 0x1008（协议允许 ACK 回填实际值）。
+    const quint64 tvCaps = session ? session->clientCaps() : 0;
+    const bool pcHasHwHevc = m_encoderManager && m_encoderManager->hasHardwareEncoder(Codec::H265);
+    quint16 negotiateErr = 0;
+    QString negotiateText;
+    StreamConfig actual = negotiateStreamConfig(requested, maxBitrateKbps(), tvCaps,
+                                                pcHasHwHevc, &negotiateErr, &negotiateText);
+    if (negotiateErr != 0) {
+        qCWarning(lcOrchestrator) << "流配置协商回退: 请求" << toString(requested.codec)
+                                  << "→" << toString(actual.codec) << "codec 0x"
+                                  << QString::number(negotiateErr, 16) << negotiateText
+                                  << "tv_caps=0x" << QString::number(tvCaps, 16)
+                                  << "pc_hw_hevc=" << pcHasHwHevc;
+    } else {
+        qCInfo(lcOrchestrator) << "流配置 codec 协商: 请求" << toString(requested.codec) << "→"
+                               << toString(actual.codec) << "tv_caps=0x"
+                               << QString::number(tvCaps, 16) << "pc_hw_hevc=" << pcHasHwHevc;
+    }
     // 测试用强制档位：LSC_FORCE_SPEC="1280x720@30/4000"（宽x高@fps/码率kbps）
     // 仅用于性能采样，未设置时完全不影响正常协商。
     const QString forced = qEnvironmentVariable("LSC_FORCE_SPEC");
@@ -439,9 +673,10 @@ StreamConfig SessionOrchestrator::applyStreamConfig(ControlSession* session,
                                << actual.width << "x" << actual.height << "@" << actual.fps
                                << actual.bitrateKbps << "kbps";
     }
-    if (errorCode) *errorCode = 0;
+    // ACK 携带实际生效值；若发生了 codec 回填，error_code/error_text 一并回传（0x1008）。
+    if (errorCode) *errorCode = negotiateErr;
+    if (errorText) *errorText = negotiateText;
     if (session) m_sessionConfig.insert(session->sessionId(), actual);
-    if (errorText) errorText->clear();
     qCInfo(lcOrchestrator) << "流配置 session" << (session ? session->sessionId() : 0)
                            << actual.width << "x" << actual.height << "@" << actual.fps
                            << actual.bitrateKbps << "kbps" << toString(actual.codec);
@@ -451,6 +686,8 @@ StreamConfig SessionOrchestrator::applyStreamConfig(ControlSession* session,
 ScreenTarget SessionOrchestrator::ensureTargetForSession(ControlSession* session,
                                                          const StreamConfig& config) {
     if (!session) return ScreenTarget{};
+    const QString deviceId = session->deviceIdHex();
+    const bool extend = displayMode(deviceId) == DisplayMode::Extend;
 
     // 持久化的 layout 里存的是 \\.\DISPLAYxx，重启/换会话后可能已经不存在（尤其 RDP 会话切换、
     // 虚拟显示驱动重建）。旧目标直接复用会让 resolveCaptureConfig 失败 → startStream 静默失败
@@ -464,11 +701,11 @@ ScreenTarget SessionOrchestrator::ensureTargetForSession(ControlSession* session
     };
     auto rebindIfStale = [&](ScreenTarget* t) {
         if (!t) return;
-        if (monitorExists(t->monitorPath) && !(m_extendMode && t->sourceKind != SourceKind::Virtual)) {
+        if (monitorExists(t->monitorPath) && !(extend && t->sourceKind != SourceKind::Virtual)) {
             return;
         }
         // 扩展模式：复用已有目标时也要把它切到虚拟屏，否则会一直镜像主屏
-        if (m_extendMode) {
+        if (extend) {
             ScreenTarget vt;
             vt.alias = t->alias;
             vt.config = config;
@@ -518,7 +755,7 @@ ScreenTarget SessionOrchestrator::ensureTargetForSession(ControlSession* session
 
     // 扩展模式：为会话创建一块 OS 级虚拟屏（IddCx），TV 即"第二显示器"。
     // 失败时回退到镜像主屏，保证仍能投屏。
-    if (m_extendMode) {
+    if (extend) {
         ScreenTarget vt;
         vt.alias = session->deviceName();
         vt.deviceId = session->deviceIdHex();
@@ -836,7 +1073,12 @@ SessionOrchestrator::Group* SessionOrchestrator::createGroup(const ScreenTarget&
                 Group* g = findGroup(groupKey);
                 if (!g) return;
                 m_capacity = capacity;
-                emit capacityChanged(capacity);
+                // D2(c)：capacityChanged 暴露硬件 HEVC 厂商（空 = 无硬 HEVC）
+                if (m_encoderManager && m_capacity.hwHevcVendor.isEmpty()) {
+                    m_capacity.hwHevcVendor =
+                        m_encoderManager->hardwareEncoderVendor(Codec::H265);
+                }
+                emit capacityChanged(m_capacity);
                 emit logMessage(QStringLiteral("编码会话就绪：%1（%2）")
                                     .arg(info.backend)
                                     .arg(info.name));
@@ -849,7 +1091,11 @@ SessionOrchestrator::Group* SessionOrchestrator::createGroup(const ScreenTarget&
                             device.get(),
                             g->config.codec == Codec::Auto ? Codec::H264 : g->config.codec);
                         m_capacity = probed.capacity;
-                        emit capacityChanged(probed.capacity);
+                        if (m_encoderManager && m_capacity.hwHevcVendor.isEmpty()) {
+                            m_capacity.hwHevcVendor =
+                                m_encoderManager->hardwareEncoderVendor(Codec::H265);
+                        }
+                        emit capacityChanged(m_capacity);
                         emit logMessage(QStringLiteral("编码容量探测：%1，%2 路")
                                             .arg(probed.capacity.backend)
                                             .arg(probed.capacity.maxSessions));
@@ -860,6 +1106,25 @@ SessionOrchestrator::Group* SessionOrchestrator::createGroup(const ScreenTarget&
             [this, groupKey](quint16 code, const QString& text) {
                 Group* g = findGroup(groupKey);
                 if (!g) return;
+                const bool hevcGroup = g->config.codec == Codec::H265;
+                if (hevcGroup && m_encoderManager) {
+                    // D2：H.265 是硬约束（不静默软编）。硬编打开失败→标记不可用，
+                    // 关闭会话让 TV 重连；下一次协商按 hasHardwareEncoder=false 回退 H.264。
+                    m_encoderManager->noteHardwareEncoderFailure(Codec::H265);
+                    // 让 UI/诊断立即看到"硬件 HEVC 不可用"（capacityChanged 暴露该字段）
+                    m_capacity.hwHevcVendor.clear();
+                    emit capacityChanged(m_capacity);
+                    const QString hint = QStringLiteral(
+                        "硬件 HEVC 编码器不可用，已回退 H.264，请重试");
+                    emit logMessage(QStringLiteral("H.265 硬编打开失败，回退 H.264：%1").arg(text));
+                    // closeSession 会同步回调 onSessionClosed → detachSession 并可能销毁 group，
+                    // 因此必须先复制成员列表再逐个关闭（不能遍历 g->members）。
+                    const QVector<ControlSession*> members = g->members;
+                    for (ControlSession* s : members) {
+                        if (s) s->closeSession(proto::ErrUnsupportedCodec, hint);
+                    }
+                    return;
+                }
                 for (ControlSession* s : g->members) {
                     if (s) s->sendError(code, text);
                 }
@@ -996,6 +1261,13 @@ void SessionOrchestrator::routeFrame(const CapturedFrame& frame) {
 // ---------------------------------------------------------------- 其它
 bool SessionOrchestrator::forgetDevice(const QString& deviceId) {
     if (!m_registry) return false;
+    const QByteArray rawId = fromHex(deviceId);
+    // 先撤 resume token：closeSession 本身不会删除 30s 有效的 token，
+    // 否则刚"移除"的设备还能用旧 PSK 恢复会话（B4）。
+    if (m_control && rawId.size() == 16) {
+        m_control->revokeResumeTokens(rawId);
+        m_control->clearDecryptFailures(rawId);
+    }
     if (m_control) {
         for (ControlSession* s : m_control->sessions()) {
             if (s->deviceIdHex().compare(deviceId, Qt::CaseInsensitive) == 0) {
@@ -1005,9 +1277,11 @@ bool SessionOrchestrator::forgetDevice(const QString& deviceId) {
     }
     if (m_trust) m_trust->removePsk(deviceId);
     const bool ok = m_registry->forget(deviceId);
-    // "移除并忘记"的语义是"别再问我"：对该设备进入拒绝冷却，
+    // 手动"移除并忘记"的语义是"别再问我"：对该设备进入拒绝冷却，
     // 否则 TV 每 60s 自动重连会立刻再弹一次确认框（用户反馈的正是这个）。
+    // 这与自动 forget（身份漂移/密钥不一致，不加冷却）是两条不同的路径。
     m_deniedConsentUntil.insert(deviceId, QDateTime::currentMSecsSinceEpoch() + 10 * 60 * 1000);
+    m_allowConsentUntil.remove(deviceId);
     emit devicesChanged();
     return ok;
 }

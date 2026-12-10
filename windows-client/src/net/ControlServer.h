@@ -75,6 +75,8 @@ public:
     bool clipboardEnabled() const { return m_clipboard; }
     Phase phase() const { return m_phase; }
     QString deviceName() const { return m_deviceName; }
+    /// TV 能力位（HELLO 或 PAIR_CONFIRM 中最近一次声明，协议 §12）
+    quint64 clientCaps() const { return m_clientCaps; }
     int secondsSinceLastPacket() const;
     qint64 createdAtMs() const { return m_createdAtMs; }
 
@@ -151,7 +153,8 @@ private:
     quint32 m_sessionTag = 0;
     QByteArray m_resumeToken;
     bool m_pskEstablished = false;
-    /// 解密连续失败计数：达到 2 次判定为"双方密钥不一致"，清除该设备配对以便重新配对
+    /// 本会话内解密失败计数：用于判定"是否首次失败"（psk_mismatch 一次性恢复）。
+    /// 跨会话的连续失败次数由 ControlServer::m_decryptFailStreak 维护。
     int m_decryptFailures = 0;
 
     QByteArray m_deviceId;
@@ -196,6 +199,14 @@ public:
     quint32 allocateSessionTag();
     void noteAuthFailure(const QString& ip);
     bool isBanned(const QString& ip) const;
+
+    // ---- 解密失败自愈（跨会话按设备计连续次数）----
+    /// 记录一次解密失败并返回该设备连续失败次数；成功解密时调用 clearDecryptFailures。
+    int noteDecryptFailure(const QByteArray& deviceId);
+    void clearDecryptFailures(const QByteArray& deviceId);
+    /// 清除该设备(deviceId 16B)的全部 resume token/幂等缓存。
+    /// 用途：forget 配对后必须堵住 30s 内旧 PSK 仍可 RESUME 的窗口。
+    void revokeResumeTokens(const QByteArray& deviceId);
 
     void broadcastLayoutUpdate(const ScreenTarget& target);
     void broadcastInputState(bool active, const QString& deviceName);
@@ -251,6 +262,8 @@ private:
     };
     QHash<QByteArray, ResumeEntry> m_resumeTokens;
     QHash<QByteArray, ResumeCacheEntry> m_resumeCache;
+    // deviceId → 连续解密失败次数（跨会话累计；每次成功解密清零）
+    QHash<QByteArray, int> m_decryptFailStreak;
     friend class ControlSession;
 };
 

@@ -2,6 +2,7 @@
 <!-- P-A2 配对 compact（§7.1）：C01→C02→C12→C07→C13(FP-FULL)→C08 取消。
      C12 码块：单行居中、3+3 显示、等宽 0.2em、不可聚焦不可复制（§6.12）；FP-FULL 固定 2 行（§6.13）。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
@@ -109,6 +110,7 @@
                     android:layout_weight="1"
                     android:layout_height="@dimen/button_h"
                     android:background="@drawable/bg_button_secondary"
+                    app:backgroundTint="@null"
                     android:text="@string/action_cancel"
                     android:textColor="@color/accent_text"
                     android:textSize="@dimen/font_button"

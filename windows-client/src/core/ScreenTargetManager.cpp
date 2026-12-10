@@ -120,6 +120,11 @@ QString ScreenTargetManager::virtualDisplayStatus() const {
     return QStringLiteral("虚拟显示驱动可用");
 }
 
+bool ScreenTargetManager::virtualDisplayAvailable(QString* status) const {
+    if (status) *status = virtualDisplayStatus();
+    return m_virtualDisplay && m_virtualDisplay->isAvailable();
+}
+
 bool ScreenTargetManager::createVirtualDisplayTarget(ScreenTarget* target, QString* error) {
     if (!target) return false;
     if (!m_virtualDisplay || !m_virtualDisplay->isAvailable()) {

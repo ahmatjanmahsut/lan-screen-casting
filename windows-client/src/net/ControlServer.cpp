@@ -188,12 +188,52 @@ void ControlSession::handleEncryptedMessage(proto::ControlFrame& frame) {
     }
     if (!ok) {
         qCWarning(lcControl) << "控制帧解密/校验失败 type=" << int(frame.type);
-        // 自愈：连续多次解密失败 → 双方 PSK/会话密钥已不一致
-        // （典型场景：TV 重装/清数据、残留 resume token）。
-        // 阈值取 4：每次失败都会关闭会话，阈值过低会在网络抖动时把正常配对
-        // 也清掉，客户端随即退回 6 位码配对（真机复现过这一点）。
-        if (++m_decryptFailures >= 4 && m_server && m_server->host() && !m_deviceId.isEmpty()) {
-            m_server->host()->forgetPairing(m_deviceId);
+        ++m_decryptFailures;
+        IControlHost* host = m_server ? m_server->host() : nullptr;
+        const bool pairingPhase = m_phase == Phase::ConsentPending || m_phase == Phase::Pairing ||
+                                  m_phase == Phase::AuthPending;
+        // 本端仍持有该设备 PSK ⇒ 若此刻是结对阶段的首次解密失败，基本可判定双方 PSK 已不一致
+        // （TV 重装/清数据、PC 端残留旧 PSK、旧组合 PSK 等）。
+        const bool haveStoredPsk =
+            host && !m_deviceId.isEmpty() && host->storedPsk(m_deviceId).size() == 32;
+        if (haveStoredPsk && pairingPhase && m_decryptFailures == 1) {
+            // 恢复流程（PC 端发起）：一次连接内给 TV 明确信号，不再等 8 次连接。
+            // 同时清掉本端 stale 配对，下一次握手退回"未配对 → 人工确认"，
+            // 否则 TV 修复后重连仍会被旧 PSK 组合出不一致的密钥。
+            qCWarning(lcControl) << "PSK 不一致（首次解密失败），清除旧配对并通知 TV 修复 device="
+                                 << m_deviceId.left(4).toHex();
+            host->forgetPairing(m_deviceId);
+            m_server->clearDecryptFailures(m_deviceId);
+            const QString text =
+                QStringLiteral("psk_mismatch_please_repair: 已清除本端旧配对，请重新配对");
+            // 双方密钥已不一致，加密的 ERROR 对端也解不开：此恢复通道必须走明文，
+            // TV 的 MSG_ERROR 处理对明文帧直接解析（ControlClient:247）。
+            sendPlainControl(proto::MsgType::Error,
+                             proto::encodeError(proto::ErrAuthFailed, text), proto::ErrAuthFailed);
+            {
+                proto::TlvWriter w;
+                w.addU16(proto::Tag::ErrorCode, proto::ErrAuthFailed);
+                w.addStr(proto::Tag::ErrorText, text);
+                sendPlainControl(proto::MsgType::Disconnect, w.take());
+            }
+            if (m_socket) {
+                m_socket->flush();
+                m_socket->disconnectFromHost();
+            }
+            m_phase = Phase::Closed;
+            // 明确恢复流程不计入"5 次/IP 封禁"（noteAuthFailure），否则一次重配后
+            // 正常配对会被上一次失败的计数误伤。
+            if (!m_consentInFlight) emit closed(this);
+            return;
+        }
+        // 兜底自愈：同一设备跨会话连续 8 次解密失败视为协议攻击/凭据长期不一致
+        // （对齐 shared-protocol/spec/protocol.md §3.1：连续 8 次失败断开 + 0x1005）。
+        const int streak = m_server ? m_server->noteDecryptFailure(m_deviceId) : 0;
+        if (streak >= 8 && host && !m_deviceId.isEmpty()) {
+            qCWarning(lcControl) << "连续解密失败达到 8 次，清除配对兜底 device="
+                                 << m_deviceId.left(4).toHex();
+            host->forgetPairing(m_deviceId);
+            m_server->clearDecryptFailures(m_deviceId);
         }
         sendError(proto::ErrAuthFailed, QStringLiteral("消息解密失败"));
         m_server->noteAuthFailure(peerAddress().toString());
@@ -201,6 +241,7 @@ void ControlSession::handleEncryptedMessage(proto::ControlFrame& frame) {
         return;
     }
     m_decryptFailures = 0;
+    if (m_server && !m_deviceId.isEmpty()) m_server->clearDecryptFailures(m_deviceId);
 
     switch (frame.msgType()) {
         case proto::MsgType::PairConfirm:
@@ -233,7 +274,15 @@ void ControlSession::handleEncryptedMessage(proto::ControlFrame& frame) {
             StreamConfig actual = m_server->host()->applyStreamConfig(this, requested, &err, &text);
             sendControl(proto::MsgType::StreamConfigAck,
                         proto::encodeStreamConfigAck(actual, err, text));
-            if (err == 0) {
+            // 0x1008 = 编解码能力不匹配：ACK 已回填"实际生效值"（协议允许）。
+            // 例如显式请求 H.265 但 TV 未声明 H265_DEC / PC 无硬 HEVC → 实际 H.264，
+            // 此时仍应启动串流，TV 按 ACK 的 codec 配置解码器，避免黑屏。
+            const bool adjustedCodec = err == proto::ErrUnsupportedCodec;
+            if (err == 0 || adjustedCodec) {
+                if (adjustedCodec) {
+                    qCWarning(lcControl) << "流配置回填实际 codec=" << int(actual.codec)
+                                         << "原因:" << text;
+                }
                 quint16 startErr = 0;
                 if (m_server->host()->startStream(this, &startErr, &text)) {
                     enterStreaming(actual);
@@ -339,6 +388,11 @@ bool ControlSession::handleHello(const QByteArray& body) {
     m_clientIdentityPub = hello.identityPub;
     m_nonceC = hello.nonce;
     m_mediaPort = hello.mediaPort;
+    // HELLO 里的 caps 是可选字段（协议 §5/§12）；PAIR_CONFIRM 会再次覆盖。
+    // 流配置协商（H.265 可用性）依赖它，必须在这里存进会话。
+    m_clientCaps = hello.caps;
+    // 新的握手阶段从零计"本会话首次解密失败"（HELLO 前到达的垃圾帧不应影响恢复判定）
+    m_decryptFailures = 0;
 
     m_eph = crypto::EcdhKey::generate();
     if (!m_eph.isValid()) {
@@ -397,7 +451,15 @@ bool ControlSession::handleHello(const QByteArray& body) {
     }
     if (known && !storedIdentity.isEmpty() &&
         !crypto::constantTimeEquals(storedIdentity, m_clientIdentityPub)) {
-        sendError(proto::ErrIdentityMismatch, QStringLiteral("设备身份公钥变化，请重新配对"));
+        // 身份漂移（TV 清数据/重装、identity 密钥轮换）：旧 device_id 的信任记录已失效。
+        // 自动 forget 而不是硬失败留在 stale 注册项上——否则 TV 每次重连都撞 0x100D，
+        // 必须让下一次握手退回"未配对 → 人工确认"才能恢复。
+        // 该自动 forget 不加拒绝冷却（区别于 UI 的手动"移除设备"）。
+        qCWarning(lcControl) << "设备身份公钥变化，自动清除旧配对 device="
+                             << m_deviceId.left(4).toHex();
+        m_server->host()->forgetPairing(m_deviceId);
+        sendError(proto::ErrIdentityMismatch,
+                  QStringLiteral("设备身份公钥变化，已清除旧配对，请重新发起配对"));
         m_phase = Phase::Closing;
         return false;
     }
@@ -547,7 +609,8 @@ bool ControlSession::handlePairConfirm(const QByteArray& body) {
     const quint64 caps = proto::tlvU64(fields, proto::Tag::Caps, 0);
     m_deviceName = name;
     m_model = model;
-    m_clientCaps = caps;
+    // caps 在 PAIR_CONFIRM 中同样是可选字段：旧端省略时保留 HELLO 声明的值
+    if (caps != 0) m_clientCaps = caps;
 
     DeviceInfo device;
     device.id = QString::fromLatin1(m_deviceId.toHex());
@@ -1086,6 +1149,42 @@ bool ControlServer::isBanned(const QString& ip) const {
     auto it = m_peers.constFind(ip);
     if (it == m_peers.constEnd()) return false;
     return it.value().banUntilMs > QDateTime::currentMSecsSinceEpoch();
+}
+
+int ControlServer::noteDecryptFailure(const QByteArray& deviceId) {
+    if (deviceId.isEmpty()) return 0;
+    return ++m_decryptFailStreak[deviceId];
+}
+
+void ControlServer::clearDecryptFailures(const QByteArray& deviceId) {
+    if (deviceId.isEmpty()) return;
+    m_decryptFailStreak.remove(deviceId);
+}
+
+void ControlServer::revokeResumeTokens(const QByteArray& deviceId) {
+    if (deviceId.isEmpty()) return;
+    int removed = 0;
+    for (auto it = m_resumeTokens.begin(); it != m_resumeTokens.end();) {
+        if (it.value().deviceId != deviceId) {
+            ++it;
+            continue;
+        }
+        const QByteArray token = it.key();
+        // 幂等缓存以 token||nonceC3 为键：token 作废时其缓存必须一起清掉
+        for (auto cit = m_resumeCache.begin(); cit != m_resumeCache.end();) {
+            if (cit.key().startsWith(token)) cit = m_resumeCache.erase(cit);
+            else ++cit;
+        }
+        it = m_resumeTokens.erase(it);
+        ++removed;
+    }
+    if (removed > 0) {
+        qCInfo(lcControl) << "已撤销 resume token" << removed << "个 device="
+                          << deviceId.left(4).toHex();
+    }
+    // forget 语义下同时清掉解密失败连续计数：否则上一轮残留的 7 次会让
+    // 重新配对后的一次误伤直接触发 8 次兜底 forget。
+    m_decryptFailStreak.remove(deviceId);
 }
 
 QVector<ControlSession*> ControlServer::sessions() const { return m_sessions; }

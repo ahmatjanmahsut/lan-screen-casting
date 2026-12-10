@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C03/C04 导航项未选中背景：透明，仅保留按下涟漪（?attr/selectableItemBackgroundBorderless 的等价实现）。
+     拆成 drawable 而非继续用 theme attr，是为了让选中/未选中能在代码里用 setBackgroundResource 切换。 -->
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="@color/bg_elevated_2">
+    <item android:id="@android:id/mask">
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/radius_block" />
+            <solid android:color="@color/bg_elevated_2" />
+        </shape>
+    </item>
+</ripple>

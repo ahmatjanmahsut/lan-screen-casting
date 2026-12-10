@@ -3,6 +3,7 @@ package com.lanscreen.tv.security
 import android.util.Log
 import com.lanscreen.tv.proto.Crypto
 import com.lanscreen.tv.proto.EcKeys
+import java.lang.ref.WeakReference
 import java.security.KeyPair
 import java.security.PrivateKey
 import java.security.PublicKey
@@ -41,6 +42,47 @@ class ServerPinStore(private val store: KeystoreAeadStore) {
         /** 进程级“本次配对不持久”标记（任一处持久化失败即置位，所有页面共享提示） */
         @Volatile
         private var processEphemeral = false
+
+        /**
+         * 进程级“当前活跃会话”注册槽（B3）：
+         * - 注册：SessionController 构造时登记自己；
+         * - 注销：close() 时反注册（仅当注册的仍是自己，避免误删后来者）；
+         * - 触发：forgetPc() 清凭据时，若存活会话还在用它建立/维持的 PSK 连接，
+         *   主动 disconnect 并清内存 resumeToken，防止旧会话用已作废的凭据继续握手/重连。
+         * 单实例播放页模型下同一时刻最多一个活跃会话；多会话（理论不可能）保留最后一个。
+         */
+        @Volatile
+        private var activeSession: WeakReference<SessionDisconnector>? = null
+
+        /** 调用方主动断开：clear=true 额外清内存 resumeToken */
+        internal fun disconnectActiveSession() {
+            val s = activeSession?.get() ?: return
+            try {
+                s.onPairingCredentialsCleared()
+            } catch (t: Throwable) {
+                Log.w(TAG, "disconnectActiveSession: 断开存活会话失败 ${t.javaClass.name}: ${t.message}", t)
+            }
+        }
+    }
+
+    /**
+     * B3：SessionController 对 forgetPc() 暴露的最小断开接口。
+     * 注意：接口声明在 ServerPinStore 类体（companion 外），限定名是
+     * ServerPinStore.SessionDisconnector（复核修复：放在 companion 内会让限定名变成
+     * ServerPinStore.Companion.SessionDisconnector，调用方写法随之错位）。
+     */
+    interface SessionDisconnector {
+        /** 清内存 resumeToken 并断开当前连接/重连计划（凭据已作废，不应继续用） */
+        fun onPairingCredentialsCleared()
+    }
+
+    internal fun registerActiveSession(s: SessionDisconnector) {
+        activeSession = WeakReference(s)
+    }
+
+    internal fun unregisterActiveSession(s: SessionDisconnector) {
+        // 只清自己注册的槽位；后来的新会话不受影响
+        if (activeSession?.get() === s) activeSession = null
     }
 
     // ---- TV 身份密钥 ----
@@ -256,7 +298,12 @@ class ServerPinStore(private val store: KeystoreAeadStore) {
         null
     }
 
-    /** 忘记所有电脑：清指纹/PSK（TV 身份密钥保留） */
+    /**
+     * 忘记所有电脑：清指纹/PSK（TV 身份密钥保留）。
+     * B3：清除时若进程内还有存活会话（SessionController），主动断开并清其内存
+     * resumeToken —— 否则该会话会用刚被清掉的 PSK/token 继续重连，"清除后不再意外
+     * 拉起旧配对/旧凭据"就无从谈起。
+     */
     fun forgetPc() {
         try {
             store.remove(K_LAST_PC_ID)
@@ -270,6 +317,9 @@ class ServerPinStore(private val store: KeystoreAeadStore) {
             Log.i(TAG, "forgetPc: 已清除全部配对记录")
         } catch (t: Throwable) {
             Log.e(TAG, "forgetPc: 清除失败 ${t.javaClass.name}: ${t.message}", t)
+        } finally {
+            // 即使持久层清理部分失败，也要断开持有这些凭据的会话（finally 保证不跳过）
+            disconnectActiveSession()
         }
     }
 }

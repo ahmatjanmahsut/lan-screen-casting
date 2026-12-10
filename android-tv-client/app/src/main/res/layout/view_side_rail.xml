@@ -59,13 +59,13 @@
             android:background="?attr/selectableItemBackground">
 
             <ImageView
-                android:id="@+id/rail_icon"
+                android:id="@+id/rail_icon_playback"
                 android:layout_width="@dimen/rail_icon_size"
                 android:layout_height="@dimen/rail_icon_size"
                 android:importantForAccessibility="no" />
 
             <TextView
-                android:id="@+id/rail_label"
+                android:id="@+id/rail_label_playback"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="@dimen/inline_gap"
@@ -87,13 +87,13 @@
             android:background="?attr/selectableItemBackground">
 
             <ImageView
-                android:id="@+id/rail_icon"
+                android:id="@+id/rail_icon_settings"
                 android:layout_width="@dimen/rail_icon_size"
                 android:layout_height="@dimen/rail_icon_size"
                 android:importantForAccessibility="no" />
 
             <TextView
-                android:id="@+id/rail_label"
+                android:id="@+id/rail_label_settings"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="@dimen/inline_gap"

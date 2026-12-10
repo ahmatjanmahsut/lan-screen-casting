@@ -12,6 +12,7 @@
 #include <QHash>
 #include <QMutex>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QVector>
 
@@ -32,6 +33,8 @@ public:
         EncoderCapacity capacity;          // 容量探测结果
         QString error;
         bool valid = false;
+        // 该 codec 是否存在硬件候选。H.265 用它决定是否允许协商 H.265（D2）。
+        bool hasHardware = false;
     };
 
     explicit EncoderManager(QObject* parent = nullptr);
@@ -47,8 +50,19 @@ public:
     // FFmpeg 硬编 → openh264（FfmpegEncoder::open 内部完成）；preferred 显式指定时
     // 相应后端优先（MediaFoundation 不再用 FFmpeg）。全部失败返回 nullptr
     // （调用方映射 0x2002/0x2007）。
+    // H.265 硬约束（默认 requireHardware=true）：只接受硬件 HEVC，不落软件 MFT；
+    // 打开失败返回 nullptr，由 SessionOrchestrator 回退 H.264。H.264 保持
+    // "硬件优先 + 软件 MFT/OpenH264 兜底"不变。
     std::unique_ptr<IEncoder> createEncoder(const EncoderConfig& config, ID3D11Device* device,
-                                            EncoderBackend preferred = EncoderBackend::Auto);
+                                            EncoderBackend preferred = EncoderBackend::Auto,
+                                            bool requireHardware = true);
+
+    // 能力查询：本机是否存在该 codec 的硬件编码器（MF 枚举 + FFmpeg 硬编名，结果缓存）。
+    bool hasHardwareEncoder(Codec codec);
+    // 硬件编码器厂商名（NVIDIA/AMD/Intel）；无硬件返回空。
+    QString hardwareEncoderVendor(Codec codec);
+    // 运行期硬编打开失败：negative cache，避免每次会话反复尝试不可用的 H.265。
+    void noteHardwareEncoderFailure(Codec codec);
 
     QString lastError() const { return m_lastError; }
 
@@ -61,6 +75,11 @@ private:
                                      int* openedSessions);
 
     QHash<QString, BackendReport> m_cache;
+    // codec(int) → 已确认存在硬件编码器（只缓存肯定结果，避免一次 MF 枚举异常永久禁用）
+    QHash<int, bool> m_hwAvailability;
+    QHash<int, QString> m_hwVendor;
+    // 运行期硬编打开失败过的 codec：不再尝试该格式，避免反复失败/静默软编
+    QSet<int> m_hwFailed;
     mutable QMutex m_mutex;
     QString m_lastError;
 };

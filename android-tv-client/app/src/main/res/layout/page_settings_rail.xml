@@ -167,6 +167,21 @@
                 </LinearLayout>
 
                 <LinearLayout
+                    android:id="@+id/row_check_update"
+                    style="@style/SettingRow"
+                    android:clickable="true"
+                    android:focusable="true">
+
+                    <TextView
+                        style="@style/SettingRowTitle"
+                        android:text="@string/settings_check_update" />
+
+                    <TextView
+                        android:id="@+id/tv_check_update_state"
+                        style="@style/SettingRowValue" />
+                </LinearLayout>
+
+                <LinearLayout
                     android:id="@+id/row_clear_pairing"
                     style="@style/SettingRow"
                     android:clickable="true"

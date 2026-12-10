@@ -45,6 +45,13 @@
     <dimen name="pill_padding_v">6dp</dimen>
     <dimen name="pill_h">28dp</dimen>
     <dimen name="rail_width">200dp</dimen>
+    <!-- C04 侧栏行兜底（view_side_rail.xml 为 TV/rail 共用布局）：
+         rail_row_h / rail_indent 原只在 values-w600dp / values-w840dp 定义，values/ 无兜底。
+         在窄于 600dp 的屏上（例如 TV 被 wm size 强制成 360dp）资源解析会抛
+         "Can't convert value to dimension"，SideRail inflate 失败导致启动崩溃。
+         Compact 形态不使用侧栏，这里只是保证资源可解析。 -->
+    <dimen name="rail_row_h">48dp</dimen>
+    <dimen name="rail_indent">16dp</dimen>
     <dimen name="tab_h">56dp</dimen>
 
     <!-- C06 设备行（§6.6） -->
@@ -54,6 +61,9 @@
     <dimen name="loader_size">20dp</dimen>
     <dimen name="tab_icon_size">24dp</dimen>
     <dimen name="rail_icon_size">24dp</dimen>
+    <!-- C04 侧栏选中竖条（§6.4）：3×20，与 Windows NavButton 选中语言一致 -->
+    <dimen name="rail_accent_w">3dp</dimen>
+    <dimen name="rail_accent_h">20dp</dimen>
     <dimen name="dot_size">8dp</dimen>
     <dimen name="stroke_2">2dp</dimen>
 
@@ -129,4 +139,18 @@
     <dimen name="tv_page_title_margin_bottom">8dp</dimen>
     <dimen name="tv_stats_top">32dp</dimen>
     <dimen name="tv_header_after">8dp</dimen>
+
+    <!-- TV 字号兜底（§5.3 要求"values/ 持有全部 tv_* 兜底值"）：
+         这 9 个键原只在 values-television 定义。TV 布局（*_tv.xml）在非 television UI mode
+         下被加载时（例如用 wm size 把 TV 屏强制成小尺寸）会解析失败并崩溃，
+         与 rail_row_h 缺兜底是同一类问题。取值与 values-television 一致。 -->
+    <dimen name="tv_font_page_title">40sp</dimen>
+    <dimen name="tv_font_section">28sp</dimen>
+    <dimen name="tv_font_body">20sp</dimen>
+    <dimen name="tv_font_caption">16sp</dimen>
+    <dimen name="tv_font_button">20sp</dimen>
+    <dimen name="tv_font_pill">16sp</dimen>
+    <dimen name="tv_font_stat">16sp</dimen>
+    <dimen name="tv_font_code">64sp</dimen>
+    <dimen name="tv_font_fingerprint">16sp</dimen>
 </resources>

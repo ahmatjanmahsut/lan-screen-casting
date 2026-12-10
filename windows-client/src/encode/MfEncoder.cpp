@@ -429,7 +429,7 @@ bool MfEncoder::open(const EncoderConfig& config, ID3D11Device* device) {
     std::vector<ActivateCandidate> hardware;
     std::vector<ActivateCandidate> software;
     collectActivateCandidates(wanted, true, &hardware);
-    collectActivateCandidates(wanted, false, &software);
+    if (!m_requireHardware) collectActivateCandidates(wanted, false, &software);
 
     // 顺序：匹配厂商的硬件 → 其他硬件 → 软件；逐个尝试激活并配置，
     // 失败的候选（例如本机 AMD AMF MFT 在无桌面会话下返回 E_INVALIDARG）自动跳过。
@@ -442,11 +442,18 @@ bool MfEncoder::open(const EncoderConfig& config, ID3D11Device* device) {
     for (auto& c : hardware) {
         if (c.activate) ordered.push_back(std::move(c));
     }
-    for (auto& c : software) {
-        if (c.activate) ordered.push_back(std::move(c));
+    // H.265 硬约束：不把软件 MFT（"HEVC Video Encoder MFT"）放进候选，
+    // 否则没有硬件 HEVC 的机器会静默软编 HEVC（CPU 占用/延迟都不可接受）。
+    if (!m_requireHardware) {
+        for (auto& c : software) {
+            if (c.activate) ordered.push_back(std::move(c));
+        }
     }
     if (ordered.empty()) {
-        m_error = QStringLiteral("本机没有可用的 %1 编码器").arg(toString(wanted));
+        m_error = m_requireHardware
+                      ? QStringLiteral("本机没有可用的硬件 %1 编码器（硬约束不降级软件编码）")
+                            .arg(toString(wanted))
+                      : QStringLiteral("本机没有可用的 %1 编码器").arg(toString(wanted));
         return false;
     }
     qCInfo(lcMf) << "编码器候选" << ordered.size() << "个:"

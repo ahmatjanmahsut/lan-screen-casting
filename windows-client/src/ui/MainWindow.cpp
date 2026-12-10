@@ -15,6 +15,8 @@
 #include "net/ControlServer.h"
 #include "net/DiscoveryResponder.h"
 #include "protocol/Protocol.h"
+#include "update/UpdateChecker.h"
+#include "update/UpdateDownloader.h"
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -42,6 +44,7 @@
 #include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QStringList>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -291,6 +294,29 @@ MainWindow::MainWindow(SessionOrchestrator* orchestrator, DeviceRegistry* regist
                 });
         connect(m_orchestrator, &SessionOrchestrator::sourceStateChanged, this,
                 [this](const QString&, SourceState, const QString&) { refreshTargets(); });
+        connect(m_orchestrator, &SessionOrchestrator::displayModeChanged, this,
+                [this](const QString& deviceId, bool extend, bool ok, const QString& detail) {
+                    Q_UNUSED(deviceId);
+                    m_switchingMode = false;
+                    updateDeviceActions();
+                    refreshDisplayMode();
+                    if (ok) {
+                        m_modeHint->setText(
+                            extend ? QStringLiteral("已切换到扩展模式：副屏现在是第二显示器，"
+                                                    "可把窗口拖到副屏。")
+                                   : QStringLiteral("已切换到复制模式：主屏画面正在镜像到副屏。"));
+                        setStatusText(extend ? QStringLiteral("已切换到扩展模式")
+                                             : QStringLiteral("已切换到复制模式"));
+                    } else {
+                        m_modeHint->setText(
+                            QStringLiteral("切换失败：%1，已保持原模式。").arg(detail));
+                        MessageDialog::present(
+                            this, QStringLiteral("显示模式切换失败"),
+                            QStringLiteral("%1\n\n已保持原显示模式，电视端串流不受影响。")
+                                .arg(detail),
+                            Token::Warn);
+                    }
+                });
         if (m_orchestrator->capture()) {
             connect(m_orchestrator->capture(), &CaptureEngine::backendChanged, this,
                     [this](const QString&, const QString&) { updateCaptureBackend(); });
@@ -380,7 +406,7 @@ QWidget* MainWindow::buildPage(const QString& title, const QString& subtitle, QW
     auto* titles = new QVBoxLayout();
     titles->setContentsMargins(0, 0, 0, 0);
     titles->setSpacing(Theme::space(2));
-    titles->addWidget(makeLabel(title, QStringLiteral("PageTitle"), TypeToken::PageTitle, 700));
+    titles->addWidget(makeLabel(title, QStringLiteral("PageTitle"), TypeToken::PageTitle, 600));
     titles->addWidget(makeLabel(subtitle, QStringLiteral("PageSubtitle"), TypeToken::Caption));
     headerLayout->addLayout(titles, 1);
     if (actions) headerLayout->addWidget(actions, 0, Qt::AlignVCenter);
@@ -437,6 +463,29 @@ QWidget* MainWindow::buildDevicesPage() {
     actions->addStretch(1);
     actions->addWidget(m_forgetBtn);
     layout->addLayout(actions);
+
+    // 显示模式行（C09 分段控件）：选中已匹配设备后可选择「复制」或「扩展」。
+    // 复制 = 主屏画面完整同步镜像到副屏；扩展 = 副屏作为第二显示器，
+    // 有独立显示区域，可拖放窗口。
+    auto* modeRow = new QWidget(body);
+    auto* modeLayout = new QHBoxLayout(modeRow);
+    modeLayout->setContentsMargins(0, 0, 0, 0);
+    modeLayout->setSpacing(Theme::Metrics::InlineGap);
+    auto* modeTitle = makeLabel(QStringLiteral("显示模式"), QStringLiteral("SectionTitle"),
+                                TypeToken::Body, 600, modeRow);
+    modeLayout->addWidget(modeTitle);
+    modeLayout->addStretch(1);
+    m_modeSeg = new SegmentedControl({QStringLiteral("复制"), QStringLiteral("扩展")}, modeRow);
+    modeLayout->addWidget(m_modeSeg);
+    layout->addWidget(modeRow);
+
+    m_modeHint = makeLabel(QStringLiteral("选中设备后选择：复制将主屏画面镜像到副屏；"
+                                         "扩展把副屏作为第二显示器（需虚拟显示驱动）。"),
+                           QStringLiteral("Muted"), TypeToken::Caption, 400, body);
+    m_modeHint->setWordWrap(true);
+    layout->addWidget(m_modeHint);
+
+    m_modeSeg->onChanged = [this](int index) { applyDisplayMode(index); };
 
     connect(m_deviceList, &QListWidget::itemSelectionChanged, this,
             &MainWindow::updateDeviceActions);
@@ -787,13 +836,30 @@ QWidget* MainWindow::buildSettingsPage() {
 #ifdef LSC_APP_VERSION
     const QString appVersion = QStringLiteral(LSC_APP_VERSION);
 #else
-    const QString appVersion = QStringLiteral("1.1.0");
+    const QString appVersion = QStringLiteral("1.2.0");
 #endif
     auto* versionValue =
         makeLabel(appVersion, QStringLiteral("Value"), TypeToken::Body, 600);
     auto* versionRow =
         new SettingRow(QStringLiteral("版本"), QStringLiteral("Windows 客户端版本。"),
                        versionValue);
+
+    // 在线更新：状态文字 + 手动检查（启动时另有一次静默检查，见 AppShell）
+    auto* updateWidget = new QWidget;
+    auto* updateLayout = new QHBoxLayout(updateWidget);
+    updateLayout->setContentsMargins(0, 0, 0, 0);
+    updateLayout->setSpacing(Theme::Metrics::InlineGap);
+    m_updateStatus = makeLabel(QStringLiteral("未检查"), QStringLiteral("Caption"),
+                               TypeToken::Caption, 400, updateWidget);
+    m_updateStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_updateBtn = makeButton(QStringLiteral("检查更新"), "Text", updateWidget);
+    m_updateBtn->setMinimumHeight(Theme::Metrics::TextButtonHeight);
+    updateLayout->addWidget(m_updateStatus);
+    updateLayout->addWidget(m_updateBtn);
+    connect(m_updateBtn, &QPushButton::clicked, this, [this]() { checkForUpdates(false); });
+    auto* updateRow = new SettingRow(
+        QStringLiteral("检查更新"), QStringLiteral("从 GitHub Releases 获取最新 Windows 安装包。"),
+        updateWidget);
     auto* protocolValue =
         makeLabel(QStringLiteral("v1"), QStringLiteral("Value"), TypeToken::Body, 600);
     auto* protocolRow =
@@ -831,7 +897,8 @@ QWidget* MainWindow::buildSettingsPage() {
     layout->addWidget(buildSettingsGroup(
         QStringLiteral("配对"), {pairedRow, manageRow, clearRow}, content));
     layout->addWidget(buildSettingsGroup(
-        QStringLiteral("关于"), {versionRow, protocolRow, fingerprintRow, licenseRow}, content));
+        QStringLiteral("关于"), {versionRow, updateRow, protocolRow, fingerprintRow, licenseRow},
+        content));
     layout->addStretch(1);
 
     return buildPage(QStringLiteral("设置"), QStringLiteral("偏好、网络与配对管理"),
@@ -845,6 +912,7 @@ void MainWindow::refreshAll() {
     refreshDiagnostics();
     refreshSettingsState();
     refreshQualityFromSelection();
+    refreshDisplayMode();
     updateCaptureBackend();
 }
 
@@ -1039,6 +1107,76 @@ void MainWindow::updateDeviceActions() {
     if (m_blockBtn) m_blockBtn->setEnabled(hasSelection);
     if (m_autoAllowBtn) m_autoAllowBtn->setEnabled(hasSelection);
     if (m_forgetBtn) m_forgetBtn->setEnabled(hasSelection);
+    refreshDisplayMode();
+}
+
+void MainWindow::refreshDisplayMode() {
+    if (!m_modeSeg || !m_modeHint) return;
+    const QString id = selectedDeviceId();
+    if (id.isEmpty() || !m_orchestrator) {
+        m_modeSeg->setEnabled(false);
+        m_modeHint->setText(QStringLiteral("选中设备后选择：复制将主屏画面镜像到副屏；"
+                                           "扩展把副屏作为第二显示器（需虚拟显示驱动）。"));
+        return;
+    }
+    if (m_switchingMode) return;  // 切换进行中：保持进度文案与禁用状态
+    const bool extend = m_orchestrator->displayMode(id) ==
+                        SessionOrchestrator::DisplayMode::Extend;
+    m_modeSeg->setEnabled(true);
+    m_modeSeg->setCurrent(extend ? 1 : 0);
+    const bool streaming = m_orchestrator->isDeviceStreaming(id);
+    const QString modeText = extend ? QStringLiteral("扩展") : QStringLiteral("复制");
+    m_modeHint->setText(streaming
+                            ? QStringLiteral("当前模式：%1（正在串流，点击另一项即时切换，"
+                                             "画面会短暂中断后恢复）。")
+                                  .arg(modeText)
+                            : QStringLiteral("当前模式：%1（下次串流时生效；正在串流时点击"
+                                             "另一项可即时切换）。").arg(modeText));
+}
+
+void MainWindow::applyDisplayMode(int index) {
+    if (!m_orchestrator || m_switchingMode) return;
+    const QString id = selectedDeviceId();
+    if (id.isEmpty()) {
+        setStatusText(QStringLiteral("请先选择一个已匹配的设备"));
+        refreshDisplayMode();
+        return;
+    }
+    const auto mode = index == 1 ? SessionOrchestrator::DisplayMode::Extend
+                                 : SessionOrchestrator::DisplayMode::Mirror;
+    if (m_orchestrator->displayMode(id) == mode) return;  // 同模式点击：无操作
+
+    // 设备未串流：只记偏好，立即生效于下次串流
+    if (!m_orchestrator->isDeviceStreaming(id)) {
+        m_orchestrator->setDeviceMode(id, mode);
+        refreshDisplayMode();
+        setStatusText(index == 1 ? QStringLiteral("已设为扩展模式（下次串流时生效）")
+                                 : QStringLiteral("已设为复制模式（下次串流时生效）"));
+        return;
+    }
+
+    // 正在串流：即时切换。切换期间禁用选择器与按钮，避免重复触发
+    m_switchingMode = true;
+    m_modeSeg->setEnabled(false);
+    if (m_trustBtn) m_trustBtn->setEnabled(false);
+    if (m_blockBtn) m_blockBtn->setEnabled(false);
+    if (m_autoAllowBtn) m_autoAllowBtn->setEnabled(false);
+    if (m_forgetBtn) m_forgetBtn->setEnabled(false);
+    m_modeHint->setText(QStringLiteral("正在切换显示模式…（画面会短暂中断，稍候自动恢复）"));
+    setStatusText(QStringLiteral("正在切换显示模式…"));
+    QString error;
+    const bool ok = m_orchestrator->applyDisplayMode(id, mode, &error);
+    if (ok) {
+        // 成功提示与按钮恢复已由 displayModeChanged 处理器完成，不再刷新覆盖
+        return;
+    }
+    // 失败：恢复按钮、保持切换前的模式高亮，并给出失败文案
+    m_modeHint->setText(QStringLiteral("切换失败：%1，已保持原模式。").arg(error));
+    MessageDialog::present(this, QStringLiteral("显示模式切换失败"),
+                           QStringLiteral("%1\n\n已保持原显示模式，电视端串流不受影响。")
+                               .arg(error),
+                           Token::Warn);
+    refreshDisplayMode();
 }
 
 // ---------------------------------------------------------------- 动作
@@ -1226,6 +1364,130 @@ QString MainWindow::selectedTargetId() const {
         return item->data(RoleId).toString();
     }
     return QString();
+}
+
+// ---------------------------------------------------------------- 在线更新
+// 流程：检查 → 发现新版本时确认 → 下载到临时目录 → 确认后启动安装包并退出。
+// 启动时的自动检查（AppShell 里 QTimer::singleShot）走 silent 分支：失败不弹窗。
+void MainWindow::setUpdateStatus(const QString& text) {
+    if (m_updateStatus) m_updateStatus->setText(text);
+}
+
+void MainWindow::autoCheckForUpdates() { checkForUpdates(true); }
+
+void MainWindow::checkForUpdates(bool silent) {
+    if (m_updateBusy) return;
+    m_updateBusy = true;
+    m_updateSilent = silent;
+    if (m_updateBtn) m_updateBtn->setEnabled(false);
+    setUpdateStatus(QStringLiteral("正在检查…"));
+    if (!m_updateChecker) {
+        m_updateChecker = new UpdateChecker(this);
+        connect(m_updateChecker, &UpdateChecker::finished, this,
+                [this](const UpdateRelease& release) { onUpdateChecked(release); });
+    }
+    m_updateChecker->check();
+}
+
+void MainWindow::onUpdateChecked(const UpdateRelease& release) {
+    m_updateBusy = false;
+    if (m_updateBtn) m_updateBtn->setEnabled(true);
+    const QString current = UpdateChecker::currentVersion();
+
+    if (!release.found) {
+        const QString reason = release.error.isEmpty() ? QStringLiteral("暂无可用安装包")
+                                                       : release.error;
+        // 没有 Release 时（GitHub 404）error 为空：只显示状态，不算失败。
+        setUpdateStatus(release.error.isEmpty() ? QStringLiteral("暂无更新")
+                                                : QStringLiteral("检查失败"));
+        appendLog(QStringLiteral("更新检查：%1").arg(reason));
+        if (!m_updateSilent && !release.error.isEmpty()) {
+            MessageDialog::present(this, QStringLiteral("检查更新失败"), reason, Token::Warn);
+        }
+        return;
+    }
+
+    if (UpdateChecker::compareVersions(release.version, current) <= 0) {
+        setUpdateStatus(QStringLiteral("已是最新"));
+        if (!m_updateSilent) {
+            MessageDialog::present(this, QStringLiteral("已是最新版本"),
+                                   QStringLiteral("当前版本 %1 已是最新。").arg(current));
+        }
+        return;
+    }
+
+    setUpdateStatus(QStringLiteral("发现 %1").arg(release.version));
+    appendLog(QStringLiteral("发现新版本 %1（当前 %2）").arg(release.version, current));
+
+    // 启动时窗口可能在托盘（--tray/开机自启）：只更新设置页状态，不弹模态框打断用户。
+    if (m_updateSilent && !isVisible()) return;
+
+    const bool accepted = QuestionDialog::ask(
+        this, QStringLiteral("发现新版本"),
+        QStringLiteral("发现新版本 %1（当前 %2），是否下载并安装？")
+            .arg(release.version, current),
+        QStringLiteral("下载并安装"));
+    if (accepted) beginUpdateDownload(release);
+}
+
+void MainWindow::beginUpdateDownload(const UpdateRelease& release) {
+    if (!m_updateDownloader) {
+        m_updateDownloader = new UpdateDownloader(this);
+        connect(m_updateDownloader, &UpdateDownloader::downloadProgress, this,
+                [this](qint64 received, qint64 total) {
+                    if (total > 0) {
+                        setUpdateStatus(QStringLiteral("下载中 %1%")
+                                            .arg(static_cast<int>(received * 100 / total)));
+                    } else {
+                        setUpdateStatus(QStringLiteral("下载中 %1 MB")
+                                            .arg(received / (1024.0 * 1024.0), 0, 'f', 1));
+                    }
+                });
+        connect(m_updateDownloader, &UpdateDownloader::finished, this,
+                [this](const QString& path) { onUpdateDownloaded(path); });
+        connect(m_updateDownloader, &UpdateDownloader::failed, this,
+                [this](const QString& reason) {
+                    m_updateBusy = false;
+                    if (m_updateBtn) m_updateBtn->setEnabled(true);
+                    setUpdateStatus(QStringLiteral("下载失败"));
+                    appendLog(QStringLiteral("更新下载失败：%1").arg(reason));
+                    MessageDialog::present(this, QStringLiteral("下载失败"), reason, Token::Error);
+                });
+    }
+    m_updateBusy = true;
+    if (m_updateBtn) m_updateBtn->setEnabled(false);
+    setUpdateStatus(QStringLiteral("准备下载…"));
+    appendLog(QStringLiteral("开始下载更新 %1").arg(release.version));
+    m_updateDownloader->start(QUrl(release.downloadUrl), release.assetSize);
+}
+
+void MainWindow::onUpdateDownloaded(const QString& path) {
+    m_updateBusy = false;
+    if (m_updateBtn) m_updateBtn->setEnabled(true);
+    setUpdateStatus(QStringLiteral("下载完成"));
+    appendLog(QStringLiteral("更新安装包已下载：%1").arg(path));
+
+    const bool install =
+        QuestionDialog::ask(this, QStringLiteral("下载完成"),
+                            QStringLiteral("安装包已下载到\n%1\n\n立即安装（应用将退出）？")
+                                .arg(path),
+                            QStringLiteral("立即安装"));
+    if (!install) {
+        setUpdateStatus(QStringLiteral("已下载，未安装"));
+        return;
+    }
+
+    // 安装程序带 requireAdministrator 清单：只有 ShellExecute（QDesktopServices）能弹 UAC；
+    // CreateProcess（QProcess::startDetached）在非提权进程里会以 ERROR_ELEVATION_REQUIRED 失败。
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
+        setUpdateStatus(QStringLiteral("无法启动安装程序"));
+        MessageDialog::present(this, QStringLiteral("无法启动安装程序"),
+                               QStringLiteral("请手动运行：%1").arg(path), Token::Warn);
+        return;
+    }
+    setUpdateStatus(QStringLiteral("安装程序已启动，正在退出…"));
+    // 留一点时间让 ShellExecute 交棒，再正常退出（AppShell 析构会停采集/网络、落盘设置）。
+    QTimer::singleShot(500, qApp, &QCoreApplication::quit);
 }
 
 }  // namespace lsc

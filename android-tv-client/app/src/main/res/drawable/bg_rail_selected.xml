@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- C04 侧边栏选中背景（§6.4）：
+     选中 = bg_elevated_2 圆角块 + 左侧 3dp accent 竖条，与 Windows 端 NavButton 选中语言一致
+     （MainWindow.cpp NavButton::paintEvent：BgElevated2 圆角底 + 左侧 3×20 Accent 竖条）。
+     此前侧栏选中仅改图标/文字颜色，无背景指示 —— 平板/TV 上读不出"当前页"。
+     竖条高 rail_accent_h、宽 rail_accent_w，均走尺寸桶（TV 用 tv_ 键）。 -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/radius_block" />
+            <solid android:color="@color/bg_elevated_2" />
+        </shape>
+    </item>
+    <!-- 左侧 accent 竖条：gravity=left|center_vertical，宽 3dp -->
+    <item
+        android:gravity="left|center_vertical"
+        android:width="@dimen/rail_accent_w"
+        android:height="@dimen/rail_accent_h">
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/rail_accent_w" />
+            <solid android:color="@color/accent" />
+        </shape>
+    </item>
+</layer-list>

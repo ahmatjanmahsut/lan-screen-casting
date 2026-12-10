@@ -64,6 +64,12 @@ bool DeviceRegistry::load(const QString& path, QString* error) {
         r.autoAllow = o.value(QStringLiteral("auto_allow")).toBool(false);
         r.caps = quint64(o.value(QStringLiteral("caps")).toDouble());
         r.lastTargetId = o.value(QStringLiteral("last_target")).toString();
+        if (o.contains(QStringLiteral("extend_mode"))) {
+            const QString v = o.value(QStringLiteral("extend_mode")).toString();
+            if (v == QLatin1String("extend")) r.extendMode = true;
+            else if (v == QLatin1String("mirror")) r.extendMode = false;
+            // 其它取值视为未设置（数据损坏时不崩，走默认）
+        }
         if (!r.id.isEmpty()) m_devices.append(r);
     }
     sortDevices();
@@ -84,6 +90,10 @@ bool DeviceRegistry::save(QString* error) const {
         o.insert(QStringLiteral("auto_allow"), r.autoAllow);
         o.insert(QStringLiteral("caps"), double(r.caps));
         o.insert(QStringLiteral("last_target"), r.lastTargetId);
+        o.insert(QStringLiteral("extend_mode"),
+                 r.extendMode.has_value() ? (*r.extendMode ? QStringLiteral("extend")
+                                                           : QStringLiteral("mirror"))
+                                          : QStringLiteral("auto"));
         arr.append(o);
     }
     if (!m_path.isEmpty()) {
@@ -171,6 +181,15 @@ bool DeviceRegistry::setAlias(const QString& id, const QString& alias) {
     DeviceRecord* r = findMutable(id);
     if (!r) return false;
     r->name = alias;
+    save(nullptr);
+    emit changed();
+    return true;
+}
+
+bool DeviceRegistry::setExtendMode(const QString& id, std::optional<bool> extendMode) {
+    DeviceRecord* r = findMutable(id);
+    if (!r) return false;
+    r->extendMode = extendMode;
     save(nullptr);
     emit changed();
     return true;

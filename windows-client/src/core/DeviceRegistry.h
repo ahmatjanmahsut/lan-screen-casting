@@ -13,6 +13,8 @@
 #include <QString>
 #include <QVector>
 
+#include <optional>
+
 namespace lsc {
 
 enum class DeviceState : quint8 { Unknown, PendingApproval, Trusted, Blocked };
@@ -28,6 +30,9 @@ struct DeviceRecord {
     bool autoAllow = false;
     quint64 caps = 0;
     QString lastTargetId;
+    // 显示模式偏好：std::nullopt = 未设置（沿用默认「复制」）；
+    // true = 扩展（OS 级虚拟第二屏），false = 复制（镜像主屏）。
+    std::optional<bool> extendMode;
 
     bool trusted() const { return state == DeviceState::Trusted; }
     bool blocked() const { return state == DeviceState::Blocked; }
@@ -54,6 +59,7 @@ public:
     bool setBlocked(const QString& id, bool blocked);
     bool setAutoAllow(const QString& id, bool autoAllow);
     bool setAlias(const QString& id, const QString& alias);
+    bool setExtendMode(const QString& id, std::optional<bool> extendMode);
     bool forget(const QString& id);
     void touch(const QString& id, const QString& ip = {});
 

@@ -13,6 +13,10 @@
     <dimen name="tv_button_h">64dp</dimen>
     <dimen name="tv_rail_width">176dp</dimen>
     <dimen name="tv_rail_row">72dp</dimen>
+    <!-- C04 侧栏选中竖条 TV 覆盖（通用键名：view_side_rail.xml 为 TV/rail 共用布局，
+         非 *_tv 变体，故不适用 tv_ 前缀；G13b 只禁尺寸桶 w600dp/w840dp 出现 tv_* 键）。 -->
+    <dimen name="rail_accent_w">4dp</dimen>
+    <dimen name="rail_accent_h">28dp</dimen>
     <dimen name="tv_pill_padding_h">16dp</dimen>
     <dimen name="tv_pill_padding_v">8dp</dimen>
     <dimen name="tv_pill_h">36dp</dimen>

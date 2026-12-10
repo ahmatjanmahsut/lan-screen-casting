@@ -51,13 +51,13 @@
             android:background="?attr/selectableItemBackgroundBorderless">
 
             <ImageView
-                android:id="@+id/tab_icon"
+                android:id="@+id/tab_icon_playback"
                 android:layout_width="@dimen/tab_icon_size"
                 android:layout_height="@dimen/tab_icon_size"
                 android:importantForAccessibility="no" />
 
             <TextView
-                android:id="@+id/tab_label"
+                android:id="@+id/tab_label_playback"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:textSize="@dimen/font_tab"
@@ -77,13 +77,13 @@
             android:background="?attr/selectableItemBackgroundBorderless">
 
             <ImageView
-                android:id="@+id/tab_icon"
+                android:id="@+id/tab_icon_settings"
                 android:layout_width="@dimen/tab_icon_size"
                 android:layout_height="@dimen/tab_icon_size"
                 android:importantForAccessibility="no" />
 
             <TextView
-                android:id="@+id/tab_label"
+                android:id="@+id/tab_label_settings"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:textSize="@dimen/font_tab"

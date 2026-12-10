@@ -1,12 +1,20 @@
 ; LanScreen Windows 客户端 NSIS 安装脚本
 ; 输入：windows-client\build\Release\lanscreen.exe（构建产物）+ Qt 运行库（windeployqt 产物）
-; 输出：installer\LanScreen-Setup-1.1.0.exe
+; 输出：installer\LanScreen-Setup-1.2.0.exe
 
 !define APPNAME "LanScreen Windows Client"
 !define COMPANYNAME "LanScreen"
-!define APPVERSION "1.1.0"
+!define APPVERSION "1.2.0"
 !define APPGUID "{{8F2A9E4D-6C31-4B7A-9D58-1A2B3C4D5E6F}}"
 !define EXENAME "lanscreen.exe"
+
+; 驱动 payload 开关：makensis /DDRIVER_PAYLOAD=0 lanscreen.nsi
+;   0 = 不打包虚拟显示器驱动（CI runner 没有 WDK/devcon.exe 时使用），
+;       VirtualDisplay section 与描述项整体跳过，安装包只装核心程序；
+;   1 = 默认，打包 payload\driver（由 scripts\prepare-driver-payload.ps1 生成）。
+!ifndef DRIVER_PAYLOAD
+  !define DRIVER_PAYLOAD 1
+!endif
 
 Name "${APPNAME} ${APPVERSION}"
 OutFile "LanScreen-Setup-${APPVERSION}.exe"
@@ -65,7 +73,11 @@ SectionEnd
 ; 驱动为 VirtualDrivers/Virtual-Display-Driver（MIT），由 SignPath Foundation 签名；
 ; 它不是微软 attestation 签名，安装前必须先把证书链导入 受信任的根/中间/发布者，
 ; 否则 PnP 会报 0x800b0109（根不受信）/ 0xe0000242（发布者不受信）。
+;
+; CI runner 没有 WDK（devcon.exe 取自 WDK Tools），因此用 /DDRIVER_PAYLOAD=0
+; 整段跳过，安装包退化为“仅核心程序”。
 ; ---------------------------------------------------------------------------
+!if ${DRIVER_PAYLOAD}
 Section "VirtualDisplay" SEC_VDD
   SetOutPath "$INSTDIR\driver"
   File /r "payload\driver\*.*"
@@ -99,6 +111,7 @@ SectionEnd
 
 LangString DESC_VDD ${LANG_SIMPCHINESE} "安装虚拟显示器驱动（扩展屏 / 复制屏）"
 LangString DESC_VDD ${LANG_ENGLISH} "Install virtual display driver (extend / clone)"
+!endif
 
 LangString DESC_CORE ${LANG_SIMPCHINESE} "LanScreen 核心程序与运行库"
 LangString DESC_CORE ${LANG_ENGLISH} "LanScreen core program and runtime libraries"
@@ -107,7 +120,9 @@ LangString DESC_DESKTOP ${LANG_ENGLISH} "Create desktop shortcut"
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} "$(DESC_CORE)"
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} "$(DESC_DESKTOP)"
+!if ${DRIVER_PAYLOAD}
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_VDD} "$(DESC_VDD)"
+!endif
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ; ---------------------------------------------------------------------------

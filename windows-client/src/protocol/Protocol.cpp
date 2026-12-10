@@ -307,6 +307,8 @@ QByteArray encodeHello(const HelloInfo& h) {
     t.addBytes(Tag::Nonce, h.nonce);
     t.addU16(Tag::MediaPort, h.mediaPort);
     t.addBytes(Tag::IdentityPub, h.identityPub);
+    // caps 在 HELLO 中是可选字段（协议 §5 / §12）：0 时不写，保持与旧端一致的字节布局
+    if (h.caps != 0) t.addU64(Tag::Caps, h.caps);
     return t.take();
 }
 
@@ -320,6 +322,7 @@ bool decodeHello(const QByteArray& body, HelloInfo* out) {
     out->nonce = tlvBytes(f, Tag::Nonce);
     out->mediaPort = tlvU16(f, Tag::MediaPort, kVideoPort);
     out->identityPub = tlvBytes(f, Tag::IdentityPub);
+    out->caps = tlvU64(f, Tag::Caps, 0);
     // 必选字段校验
     if (out->deviceId.size() != 16 || out->ephPub.size() != 65 || out->nonce.size() != 16 ||
         out->identityPub.size() != 65) {
