@@ -74,6 +74,9 @@ public:
     virtual bool setBitrate(quint32 kbps) = 0;
     virtual void requestKeyframe() = 0;
 
+    /** 最近一次提取的参数集（Annex-B：H.265 VPS/SPS/PPS、H.264 SPS/PPS）；无则空。KEYFRAME_REQ 重发 CONFIG 用 */
+    virtual QByteArray configData() const { return {}; }
+
     virtual EncoderInfo info() const = 0;
     virtual QString lastError() const = 0;
     virtual EncoderCapacity capacity() const = 0;

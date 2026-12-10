@@ -428,6 +428,9 @@ class VideoDecoder(private val surface: Surface) {
     fun lastDecodeMsMax(): Int = decodeMsMax.get()
     fun frameCount(): Long = frameCount.get()
 
+    /** 解码器是否已成功 configure（黑屏排查：区分"没配置"与"配置了没出帧"） */
+    fun isConfigured(): Boolean = running.get()
+
     @Synchronized
     private fun releaseCodecLocked() {
         try { codec?.stop() } catch (_: Exception) {}

@@ -57,6 +57,18 @@ void StreamSender::onNack(quint32 frameId, const QByteArray& bitmap) {
     m_waitCondition.wakeOne();
 }
 
+void StreamSender::resendConfig(const QByteArray& configData) {
+    if (configData.isEmpty()) return;
+    EncodedPacket p;
+    p.data = configData;
+    p.config = configData;
+    p.configPacket = true;
+    p.keyframe = true;
+    p.ptsUs = 0;
+    p.frameId = 0;
+    enqueue(p);   // fragmentAndSeal 对 configPacket 自带连发 3 次 + 优先队列
+}
+
 void StreamSender::updateBitrate(quint32 kbps) {
     QMutexLocker lock(&m_mutex);
     m_bitrateKbps = std::max<quint32>(100, kbps);

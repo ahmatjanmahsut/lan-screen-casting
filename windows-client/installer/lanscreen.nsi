@@ -4,7 +4,7 @@
 
 !define APPNAME "LanScreen Windows Client"
 !define COMPANYNAME "LanScreen"
-!define APPVERSION "1.3.1"
+!define APPVERSION "1.3.2"
 !define APPGUID "{{8F2A9E4D-6C31-4B7A-9D58-1A2B3C4D5E6F}}"
 !define EXENAME "lanscreen.exe"
 

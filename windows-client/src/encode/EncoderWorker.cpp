@@ -88,6 +88,11 @@ QString EncoderWorker::lastError() const {
     return m_error;
 }
 
+QByteArray EncoderWorker::configData() const {
+    QMutexLocker lock(&m_mutex);
+    return m_encoder ? m_encoder->configData() : QByteArray();
+}
+
 quint64 EncoderWorker::droppedFrames() const {
     QMutexLocker lock(&m_mutex);
     return m_dropped;

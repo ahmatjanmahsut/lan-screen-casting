@@ -41,6 +41,7 @@ public:
     bool submit(const CapturedFrame& frame, bool forceKeyframe) override;
     bool setBitrate(quint32 kbps) override;
     void requestKeyframe() override;
+    QByteArray configData() const override { return m_configData; }
     void pump() override;
 
     EncoderInfo info() const override { return m_info; }

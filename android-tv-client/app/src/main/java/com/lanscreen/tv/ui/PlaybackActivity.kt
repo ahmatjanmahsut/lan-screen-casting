@@ -277,6 +277,25 @@ class PlaybackActivity : AppCompatActivity() {
             // 解码链路（否则上一会话遗留的 AVC 解码器仍会被灌入 HEVC NAL，触发异常/重建风暴）。
             // lastVideoCodec 只由配置帧（权威来源）更新，见 onVideoConfig。
             if (lastVideoCodec == Codec.H265 && !supportsHevc) return
+            // 黑屏根治（无 CONFIG 帧）：会话首个 CONFIG 若在 UDP 风暴中丢失且 PC 不再重发
+            // （硬件编码器后续 IDR 不带带内参数集），解码器将永远无人配置 → 所有帧被丢弃。
+            // 兜底：首个组装成功的关键帧到达时仍无 csd，就用"无 csd"配置解码器，靠
+            // 带内 VPS/SPS/PPS 解码（MediaCodec 标准行为）；后续 CONFIG 到达时照常重配。
+            // codec 来源优先级：配置包 payloadType（onVideoConfig 里写入 lastVideoCodec）
+            // → 控制通道协商结果 → 设置项；全 AUTO 时用默认预设的 codec。
+            if (keyframe && lastCsd == null) {
+                val cfg = effectiveConfigForBootstrap()
+                com.lanscreen.tv.diagnostics.AppLog.event("decoder",
+                    "关键帧到达但无 CONFIG → 无 csd 配置解码器 codec=${cfg.codec}（带内参数集解码兜底）")
+                decodeExecutor.execute {
+                    val d = decoder ?: return@execute
+                    if (!d.isConfigured() &&
+                        d.configure(cfg.codec, cfg.width, cfg.height, null, cfg.fps)) {
+                        lastCsd = ByteArray(0)   // 标记已兜底配置（空 csd），避免每帧重复
+                        drainJitter()
+                    }
+                }
+            }
             // UDP 接收线程不做解码/阻塞；交给单线程执行器（submit 本身只入队，不阻塞）
             decodeExecutor.execute {
                 jitter.push(JitterBuffer.VideoFrame(frameId, data, keyframe, sendTsUs, System.nanoTime() / 1000))
@@ -432,6 +451,29 @@ class PlaybackActivity : AppCompatActivity() {
         if (pref != Codec.AUTO) cfg = cfg.copy(codec = pref)
         // 设置项"音频"生效
         return cfg.copy(audio = settings.audioEnabled())
+    }
+
+    /**
+     * 无 CONFIG 兜底启动解码器时的 codec 决策（与 onVideoConfig 的权威链一致）：
+     * 配置包 payloadType > 控制通道协商 > 用户设置/预设。全 AUTO 时按硬解能力选
+     * （HEVC 有硬解优先 HEVC，否则 H.264），保证 codec 与码流实际编码一致——
+     * 否则会拿 AVC 解码器去解 HEVC 带内参数集（跨 mime 黑屏根因）。
+     */
+    private fun effectiveConfigForBootstrap(): StreamConfig {
+        val base = lastConfig
+        val effective = when {
+            lastVideoCodec != Codec.AUTO -> lastVideoCodec
+            session.negotiatedCodec != Codec.AUTO -> session.negotiatedCodec
+            else -> {
+                val pref = settings.codecPref()
+                when {
+                    pref != Codec.AUTO -> pref
+                    supportsHevc -> Codec.H265
+                    else -> Codec.H264
+                }
+            }
+        }
+        return base.copy(codec = effective)
     }
 
     // ================= 会话事件 =================
@@ -598,7 +640,8 @@ class PlaybackActivity : AppCompatActivity() {
             if (now - lastRxLogMs >= 5000L) {
                 lastRxLogMs = now
                 com.lanscreen.tv.diagnostics.AppLog.event("stats",
-                    "rx快照 pps=$pps fps=$fps 累计包=$packets 累计帧=$frames 状态=${session.state.value}")
+                    "rx快照 pps=$pps fps=$fps 累计包=$packets 累计帧=$frames " +
+                        "解码器=${decoder?.isConfigured() ?: false} csd=${lastCsd != null} 状态=${session.state.value}")
             }
         }
         rxLastPackets = packets

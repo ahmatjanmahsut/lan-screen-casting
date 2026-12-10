@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 调试日志上传（AppLog → http://<PC>:47890/upload）走局域网明文 HTTP。
+     targetSdk 28+ 默认禁 cleartext；本 app 为局域网应用（媒体/控制通道本就是
+     自加密裸 socket），这里全局放行明文 HTTP，PC IP 变化/换网均无需改配置。
+     更新检查（GitHub API）仍走 HTTPS，不受影响。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

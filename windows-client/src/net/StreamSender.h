@@ -69,6 +69,8 @@ public:
     ~StreamSender() override;
 
     void enqueue(const EncodedPacket& packet);
+    /** KEYFRAME_REQ 触发：重发缓存的 CONFIG 参数集（TV 丢首个 CONFIG 后的根治路径） */
+    void resendConfig(const QByteArray& configData);
     void onNack(quint32 frameId, const QByteArray& bitmap);
     void updateBitrate(quint32 kbps);
     void stopSending();

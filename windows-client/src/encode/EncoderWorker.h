@@ -43,6 +43,8 @@ public:
     EncoderCapacity capacity() const;
     QString lastError() const;
     quint64 droppedFrames() const;
+    /** 编码器最近提取的参数集（KEYFRAME_REQ 重发 CONFIG 用）；编码器未开/无参数集时为空 */
+    QByteArray configData() const;
 
 signals:
     void encoded(const EncodedPacket& packet);
