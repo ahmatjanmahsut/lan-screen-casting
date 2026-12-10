@@ -19,6 +19,7 @@
 #include "capture/CaptureTypes.h"
 #include "core/ScreenTargetManager.h"
 
+#include <QPoint>
 #include <QSize>
 #include <QString>
 #include <QMutex>
@@ -49,10 +50,52 @@ public:
     /** 把某显示器切到指定分辨率（不需要管理员）。返回空串=成功，否则为错误说明 */
     static QString applyMode(const QString& deviceName, const QSize& size, int hz);
 
+    // ---- 桌面定位（E4，纯逻辑可单测） ----
+    /**
+     * 计算所有显示器的最右边界（max(x + width)，负坐标屏被 max 吸收）。
+     * 调用方保证只传物理屏。初值/结果隐含 Windows 默认「主屏锚定 (0,0)」的桌面
+     * 坐标系（坐标非负）。返回 0 表示列表为空——此时调用方应跳过定位，
+     * 保留 Windows 默认位置（单屏非空时返回的是该屏右边界，不是 0）。
+     */
+    static int computeRightEdge(const QVector<MonitorInfo>& physicalMonitors);
+    /**
+     * 把某显示器**暂存**到桌面坐标 pos：只写 DM_POSITION（CDS_UPDATEREGISTRY |
+     * CDS_NORESET，持久化但不立即应用布局）。返回空串=成功。
+     * 真正生效靠 applyPendingLayout() 的全局应用。
+     */
+    static QString positionVirtualDisplay(const QString& deviceName, const QPoint& pos);
+    /**
+     * 应用暂存在注册表里的显示更改（applyMode 的分辨率 + positionVirtualDisplay 的
+     * 位置一起生效）：ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr)
+     * 按注册表内容重放全局拓扑。没有暂存更改时是安全 no-op。
+     */
+    static QString applyPendingLayout();
+
+    // ---- E6 自愈参数（公开供自测核对时间预算） ----
+    // create() 在 GUI 线程被同步调用（MainWindow → SessionOrchestrator →
+    // ScreenTargetManager 链路），失败路径的轮询窗口就是最坏 UI 冻结时长，
+    // 改动下面任一常量都会被 selftest 的预算护栏拦下。
+    static constexpr int kDisplayPollWindowMs = 4000;  // 首轮等待虚拟屏出现的轮询窗口
+    static constexpr int kHealPollWindowMs = 2000;     // 自愈轮轮询窗口（比首轮短，控制冻结时长）
+    static constexpr int kHealGapMs = 500;             // 自愈轮里清零与重设之间的等待
+    static constexpr int kHealRounds = 2;              // 总轮数 = 首轮 + 1 次自愈
+    /** 失败路径最坏耗时 = 首轮窗口 + (自愈轮数-1) × (间隔 + 自愈窗口)；不含管道写开销 */
+    static int worstCaseCreateBudgetMs();
+    /** 虚拟屏始终未出现时 create() 的错误文案（现象描述 + 重装驱动指引） */
+    static QString monitorNotAppearingError();
+
 private:
     /** 写命名管道命令（UTF-16 + NUL）。响应可选，最多等 timeoutMs */
     bool sendPipe(const QString& command, QString* response = nullptr, int timeoutMs = 800) const;
     bool monitorCountAvailable() const;
+
+    /**
+     * E4：把虚拟屏挪到所有物理屏最右侧物理屏的右边。已在目标位置则跳过（不写
+     * 注册表、不应用，避免 DXGI 采集期间无谓的拓扑重放）。返回空串=成功；
+     * *staged 表示是否写入了待应用的位置更改。失败只告警不致命（分辨率已就绪，
+     * 用户可手动拖）。
+     */
+    QString positionVirtualDisplay(const MonitorInfo& vdd, bool* staged = nullptr) const;
 
     QString m_configDir;
     QString m_lastMonitorPath;

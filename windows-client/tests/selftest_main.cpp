@@ -3162,6 +3162,94 @@ void testVirtualDisplay() {
     check(!real.deviceName.isEmpty(), QStringLiteral("虚拟屏设备名非空"));
 }
 
+// ---------------------------------------------------------------- 虚拟屏定位（E4，纯逻辑）
+// positionVirtualDisplay 的核心是"最右物理屏的右边界"这一段桌面数学：
+// 枚举所有活动显示器拿 dmPosition，取 max(x + w)，把虚拟屏放到 (rightEdge, 0)。
+// Win32 调用（ChangeDisplaySettingsEx）依赖真实显示器拓扑，不适合在自测里改动本机
+// 显示布局，这里用合成的 MonitorInfo 验证边界计算本身。
+void testVirtualDisplayPositioning() {
+    std::printf("\n== 虚拟屏定位：最右物理屏边界计算 ==\n");
+
+    // 常规布局：主屏 0,0 1920x1080 + 右侧竖屏 1920,0 1080x1920 → rightEdge = 3000
+    MonitorInfo main1;
+    main1.deviceName = QStringLiteral("\\\\.\\DISPLAY1");
+    main1.geometry = QRect(0, 0, 1920, 1080);
+    main1.primary = true;
+    MonitorInfo side;
+    side.deviceName = QStringLiteral("\\\\.\\DISPLAY2");
+    side.geometry = QRect(1920, 0, 1080, 1920);
+
+    QVector<MonitorInfo> two;
+    two << main1 << side;
+    check(WindowsVirtualDisplayProvider::computeRightEdge(two) == 3000,
+          QStringLiteral("两块物理屏取 max(x+w)=3000"),
+          QString::number(WindowsVirtualDisplayProvider::computeRightEdge(two)));
+
+    // 负坐标屏（主屏左侧的副屏）不拉低也不误算右边界
+    MonitorInfo left;
+    left.deviceName = QStringLiteral("\\\\.\\DISPLAY3");
+    left.geometry = QRect(-1920, 0, 1920, 1080);
+    QVector<MonitorInfo> three;
+    three << left << main1 << side;
+    check(WindowsVirtualDisplayProvider::computeRightEdge(three) == 3000,
+          QStringLiteral("含负坐标屏时 rightEdge 仍=3000"));
+
+    // 多屏重叠/不同 y：只看 x+w，与 y 无关
+    MonitorInfo below;
+    below.deviceName = QStringLiteral("\\\\.\\DISPLAY4");
+    below.geometry = QRect(500, 1080, 2560, 1440);
+    QVector<MonitorInfo> four;
+    four << main1 << below;
+    check(WindowsVirtualDisplayProvider::computeRightEdge(four) == 3060,
+          QStringLiteral("y 不同的屏只按 x+w 比较（2560+500=3060）"),
+          QString::number(WindowsVirtualDisplayProvider::computeRightEdge(four)));
+
+    // 边界：空列表返回 0（不是崩溃/负值），位置退回 Windows 默认语义
+    check(WindowsVirtualDisplayProvider::computeRightEdge({}) == 0,
+          QStringLiteral("空显示器列表 rightEdge=0"));
+
+    // 单屏：rightEdge 就是屏宽
+    QVector<MonitorInfo> one;
+    one << main1;
+    check(WindowsVirtualDisplayProvider::computeRightEdge(one) == 1920,
+          QStringLiteral("单屏 rightEdge=屏宽 1920"));
+}
+
+// ---------------------------------------------------------------- 驱动韧性（E6a）
+// create() 的自愈重试（确认无屏 → SETDISPLAYCOUNT 0 → Sleep 500 → 1，最多两轮）混在
+// Win32 枚举/管道调用里：sendPipe 依赖本机驱动管道，enumerateMonitors 依赖真实显示器，
+// 两者的结果共同决定循环是否推进，无法在不引入 Win32 打桩层的前提下注入失败序列。
+// 打桩（抽象 IPipeSender / IEnumerateMonitors 接口）要为测试改生产类构造签名，
+// 属于过度工程——重试分支本身只有顺序调用，无分支数学可验。
+// 因此这里测生产代码**真实引用**的量：
+//  1) 失败路径最坏耗时预算（worstCaseCreateBudgetMs() 是生产循环的真实读数，
+//     create() 在 GUI 线程同步执行，该值就是最坏 UI 冻结时长）；
+//  2) create() 找不到虚拟屏时给用户的错误文案（monitorNotAppearingError() 正是
+//     create() 失败路径 return false 前填的串）。
+void testVirtualDisplayResilience() {
+    std::printf("\n== 虚拟屏韧性：自愈时间预算与失败文案 ==\n");
+    // 失败路径最坏耗时 = 首轮 4000ms + 1 × (清零间隔 500ms + 自愈窗口 2000ms) = 6500ms。
+    // 这是 create() 在 GUI 线程同步执行时的最坏 UI 冻结时长：改动生产轮询参数若把
+    // 冻结拉长，这条断言会拦下。
+    const int worstCase = WindowsVirtualDisplayProvider::worstCaseCreateBudgetMs();
+    check(worstCase == 6500,
+          QStringLiteral("两轮自愈最坏耗时 6500ms（首窗 4s + 间隔 0.5s + 自愈窗 2s）"),
+          QString::number(worstCase));
+    check(WindowsVirtualDisplayProvider::kDisplayPollWindowMs == 4000 &&
+              WindowsVirtualDisplayProvider::kHealPollWindowMs == 2000 &&
+              WindowsVirtualDisplayProvider::kHealGapMs == 500 &&
+              WindowsVirtualDisplayProvider::kHealRounds == 2,
+          QStringLiteral("自愈参数与文档一致（首窗 4s/自愈窗 2s/间隔 0.5s/两轮）"));
+
+    // create() 找不到虚拟屏时的错误文案必须提示重装驱动（Windows 更新后驱动损坏
+    // 的场景），而不是只让用户去显示设置里找——E6a 失败路径填的就是这个串。
+    const QString createError = WindowsVirtualDisplayProvider::monitorNotAppearingError();
+    check(createError.contains(QStringLiteral("虚拟屏未出现")),
+          QStringLiteral("create() 失败文案描述现象"), createError);
+    check(createError.contains(QStringLiteral("重新安装")),
+          QStringLiteral("create() 失败文案给出重装驱动指引（E6a）"), createError);
+}
+
 // ---------------------------------------------------------------- 在线更新
 // 只测纯函数（版本比较 / Release JSON 解析），网络下载不在自测范围内。
 void testUpdateVersionCompare() {
@@ -3272,6 +3360,8 @@ int main(int argc, char* argv[]) {
     testGdiCapture(skipCapture);
     testCaptureFallback(skipCapture);
     testVirtualDisplay();
+    testVirtualDisplayPositioning();
+    testVirtualDisplayResilience();
 #if LSC_WITH_FFMPEG
     testEncoderPresets();
 #endif

@@ -222,11 +222,120 @@ QString WindowsVirtualDisplayProvider::applyMode(const QString& deviceName, cons
     }
 
     target.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-    const LONG rc = ChangeDisplaySettingsExW(dev.c_str(), &target, nullptr, 0, nullptr);
+    // CDS_UPDATEREGISTRY | CDS_NORESET：把模式写进注册表持久化，但**不**立即应用
+    // 全局布局。flags=0 的话模式是临时的，重启后扩展屏会退回默认分辨率。
+    // 落在注册表里的更改（分辨率 + positionVirtualDisplay 的位置）必须由
+    // create() 最后的 applyPendingLayout() 统一应用——那一步若被跳过，分辨率
+    // 只停留在注册表里，TV 实际看到的还是旧桌面；后续任何全局应用调用都会把
+    // 残留的 pending 模式顺带带上去，行为不可预测。
+    const LONG rc =
+        ChangeDisplaySettingsExW(dev.c_str(), &target, nullptr,
+                                 CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
     if (rc != DISP_CHANGE_SUCCESSFUL) {
         return QStringLiteral("ChangeDisplaySettingsEx 失败 rc=%1").arg(rc);
     }
     return {};
+}
+
+// ---- E4：虚拟屏桌面定位 -----------------------------------------------------
+//
+// IddCx 虚拟屏默认可能堆叠在主屏上（0,0）——Windows 把它当成"主屏上面又叠了一块"，
+// 扩展模式下 TV 显示的是主屏左上角区域而不是"旁边多一块屏"。
+// 这里把它挪到桌面最右端：所有物理屏最右侧物理屏的右边，与现有桌面水平排开，
+// Win+P"扩展"之后 TV 才是真正挨着物理屏的第二块桌面。
+
+int WindowsVirtualDisplayProvider::computeRightEdge(const QVector<MonitorInfo>& physicalMonitors) {
+    int rightEdge = 0;
+    for (const MonitorInfo& m : physicalMonitors) {
+        rightEdge = std::max(rightEdge, m.geometry.x() + m.geometry.width());
+    }
+    return rightEdge;
+}
+
+QString WindowsVirtualDisplayProvider::applyPendingLayout() {
+    // 空 DEVMODE + nullptr：让系统按注册表里暂存的更改（applyMode 的分辨率 +
+    // positionVirtualDisplay 的位置）重新应用全局显示布局。没有暂存更改时是
+    // 安全的 no-op。这是暂存类调用（CDS_NORESET）后唯一让更改真正生效的地方。
+    const LONG rc = ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+    if (rc != DISP_CHANGE_SUCCESSFUL) {
+        return QStringLiteral("应用显示布局失败 rc=%1").arg(rc);
+    }
+    return {};
+}
+
+QString WindowsVirtualDisplayProvider::positionVirtualDisplay(const QString& deviceName,
+                                                              const QPoint& pos) {
+    const std::wstring dev = deviceName.toStdWString();
+    // 当前注册表里的模式做底稿（ENUM_CURRENT_SETTINGS 档），只改位置字段，
+    // 分辨率/刷新率保持现状。
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+        return QStringLiteral("枚举当前位置失败（%1）").arg(deviceName);
+    }
+    dm.dmFields = DM_POSITION;
+    dm.dmPosition.x = pos.x();
+    dm.dmPosition.y = pos.y();
+    // CDS_UPDATEREGISTRY | CDS_NORESET：写入注册表但不立即应用；布局统一应用
+    // 由 applyPendingLayout() 完成（create() 末尾无条件调用）。
+    const LONG rc = ChangeDisplaySettingsExW(dev.c_str(), &dm, nullptr,
+                                             CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+    if (rc != DISP_CHANGE_SUCCESSFUL) {
+        return QStringLiteral("设置位置失败 rc=%1（%2）").arg(rc).arg(deviceName);
+    }
+    return {};
+}
+
+QString WindowsVirtualDisplayProvider::positionVirtualDisplay(const MonitorInfo& vdd,
+                                                              bool* staged) const {
+    if (staged) *staged = false;
+    // 枚举所有活动显示器（EnumDisplayDevices + EnumDisplaySettings 拿 dmPosition），
+    // 只统计物理屏——虚拟屏自己的坐标不能算进"最右边界"，否则会把自己越挪越远。
+    QVector<MonitorInfo> physical;
+    QVector<MonitorInfo> dxgi = CaptureEngine::enumerateMonitors();
+    for (const MonitorInfo& m : dxgi) {
+        if (findVirtualMonitor(QVector<MonitorInfo>{m}, nullptr)) continue;
+        physical.append(m);
+    }
+    if (physical.isEmpty()) {
+        // 枚举失败/只有虚拟屏：退回 Windows 默认（不动），用户仍可手动拖
+        qCWarning(lcVdd) << "找不到物理屏，跳过虚拟屏定位";
+        return {};
+    }
+    const int rightEdge = computeRightEdge(physical);
+    const QPoint pos(rightEdge, 0);
+    // 幂等：已在目标位置就不写注册表、不暂存（DXGI 采集期间避免无谓的拓扑重放）。
+    if (vdd.geometry.x() == pos.x() && vdd.geometry.y() == pos.y()) {
+        qCInfo(lcVdd).noquote() << QStringLiteral("虚拟屏已在目标位置 (%1,%2)，跳过定位")
+                                       .arg(pos.x())
+                                       .arg(pos.y());
+        return {};
+    }
+    const QString err = positionVirtualDisplay(vdd.deviceName, pos);
+    if (!err.isEmpty()) {
+        // 定位失败不致命：分辨率已设好，TV 扩展仍可用，用户可在显示设置里手动拖
+        qCWarning(lcVdd) << "虚拟屏定位失败（可手动拖到主屏旁）" << err;
+        return err;
+    }
+    if (staged) *staged = true;
+    qCInfo(lcVdd).noquote() << QStringLiteral("虚拟屏已暂存定位到桌面最右端 (%1,%2)，随统一应用生效")
+                                   .arg(pos.x())
+                                   .arg(pos.y());
+    return {};
+}
+
+// ---- E6 自愈参数（与头文件声明对应，被 selftest 核对） ----------------------
+// create() 在 GUI 线程被同步调用，失败路径的轮询窗口就是最坏 UI 冻结时长，
+// 所以自愈轮窗口（2000ms）比首轮（4000ms）短，整体预算压回基线的 4s 附近。
+
+int WindowsVirtualDisplayProvider::worstCaseCreateBudgetMs() {
+    return kDisplayPollWindowMs + (kHealRounds - 1) * (kHealGapMs + kHealPollWindowMs);
+}
+
+QString WindowsVirtualDisplayProvider::monitorNotAppearingError() {
+    return QStringLiteral(
+        "虚拟屏未出现：请确认驱动已安装且显示设置中能看到“Virtual Display Driver”"
+        "（Windows 更新后若反复出现，请重新安装虚拟显示驱动）");
 }
 
 bool WindowsVirtualDisplayProvider::monitorCountAvailable() const {
@@ -254,21 +363,45 @@ bool WindowsVirtualDisplayProvider::create(const QString& label, const QSize& si
     QVector<MonitorInfo> monitors = CaptureEngine::enumerateMonitors();
     if (!findVirtualMonitor(monitors, &vdd)) {
         m_lastMonitorPath.clear();
-        // 屏数可能是 0：让驱动加一块（需要管理员 + vdd_settings.xml 可写）
-        qCInfo(lcVdd) << "没有虚拟屏，尝试 SETDISPLAYCOUNT 1";
-        sendPipe(QStringLiteral("SETDISPLAYCOUNT 1"), nullptr, 800);
-        QElapsedTimer timer;
-        timer.start();
-        while (timer.elapsed() < 4000) {
-            QThread::msleep(250);
-            monitors = CaptureEngine::enumerateMonitors();
-            if (findVirtualMonitor(monitors, &vdd)) break;
-        }
-        if (!findVirtualMonitor(monitors, &vdd)) {
-            if (error) {
-                *error = QStringLiteral(
-                    "虚拟屏未出现：请确认驱动已安装且显示设置中能看到“Virtual Display Driver”");
+        // E6 驱动韧性（适用范围有限的尽力而为）：
+        // Windows 更新可能移除 Root\MttVDD 设备节点，但驱动配置里的
+        // VddDeviceCreated marker 仍是 1——安装器认为"已装过"不会重建设备节点。
+        // 注意：节点被移除时驱动/管道通常也随之消失，那种场景根本走不到这里
+        // （上游 isAvailable() 前置门控直接拦下）；本自愈真正覆盖的是
+        // "管道活着、屏数停留在 0 或计数卡住"这一类运行时状态。
+        // 清零（赶掉可能卡住的旧计数）→ 等 500ms → 重设 1，共两轮；仍不行才交回失败。
+        bool recovered = false;
+        for (int attempt = 0; attempt < kHealRounds && !recovered; ++attempt) {
+            if (attempt > 0) {
+                // 发 0 前重新枚举确认：round 1 的轮询到窗口上限就退出，两次 250ms
+                // 采样之间屏可能已经出现（首装/更新后驱动初始化偏慢），直接清零
+                // 会把刚就位的屏拆掉——那属于误伤。
+                monitors = CaptureEngine::enumerateMonitors();
+                if (findVirtualMonitor(monitors, &vdd)) {
+                    recovered = true;
+                    break;
+                }
+                qCInfo(lcVdd) << "虚拟屏未出现，自愈重试：SETDISPLAYCOUNT 0 → 500ms → 1";
+                sendPipe(QStringLiteral("SETDISPLAYCOUNT 0"), nullptr, 800);
+                QThread::msleep(kHealGapMs);
             }
+            // 屏数可能是 0：让驱动加一块（需要管理员 + vdd_settings.xml 可写）
+            qCInfo(lcVdd) << "没有虚拟屏，尝试 SETDISPLAYCOUNT 1";
+            sendPipe(QStringLiteral("SETDISPLAYCOUNT 1"), nullptr, 800);
+            QElapsedTimer timer;
+            timer.start();
+            const int window = (attempt == 0 ? kDisplayPollWindowMs : kHealPollWindowMs);
+            while (timer.elapsed() < window) {
+                QThread::msleep(250);
+                monitors = CaptureEngine::enumerateMonitors();
+                if (findVirtualMonitor(monitors, &vdd)) {
+                    recovered = true;
+                    break;
+                }
+            }
+        }
+        if (!recovered && !findVirtualMonitor(monitors, &vdd)) {
+            if (error) *error = monitorNotAppearingError();
             return false;
         }
     }
@@ -282,9 +415,13 @@ bool WindowsVirtualDisplayProvider::create(const QString& label, const QSize& si
         want = desktop;
     }
 
-    // 已经是目标分辨率就**不要再调 ChangeDisplaySettingsEx**：
-    // 这块屏此时可能正被 DXGI 采集占用，切换模式会阻塞数秒，进而拖住 STREAM_START，
-    // 表现为 TV 端 rx=0 反复重连。
+    // 分辨率与定位是两件独立的事：
+    //  - 分辨率：已是目标就**不要**再调 ChangeDisplaySettingsEx——这块屏此时可能
+    //    正被 DXGI 采集占用，切换模式会阻塞数秒，进而拖住 STREAM_START，表现为
+    //    TV 端 rx=0 反复重连。
+    //  - 位置：即使分辨率已对，屏也可能堆叠在主屏上（默认 1080p 档位根本不走
+    //    分支切换，以及自愈重建出来的新屏），所以定位与模式切换解耦，
+    //    由下面无条件执行。
     const bool alreadyRight = desktop == want;
     if (!alreadyRight) {
         QSize chosen;
@@ -293,6 +430,9 @@ bool WindowsVirtualDisplayProvider::create(const QString& label, const QSize& si
             if (error) *error = QStringLiteral("虚拟屏没有可用分辨率（%1）").arg(vdd.deviceName);
             return false;
         }
+        // 60Hz 是有意为之：IddCx 虚拟屏 60Hz 与 TV 面板的主流刷新率对齐，推流 30/60fps
+        // 都能整除分频，且低于 60Hz 的档位会让 DXGI 采集节奏掉帧。驱动分辨率集
+        // （option.txt）由安装器按 60Hz 生成，这里固定请求 60 即落在标准档位上。
         const QString setError = applyMode(vdd.deviceName, want, 60);
         if (!setError.isEmpty()) {
             if (error) *error = setError;
@@ -300,15 +440,34 @@ bool WindowsVirtualDisplayProvider::create(const QString& label, const QSize& si
         }
     }
 
+    // E4：分辨率就绪后把虚拟屏挪到所有物理屏最右端。IddCx 虚拟屏默认可能堆叠在
+    // 主屏上（0,0），不定位的话"扩展"出来的 TV 屏与物理屏重叠。已在目标位置则
+    // 内部跳过。失败不致命（只告警）——分辨率已设好，TV 扩展仍可用，用户可手动拖。
+    bool positionStaged = false;
+    positionVirtualDisplay(vdd, &positionStaged);
+
+    // 统一应用：applyMode（CDS_NORESET）暂存的分辨率、positionVirtualDisplay 暂存的
+    // 位置，都在这里生效。**无条件调用**：即使定位失败/枚举不到物理屏（staged=false），
+    // 分辨率的暂存更改也不能留在注册表里不生效；没有暂存更改时是安全 no-op。
+    const QString applyError = applyPendingLayout();
+    if (!applyError.isEmpty()) {
+        qCWarning(lcVdd) << "统一应用显示布局失败" << applyError
+                         << "（注册表里可能残留待应用的暂存模式，下次全局应用时生效）";
+    }
+
     m_lastMonitorPath = vdd.deviceName;
     if (displayId) *displayId = vdd.id;
-    qCInfo(lcVdd).noquote() << QStringLiteral("虚拟屏就绪 %1 (id=%2) → 桌面 %3x%4%5")
+    // 日志如实反映：暂存了什么、是否已应用。分辨率若处于暂存未应用状态
+    // （applyPendingLayout 失败），TV 实际看到的还是旧桌面，不能宣称"就绪"。
+    qCInfo(lcVdd).noquote() << QStringLiteral("虚拟屏就绪 %1 (id=%2) → 桌面 %3x%4%5%6")
                                    .arg(vdd.deviceName)
                                    .arg(vdd.id)
                                    .arg(want.width())
                                    .arg(want.height())
                                    .arg(alreadyRight ? QStringLiteral("（已是该分辨率，跳过切换）")
-                                                     : QString());
+                                                     : QString())
+                                   .arg(positionStaged ? QStringLiteral("（位置已暂存并应用）")
+                                                       : QString());
     return true;
 }
 

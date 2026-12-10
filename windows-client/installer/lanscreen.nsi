@@ -1,17 +1,17 @@
-; LanScreen Windows �ͻ��� NSIS ��װ�ű�
-; ���룺windows-client\build\Release\lanscreen.exe���������+ Qt ���п⣨windeployqt ���
-; �����installer\LanScreen-Setup-1.2.0.exe
+﻿; LanScreen Windows 客户端 NSIS 安装脚本
+; 输入：windows-client\build\Release\lanscreen.exe（构建产物）+ Qt 运行库（windeployqt 产物）
+; 输出：installer\LanScreen-Setup-1.3.0.exe
 
 !define APPNAME "LanScreen Windows Client"
 !define COMPANYNAME "LanScreen"
-!define APPVERSION "1.2.0"
+!define APPVERSION "1.3.0"
 !define APPGUID "{{8F2A9E4D-6C31-4B7A-9D58-1A2B3C4D5E6F}}"
 !define EXENAME "lanscreen.exe"
 
-; ���� payload ���أ�makensis /DDRIVER_PAYLOAD=0 lanscreen.nsi
-;   0 = �����������ʾ��������CI runner û�� WDK/devcon.exe ʱʹ�ã���
-;       VirtualDisplay section ��������������������װ��ֻװ���ĳ���
-;   1 = Ĭ�ϣ���� payload\driver���� scripts\prepare-driver-payload.ps1 ���ɣ���
+; 驱动 payload 开关：makensis /DDRIVER_PAYLOAD=0 lanscreen.nsi
+;   0 = 不打包虚拟显示器驱动（本机调试用）；
+;       VirtualDisplay section 与描述项整体跳过，安装包只装核心程序；
+;   1 = 默认，打包 payload\driver（由 scripts\prepare-driver-payload.ps1 生成）。
 !ifndef DRIVER_PAYLOAD
   !define DRIVER_PAYLOAD 1
 !endif
@@ -26,6 +26,7 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "TextFunc.nsh"
+!include "LogicLib.nsh"
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${NSISDIR}\Contrib\Graphics\Icons\modern-install.ico"
@@ -43,16 +44,16 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "English"
 
 ; ---------------------------------------------------------------------------
-; �ļ������������Ŀ¼�еĿ�ִ���ļ� + Qt ���п⣨�� windeployqt Ԥ���ռ���
+; 文件区：打包构建目录中的可执行文件 + Qt 运行库（由 windeployqt 预先收集）
 ; ---------------------------------------------------------------------------
 Section "CoreFiles" SEC_CORE
   SectionIn RO
   SetOutPath "$INSTDIR"
   File /r "payload\*.*"
-  ; ��ʼ�˵���ݷ�ʽ
+  ; 开始菜单快捷方式
   CreateDirectory "$SMPROGRAMS\LanScreen"
   CreateShortCut "$SMPROGRAMS\LanScreen\LanScreen.lnk" "$INSTDIR\${EXENAME}"
-  ; ������ж����Ϣ�Ǽ�
+  ; 许可与卸载信息登记
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPGUID}" \
                   "DisplayName" "${APPNAME}"
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPGUID}" \
@@ -69,53 +70,105 @@ Section "DesktopShortcut" SEC_DESKTOP
 SectionEnd
 
 ; ---------------------------------------------------------------------------
-; ������ʾ��������IddCx����TV Ҫ����� HDMI ��һ��֧��"��չ/����"�����������������
-; ����Ϊ VirtualDrivers/Virtual-Display-Driver��MIT������ SignPath Foundation ǩ����
-; ������΢�� attestation ǩ������װǰ�����Ȱ�֤�������� �����εĸ�/�м�/�����ߣ�
-; ���� PnP �ᱨ 0x800b0109���������ţ�/ 0xe0000242�������߲����ţ���
+; 虚拟显示器驱动（IddCx）：TV 要像外接 HDMI 屏一样支持"扩展/复制"，必须有这块真屏。
+; 驱动为 VirtualDrivers/Virtual-Display-Driver（MIT），由 SignPath Foundation 签名；
+; 它不是微软 attestation 签名，安装前必须先把证书链导入 受信任的根/中间/发布者，
+; 否则 PnP 会报 0x800b0109（根不受信）/ 0xe0000242（发布者不受信）。
 ;
-; CI runner û�� WDK��devcon.exe ȡ�� WDK Tools��������� /DDRIVER_PAYLOAD=0
-; ������������װ���˻�Ϊ�������ĳ��򡱡�
+; 设备节点创建用随包的 nefcon（MIT）：pnputil /add-driver /install 只能把驱动装到
+; 已存在的匹配设备上，不能创建 Root 枚举设备（微软官方给 devcon install 的替代是
+; devgen + pnputil，而 devgen 在 WDK 里且明确禁止再分发）。nefcon 是上游 VDD 社区
+; 静默安装脚本同款，因此安装包不再需要 WDK/devcon，用户机和 CI 都自包含。
+; 目标系统为 Win10 1809+（当前客户端最低支持版本）；安装程序已请求管理员权限。
 ; ---------------------------------------------------------------------------
 !if ${DRIVER_PAYLOAD}
+; 驱动安装任一步失败都中止安装。理由：自包含安装包的卖点是"装完就有虚拟屏"，
+; 静默降级会留下一个没有扩展能力的客户端，比明确失败更难排查。
+; CoreFiles 段已经写好 uninstall.exe，用户仍可从“设置 → 应用”里卸载。
+Function VddInstallFailed
+  DetailPrint "错误：$R1 失败（退出码 $0）"
+  MessageBox MB_ICONSTOP|MB_OK "虚拟显示器驱动安装失败：$R1（退出码 $0）。$\r$\n$\r$\n安装已中止；已复制的程序文件可在“设置 → 应用”中卸载。"
+  SetErrorLevel 1
+  Abort
+FunctionEnd
+
 Section "VirtualDisplay" SEC_VDD
   SetOutPath "$INSTDIR\driver"
+  ; 1.2.x 及更早的包装过 devcon.exe；升级后清掉，避免留下已不使用的 WDK 工具。
+  Delete "$INSTDIR\driver\devcon.exe"
   File /r "payload\driver\*.*"
 
-  DetailPrint "����������ʾ������֤��..."
+  DetailPrint "导入虚拟显示器驱动证书..."
   nsExec::ExecToLog 'certutil -addstore -f Root "$INSTDIR\driver\cert-CN_GlobalSign_Code_Signing_Root_R45__O_GlobalSign_nv_sa__C_BE.cer"'
+  Pop $0
+  ${If} $0 != 0
+    StrCpy $R1 "导入 GlobalSign 根证书"
+    Call VddInstallFailed
+  ${EndIf}
+
   nsExec::ExecToLog 'certutil -addstore -f CA "$INSTDIR\driver\cert-CN_GlobalSign_GCC_R45_CodeSigning_CA_2020__O_GlobalSign_nv_sa__C_BE.cer"'
+  Pop $0
+  ${If} $0 != 0
+    StrCpy $R1 "导入 GlobalSign 中间证书"
+    Call VddInstallFailed
+  ${EndIf}
+
   nsExec::ExecToLog 'certutil -addstore -f TrustedPublisher "$INSTDIR\driver\cert-CN_SignPath_Foundation__O_SignPath_Foundation__L_Lewes__S_Delaware__C_US.cer"'
+  Pop $0
+  ${If} $0 != 0
+    StrCpy $R1 "导入 SignPath 发布者证书"
+    Call VddInstallFailed
+  ${EndIf}
 
-  DetailPrint "��װ������ʾ������..."
+  DetailPrint "注册虚拟显示器驱动包..."
   nsExec::ExecToLog 'pnputil /add-driver "$INSTDIR\driver\MttVDD.inf" /install'
-  ; IDD �Ǹ�ö���豸���������豸ʵ���Ż�����������ϱ���ʾ����
-  ; �ݵȣ��������Լ��ı��ֵ�ж��Ƿ��Ѵ�����ö�� HardwareID �� NSIS ���
-  ; REG_MULTI_SZ ���ɿ���ʵ����ظ��������ڶ�������������
-  ReadRegStr $R3 HKLM "SOFTWARE\LanScreen" "VddDeviceCreated"
-  StrCmp $R3 "1" vdd_present
-    DetailPrint "����������ʾ�豸..."
-    nsExec::ExecToLog '"$INSTDIR\driver\devcon.exe" install "$INSTDIR\driver\MttVDD.inf" Root\MttVDD'
-    WriteRegStr HKLM "SOFTWARE\LanScreen" "VddDeviceCreated" "1"
-    Goto vdd_done
-  vdd_present:
-    DetailPrint "������ʾ�豸�Ѵ��ڣ���������"
-  vdd_done:
+  Pop $0
+  ${If} $0 != 0
+  ${AndIf} $0 != 3010
+    StrCpy $R1 "注册虚拟显示器驱动包"
+    Call VddInstallFailed
+  ${EndIf}
 
-  ; ������ <VDDPATH>\option.txt ��ȡ���÷ֱ��ʣ��� TV ���õ�λ
+  ; 幂等创建 Root\MttVDD：--no-duplicates 在设备已存在时直接返回成功，比只信
+  ; 注册表标记可靠（用户可能在设备管理器里删过设备）。pnputil 不能建节点，
+  ; 所以这里必须用 nefcon（随包，无 WDK）。
+  DetailPrint "创建虚拟显示设备..."
+  nsExec::ExecToLog '"$INSTDIR\driver\nefconc.exe" --create-device-node --hardware-id "Root\MttVDD" --class-name Display --class-guid 4D36E968-E325-11CE-BFC1-08002BE10318 --no-duplicates'
+  Pop $0
+  ${If} $0 != 0
+  ${AndIf} $0 != 3010
+    StrCpy $R1 "创建虚拟显示设备"
+    Call VddInstallFailed
+  ${EndIf}
+  WriteRegStr HKLM "SOFTWARE\LanScreen" "VddDeviceCreated" "1"
+
+  ; 把设备绑定到刚注册的驱动包（DiInstallDriverW）。设备已存在时用于升级驱动。
+  DetailPrint "安装虚拟显示器驱动..."
+  nsExec::ExecToLog '"$INSTDIR\driver\nefconc.exe" --install-driver --inf-path "$INSTDIR\driver\MttVDD.inf"'
+  Pop $0
+  ${If} $0 != 0
+  ${AndIf} $0 != 3010
+    StrCpy $R1 "把驱动绑定到虚拟显示设备"
+    Call VddInstallFailed
+  ${EndIf}
+  ${If} $0 == 3010
+    DetailPrint "驱动已安装，需要重启后虚拟显示器才会出现"
+  ${EndIf}
+
+  ; 驱动从 <VDDPATH>\option.txt 读取可用分辨率；给 TV 常用档位
   CreateDirectory "C:\VirtualDisplayDriver"
   CopyFiles /SILENT "$INSTDIR\driver\option.txt" "C:\VirtualDisplayDriver\option.txt"
   WriteRegStr HKLM "SOFTWARE\MikeTheTech\VirtualDisplayDriver" "VDDPATH" "C:\VirtualDisplayDriver"
-  DetailPrint "������ʾ����������ʾ������Ӧ���� Virtual Display Driver"
+  DetailPrint "虚拟显示器就绪：显示设置里应出现 Virtual Display Driver"
 SectionEnd
 
-LangString DESC_VDD ${LANG_SIMPCHINESE} "��װ������ʾ����������չ�� / ��������"
+LangString DESC_VDD ${LANG_SIMPCHINESE} "安装虚拟显示器驱动（扩展屏 / 复制屏）"
 LangString DESC_VDD ${LANG_ENGLISH} "Install virtual display driver (extend / clone)"
 !endif
 
-LangString DESC_CORE ${LANG_SIMPCHINESE} "LanScreen ���ĳ��������п�"
+LangString DESC_CORE ${LANG_SIMPCHINESE} "LanScreen 核心程序与运行库"
 LangString DESC_CORE ${LANG_ENGLISH} "LanScreen core program and runtime libraries"
-LangString DESC_DESKTOP ${LANG_SIMPCHINESE} "���������ݷ�ʽ"
+LangString DESC_DESKTOP ${LANG_SIMPCHINESE} "创建桌面快捷方式"
 LangString DESC_DESKTOP ${LANG_ENGLISH} "Create desktop shortcut"
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} "$(DESC_CORE)"
@@ -126,9 +179,53 @@ LangString DESC_DESKTOP ${LANG_ENGLISH} "Create desktop shortcut"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 ; ---------------------------------------------------------------------------
-; ж����
+; 卸载区
+; 先删设备/驱动包，再删文件：nefconc.exe 和 MttVDD.inf 要等驱动清理完才能删。
+; 卸载不阻断：任何一步失败只 DetailPrint 警告，避免驱动残留把卸载卡死。
 ; ---------------------------------------------------------------------------
 Section "Uninstall"
+  ; nefcon 按 HardwareID 枚举设备，不需要设备实例路径（NSIS 里无法可靠枚举）。
+  ${If} ${FileExists} "$INSTDIR\driver\nefconc.exe"
+    DetailPrint "移除虚拟显示设备..."
+    nsExec::ExecToLog '"$INSTDIR\driver\nefconc.exe" --remove-device-node --hardware-id "Root\MttVDD" --class-guid 4D36E968-E325-11CE-BFC1-08002BE10318'
+    Pop $0
+    ${If} $0 != 0
+    ${AndIf} $0 != 3010
+      DetailPrint "警告：移除虚拟显示设备失败（退出码 $0），继续卸载"
+    ${EndIf}
+
+    ; 清掉驱动仓库里所有同名包（--remove-device-node 只删“没设备再用”的那份）。
+    DetailPrint "清理虚拟显示器驱动包..."
+    nsExec::ExecToLog '"$INSTDIR\driver\nefconc.exe" --remove-driver-store-package --inf-name "MttVDD.inf" --class-guid 4D36E968-E325-11CE-BFC1-08002BE10318'
+    Pop $0
+    ${If} $0 != 0
+      DetailPrint "警告：清理驱动包失败（退出码 $0），继续卸载"
+    ${EndIf}
+  ${EndIf}
+
+  ; 兼容兜底：按 pnputil 语法再删一次。/uninstall /force 会先断开设备再删包；
+  ; 部分系统只接受驱动仓库发布名（oem#.inf），失败无害。
+  ${If} ${FileExists} "$INSTDIR\driver\MttVDD.inf"
+    nsExec::ExecToLog 'pnputil /delete-driver "$INSTDIR\driver\MttVDD.inf" /uninstall /force'
+    Pop $0
+    ${If} $0 != 0
+      DetailPrint "提示：pnputil 删除驱动包未成功（退出码 $0），驱动可能已由 nefcon 清理"
+    ${EndIf}
+  ${EndIf}
+
+  DeleteRegValue HKLM "SOFTWARE\LanScreen" "VddDeviceCreated"
+  DeleteRegKey HKLM "SOFTWARE\MikeTheTech\VirtualDisplayDriver"
+  ; 这是本安装包创建的 VDD 设置目录（与上游默认路径一致），只含 option.txt。
+  RMDir /r "C:\VirtualDisplayDriver"
+
+  ; 证书清理（默认不删，按需启用）：
+  ; 这 3 张是 GlobalSign/SignPath 的公共信任锚，可能被其他软件共用；从 Root/CA
+  ; 删除还可能连系统自带的同款证书一起删掉，企业环境通常希望保留。确需清理时
+  ; 取消下面三行注释（按 CN 匹配）：
+  ; nsExec::ExecToLog 'certutil -delstore TrustedPublisher "SignPath Foundation"'
+  ; nsExec::ExecToLog 'certutil -delstore CA "GlobalSign GCC R45 CodeSigning CA 2020"'
+  ; nsExec::ExecToLog 'certutil -delstore Root "GlobalSign Code Signing Root R45"'
+
   Delete "$INSTDIR\uninstall.exe"
   RMDir /r "$INSTDIR"
   RMDir /r "$SMPROGRAMS\LanScreen"
