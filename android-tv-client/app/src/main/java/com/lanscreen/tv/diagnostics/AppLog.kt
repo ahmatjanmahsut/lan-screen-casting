@@ -154,7 +154,7 @@ object AppLog {
     private fun pruneOldLocked(dir: File) {
         try {
             val files = dir.listFiles { f -> f.isFile && f.name.startsWith("app-") && f.name.endsWith(".log") }
-                ?.sortedBy { it.lastModified() } ?: return
+                ?.sortedBy { it.lastModified() }?.toMutableList() ?: return
             while (files.size >= MAX_FILES) {
                 files.removeAt(0).delete()
             }
