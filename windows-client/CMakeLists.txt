@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(LanScreenWindowsClient VERSION 1.3.3 LANGUAGES CXX)
+project(LanScreenWindowsClient VERSION 1.3.4 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # LanScreen Windows 客户端（Qt 6 + CMake + vcpkg）
