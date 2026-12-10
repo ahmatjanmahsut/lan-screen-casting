@@ -40,6 +40,11 @@ void EncoderWorker::setBitrate(quint32 kbps) {
     m_wait.wakeOne();
 }
 
+void EncoderWorker::setKeyframeIntervalMs(quint16 ms) {
+    QMutexLocker lock(&m_mutex);
+    m_keyframePolicy.setIntervalMs(ms);
+}
+
 void EncoderWorker::requestKeyframe() {
     QMutexLocker lock(&m_mutex);
     m_keyframeRequested = true;

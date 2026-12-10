@@ -145,6 +145,19 @@ private:
     void applyQos(ControlSession* session, const SessionStats& stats);
     Group* groupOfSession(quint32 sessionId) const;
     quint32 effectiveBitrate(ControlSession* session) const;
+    /** 统一的 KEYFRAME_REQ 入口（UDP 反馈 / TCP 控制 / ABR 共用一套按码率自适应的节流）。 */
+    void requestKeyframeForGroup(Group* group, quint8 reason, const char* via);
+    /**
+     * ABR 评估窗：把 TV 每 500ms 的增量累计满 2s 再决策，避免单样本抖动；
+     * cleanWindows/lastDownMs 用于升档迟滞。
+     */
+    struct QosWindow {
+        quint64 recv = 0;
+        quint64 lost = 0;
+        qint64 startMs = 0;
+        int cleanWindows = 0;
+        qint64 lastDownMs = 0;
+    };
 
     DeviceRegistry* m_registry = nullptr;
     TrustStore* m_trust = nullptr;
@@ -171,6 +184,7 @@ private:
     // sessionId → 发送端"已分配 seq 但从未发出"的分片累计数。TV 从 seq 跨度算出的
     // lostPackets 会把这部分当网络丢包；ABR 必须扣掉，否则本地主动丢弃会推着码率往下走。
     QHash<quint32, quint64> m_lastSenderDroppedQueued;
+    QHash<quint32, QosWindow> m_qosWindows;
     EncoderCapacity m_capacity;
     bool m_capacityProbed = false;
     bool m_inputPaused = false;

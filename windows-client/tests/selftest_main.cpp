@@ -17,6 +17,7 @@
 #include "encode/AnnexB.h"
 #include "encode/EncoderManager.h"
 #include "encode/EncoderWorker.h"
+#include "core/QosMath.h"
 #include "encode/KeyframePolicy.h"
 #include "encode/MfEncoder.h"
 #if LSC_WITH_FFMPEG
@@ -3458,6 +3459,29 @@ void testUpdateReleaseListPick() {
     check(!bad.found && !bad.error.isEmpty(), QStringLiteral("非数组响应解析为失败"), bad.error);
 }
 
+// ---------------------------------------------------------------- ABR 计数换算
+void testQosMath() {
+    std::printf("\n== ABR 丢包计数换算（乱序回退不得当成计数器重置） ==\n");
+
+    // 真机 991‰ 假丢包：TV 累计 lost 从 5000 回退到 4999（UDP 乱序），
+    // 旧实现取 4999 当窗口丢包；新实现增量必须是 0。
+    check(qosLostDelta(5000, 4999) == 0,
+          QStringLiteral("lost 回退 → 增量 0（绝不取全量）"));
+    check(qosLostDelta(5000, 5030) == 30, QStringLiteral("lost 前进 → 正常增量"));
+    check(qosLostDelta(0, 0) == 0, QStringLiteral("lost 零增量"));
+    check(qosLossPermille(400, qosLostDelta(5000, 4999)) == 0,
+          QStringLiteral("回退窗口算出的丢包率为 0"));
+
+    // recv 只在会话重连时重置：回退时用新值（全量），前进时做差。
+    check(qosRecvDelta(100, 90) == 90, QStringLiteral("recv 回退 → 会话重置语义"));
+    check(qosRecvDelta(100, 160) == 60, QStringLiteral("recv 前进 → 正常增量"));
+
+    check(qosLossPermille(900, 100) == 100, QStringLiteral("100/1000 → 100‰"));
+    check(qosLossPermille(0, 0) == 0, QStringLiteral("无样本 → 0"));
+    check(qosLossPermille(1, 9999) == 999, QStringLiteral("整数除法向下取整（999‰）"));
+    check(qosLossPermille(0, 100) == 1000, QStringLiteral("全丢 → 1000‰"));
+}
+
 // ---------------------------------------------------------------- main
 int main(int argc, char* argv[]) {
     setvbuf(stdout, nullptr, _IONBF, 0);  // 便于崩溃时保留输出
@@ -3485,6 +3509,7 @@ int main(int argc, char* argv[]) {
     testUpdateVersionCompare();
     testUpdateAssetPick();
     testUpdateReleaseListPick();
+    testQosMath();
     testDisplayMode();
     testCapture(skipCapture);
     testGdiCapture(skipCapture);

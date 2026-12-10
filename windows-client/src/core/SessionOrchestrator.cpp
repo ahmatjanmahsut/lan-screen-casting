@@ -2,6 +2,7 @@
 
 #include "encode/EncoderWorker.h"
 #include "encode/MfEncoder.h"
+#include "core/QosMath.h"
 #include "core/WindowsVirtualDisplayProvider.h"
 #include "net/ControlServer.h"
 #include "net/DiscoveryResponder.h"
@@ -81,6 +82,10 @@ struct SessionOrchestrator::Group {
     QVector<ControlSession*> members;
     QByteArray lastConfig;
     quint32 baseBitrate = 16000;
+    // 当前 ABR 目标码率 / 已下发的时间驱动 IDR 间隔（受 mutex 保护）：
+    // KEYFRAME_REQ 节流按它自适应（低码率时 IDR 更大、必须拉大间隔）。
+    quint32 currentKbps = 16000;
+    quint16 idrIntervalMs = 1000;
     mutable QMutex mutex;
 };
 
@@ -160,19 +165,20 @@ bool SessionOrchestrator::init(const QString& layoutPath, QString* error) {
         connect(m_feedback.get(), &FeedbackReceiver::keyframeRequested, this,
                 [this](quint32 sessionTag, quint8 reason) {
                     // TV 的 KEYFRAME_REQ（UDP 47824，100ms 重发 3 次 + TCP 回退）：
-                    // 服务端必须回一个 IDR，否则丢一次 IDR 就要等下一个 GOP——
-                    // 桌面静止时 fps 降到 2，60 帧 GOP 就是 30 秒黑屏。
-                    EncoderWorker* encoder = nullptr;
+                    // 服务端必须回一个 IDR，否则丢一次 IDR 就要等下一个 GOP。
+                    // 与 TCP 通道/ABR 共用 requestKeyframeForGroup() 的按码率自适应节流，
+                    // 避免 UDP+TCP 各自 1s 合成 ~2 个 IDR/秒（fps 抖动推手）。
+                    Group* group = nullptr;
                     {
                         QMutexLocker lock(&m_groupsMutex);
                         for (Group* g : m_groups) {
                             if (g->senders.contains(sessionTag)) {
-                                encoder = g->encoder;
+                                group = g;
                                 break;
                             }
                         }
                     }
-                    if (!encoder) {
+                    if (!group || !group->encoder) {
                         // 未开始串流 / 会话已关闭：忽略但留痕（接收侧已做 1s 合并）
                         qCInfo(lcOrchestrator).noquote()
                             << QStringLiteral(
@@ -182,10 +188,7 @@ bool SessionOrchestrator::init(const QString& layoutPath, QString* error) {
                                    .arg(sessionTag);
                         return;
                     }
-                    encoder->requestKeyframe();
-                    qCInfo(lcOrchestrator).noquote()
-                        << QStringLiteral("lsc.tx: 收到 KEYFRAME_REQ reason=%1 → 强制 IDR")
-                               .arg(reason);
+                    requestKeyframeForGroup(group, reason, "udp");
                 });
     }
 
@@ -883,21 +886,24 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
     const StreamConfig cfg = m_sessionConfig.value(sid);
     if (cfg.bitrateKbps == 0) return;
 
-    // TV 上报的是**累计**收包/丢包（按 packetSeq 跨度算，含"整帧全丢"这种组帧器看不见的丢失）。
-    // 服务端做差得到本间隔真实丢包率——v0.9.4 之前这个值从来没被传输，
-    // applyQos 读到的 lossPermille 恒为 0，降码率分支实际上是死代码。
-    quint32 lossPermille = stats.lossPermille;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+
+    // --- 1) 累计计数 → 本区间增量 ---
+    quint64 dRecv = 0;
+    quint64 dLostNet = 0;
+    bool haveSample = false;
     if (stats.recvPackets + stats.lostPackets > 0) {
         const QPair<quint64, quint64> prev =
             m_lastStatsCounters.value(sid, qMakePair<quint64, quint64>(0, 0));
-        const quint64 dRecv = stats.recvPackets >= prev.first ? stats.recvPackets - prev.first
-                                                             : stats.recvPackets;
-        const quint64 dLost = stats.lostPackets >= prev.second ? stats.lostPackets - prev.second
-                                                               : stats.lostPackets;
+        dRecv = qosRecvDelta(prev.first, stats.recvPackets);
+        // 关键修复（真机 991‰ 假丢包根因）：TV 的 lostPackets = expected - recv，
+        // UDP 乱序到达时 recv 会 +1 而 expected 不变 → 累计 lost 偶尔**回退**。
+        // 回退按 0 处理（旧代码把回退当"计数器重置"、取整个累计值，直接造成假丢包）。
+        const quint64 dLost = qosLostDelta(prev.second, stats.lostPackets);
         m_lastStatsCounters.insert(sid, qMakePair(stats.recvPackets, stats.lostPackets));
-        // 发送端主动丢弃的分片（队列裁剪/IDR 合并）**不是网络丢包**：它们分配了 packetSeq
-        // 却从未发出，TV 按 seq 跨度统计时必然记成 lost。不扣掉的话，本地限流造成的丢弃
-        // 会反过来推着 ABR 降码率，形成"越丢越低、越低越丢"的闭环（真机 1.3.6 冻结根因）。
+
+        // 发送端主动丢弃的分片（队列裁剪/IDR 合并）分配了 packetSeq 却从未发出，
+        // TV 按 seq 跨度会记成 lost —— 这不是网络丢包，必须扣除。
         quint64 senderDropped = 0;
         if (Group* qosGroup = groupOfSession(sid)) {
             quint64 totalDropped = 0;
@@ -912,67 +918,136 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
             senderDropped = totalDropped >= prevDropped ? totalDropped - prevDropped : totalDropped;
             m_lastSenderDroppedQueued.insert(sid, totalDropped);
         }
-        const quint64 dLostNet = dLost > senderDropped ? dLost - senderDropped : 0;
-        const quint64 total = dRecv + dLostNet;
-        // 样本太少（<20 包）时不足以判断，沿用上一轮结论
-        if (total >= 20) {
-            lossPermille = quint32(std::min<quint64>(1000, dLostNet * 1000 / total));
-        }
+        dLostNet = dLost > senderDropped ? dLost - senderDropped : 0;
+        haveSample = true;
     }
 
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    const qint64 last = m_lastQosMs.value(sid, 0);
-    // 降码率要快（1s 内响应），升码率要慢（至少 3s，且等丢包稳定），避免在临界点上震荡。
-    // 极端丢包（≥500‰，WiFi 拥塞）时 1s 也太慢：1.1.2 真机复现 16Mbps 链路丢 85%，
-    // 逐级 10%/20%/40% 降要 5-6 秒才到底，期间画面全黑。改成 250ms 立即砍半。
-    const bool wantDown = lossPermille > 30;
-    const qint64 minInterval = lossPermille >= 500 ? 250 : (wantDown ? 1000 : 3000);
-    if (now - last < minInterval) return;
+    // --- 2) 2s 评估窗：500ms 单样本不足以判定，临界点上会来回跳（真机 2000↔3000） ---
+    QosWindow& win = m_qosWindows[sid];
+    if (win.startMs == 0) win.startMs = now;
+    win.recv += dRecv;
+    win.lost += dLostNet;
+    if (now - win.startMs < 2000) return;
+
+    const quint64 total = win.recv + win.lost;
+    quint32 lossPermille = stats.lossPermille;
+    if (haveSample && total >= 20) {
+        lossPermille = qosLossPermille(win.recv, win.lost);
+    }
+    win.recv = 0;
+    win.lost = 0;
+    win.startMs = now;
 
     quint32 current = m_sessionBitrate.value(sid, cfg.bitrateKbps);
     const quint32 before = current;
+    bool down = false;
     if (lossPermille >= 500) {
         current = quint32(current * 0.5);       // 极端丢包：立即砍半（链路已不可用，优先恢复连通）
+        down = true;
     } else if (lossPermille >= 150) {
         current = quint32(current * 0.6);       // 严重丢包：直接砍到 6 折（WiFi 拥塞时最有效）
+        down = true;
     } else if (lossPermille >= 80) {
         current = quint32(current * 0.8);
+        down = true;
     } else if (lossPermille >= 30) {
         current = quint32(current * 0.9);
-    } else if (lossPermille <= 10 && current < cfg.bitrateKbps) {
-        // 恢复要够快：从 800kbps 每次 +64kbps 要爬 4 分钟，期间一直卡在低位（真机复现）。
-        // 干净窗口按 ×1.5 回升，约 15s 回到上限；真正拥塞时会立刻再次触发降档。
-        current = std::min<quint32>(cfg.bitrateKbps,
-                                    current + std::max<quint32>(512, current / 2));
+        down = true;
+    } else if (lossPermille <= 10 && current < cfg.bitrateKbps && total >= 20) {
+        // 升档迟滞：连续 2 个干净窗口（≈4s）且距上次降档 ≥5s 才 ×1.5 回升，
+        // 避免在阈值附近 2000↔3000 来回跳（真机 8 秒 4 次换挡）。
+        win.cleanWindows++;
+        if (win.cleanWindows >= 2 && now - win.lastDownMs >= 5000) {
+            current = std::min<quint32>(cfg.bitrateKbps,
+                                        current + std::max<quint32>(512, current / 2));
+            win.cleanWindows = 0;
+        }
+    } else {
+        win.cleanWindows = 0;
     }
+    if (down) {
+        win.cleanWindows = 0;
+        win.lastDownMs = now;
+    }
+
     // 地板按分辨率：1080p 的一个 IDR 约 150-180KB（≈1.4Mbit），码率低于约 2000kbps 时
     // 单帧就会超过 TV 的大帧超时（500-1200ms）→ 关键帧永远凑不齐 → 画面永久冻结。
     const quint32 floorKbps = cfg.height >= 1080 ? 2000u : (cfg.height >= 720 ? 1200u : 800u);
     current = std::max<quint32>(floorKbps, current);
+
+    Group* g = groupOfSession(sid);
+    if (g) {
+        // KEYFRAME_REQ 节流与自适应 IDR 间隔都读 group->currentKbps；码率没变也要同步。
+        QMutexLocker lock(&g->mutex);
+        g->currentKbps = current;
+    }
     if (current == before) return;
 
-    // 严重丢包（8%–15%）时画面多半已花；补一个 IDR 重建参考链。
-    // 超过 15% 不请求：关键帧是大突发，只会让拥塞更糟。
-    if (lossPermille >= 80 && lossPermille < 150) {
-        Group* g = groupOfSession(sid);
-        if (g && g->encoder) g->encoder->requestKeyframe();
+    // 8%–15% 丢包：画面多半已花，补一个 IDR 重建参考链（统一入口，按当前码率节流）。
+    if (lossPermille >= 80 && lossPermille < 150 && g) {
+        requestKeyframeForGroup(g, 2, "abr");
     }
 
     m_sessionBitrate.insert(sid, current);
     m_lastQosMs.insert(sid, now);
-    Group* g = groupOfSession(sid);
     if (!g) return;
     {
         QMutexLocker lock(&g->mutex);
         for (StreamSender* s : g->senders) s->updateBitrate(current);
     }
     g->encoder->setBitrate(current);
+
+    // 低码率下 IDR 相对带宽更贵（150KB 在 2Mbps 下要 0.6s）：拉长时间驱动 IDR，
+    // 把带宽还给 P 帧；恢复高码率后再放回 1s，保证丢关键帧后的恢复速度。
+    const quint16 wantIdrMs = current < 2500 ? 3000 : (current < 4500 ? 2000 : 1000);
+    {
+        QMutexLocker lock(&g->mutex);
+        if (g->idrIntervalMs != wantIdrMs) {
+            g->idrIntervalMs = wantIdrMs;
+            g->encoder->setKeyframeIntervalMs(wantIdrMs);
+        }
+    }
     qCInfo(lcOrchestrator).noquote()
-        << QStringLiteral("lsc.abr: 丢包 %1‰ → 码率 %2 → %3 kbps（配置上限 %4）")
+        << QStringLiteral("lsc.abr: 丢包 %1‰(2s窗) → 码率 %2 → %3 kbps"
+                          "（配置上限 %4，时间驱动 IDR %5ms）")
                .arg(lossPermille)
                .arg(before)
                .arg(current)
-               .arg(cfg.bitrateKbps);
+               .arg(cfg.bitrateKbps)
+               .arg(wantIdrMs);
+}
+
+void SessionOrchestrator::requestKeyframeForGroup(Group* group, quint8 reason, const char* via) {
+    if (!group || !group->encoder) return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    quint32 kbps = 16000;
+    {
+        QMutexLocker lock(&group->mutex);
+        kbps = group->currentKbps;
+    }
+    // 码率越低，一个 IDR 越贵：150KB 的 IDR 在 2Mbps 下要 0.6s，1s 间隔会把 P 帧挤光。
+    // UDP 反馈 + TCP 控制 + ABR 三个来源共用这一个节流窗口（原来 UDP/TCP 各自 1s，
+    // 实际合成 ~2 个 IDR/秒，是 fps 抖动的直接推手之一）。
+    const int minGapMs = reason == 1 ? 0 : (kbps < 2500 ? 3000 : (kbps < 4500 ? 2000 : 1000));
+    const qint64 last = m_lastKeyframeReqMs.value(group->key, 0);
+    if (reason != 1 && now - last < minGapMs) return;
+    m_lastKeyframeReqMs.insert(group->key, now);
+
+    group->encoder->requestKeyframe();
+    bool resentConfig = false;
+    if (auto cfg = group->encoder->configData(); !cfg.isEmpty()) {
+        QMutexLocker lock(&group->mutex);
+        for (auto it = group->senders.begin(); it != group->senders.end(); ++it) {
+            it.value()->resendConfig(cfg);
+        }
+        resentConfig = true;
+    }
+    qCInfo(lcOrchestrator).noquote()
+        << QStringLiteral("lsc.tx: KEYFRAME_REQ reason=%1 via=%2 → 强制 IDR%3（节流下限 %4ms）")
+               .arg(reason)
+               .arg(QString::fromLatin1(via))
+               .arg(resentConfig ? QStringLiteral(" + 重发 CONFIG") : QString())
+               .arg(minGapMs);
 }
 
 void SessionOrchestrator::onInputEvent(ControlSession* session, const proto::InputEventMsg& event,
@@ -985,36 +1060,8 @@ void SessionOrchestrator::onInputEvent(ControlSession* session, const proto::Inp
 }
 
 void SessionOrchestrator::onKeyframeRequest(ControlSession* session, quint8 reason) {
-    Group* g = groupOfSession(session ? session->sessionId() : 0);
-    if (!g || !g->encoder) return;
-    // 节流（真机根因，TV 1.1.2 日志）：WiFi 丢包 85% 时 TV 每个超时关键帧都发一次请求
-    // （frameId 各不相同，TV 端 1.1.3 才加全局限流），PC 每请求强制一个 300+ 分片的 IDR
-    // → 带宽被 IDR 吃光 → 丢包更重 → 更多请求 = 死亡螺旋。这里按 group 做 1s 全局限流：
-    // 高丢包时一次 IDR 就要 300ms+ 才能传完，1s 内再插第二个只会加剧拥塞。
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    const qint64 last = m_lastKeyframeReqMs.value(g->key, 0);
-    if (reason != 1 && now - last < 1000) {
-        return;   // reason=1（会话启动）不受限流：首帧必须立刻拿到 IDR
-    }
-    m_lastKeyframeReqMs.insert(g->key, now);
-    g->encoder->requestKeyframe();
-    // 黑屏根治：CONFIG 只在编码器首次产出参数集时发一次；硬件编码器后续强制 IDR
-    // 不带带内参数集，TV 若丢了首个 CONFIG（大帧 100+ 分片）将永远无人配置解码器。
-    // 收到 KEYFRAME_REQ 时把缓存的 CONFIG 一并重发（StreamSender 对 config 包连发 3 次）。
-    bool resentConfig = false;
-    if (auto cfg = g->encoder->configData(); !cfg.isEmpty()) {
-        QMutexLocker lock(&g->mutex);
-        for (auto it = g->senders.begin(); it != g->senders.end(); ++it) {
-            it.value()->resendConfig(cfg);
-        }
-        resentConfig = true;
-    }
-    // 日志必须反映**实际**发送内容：旧实现无论 cfg 是否为空都打印"+重发 CONFIG"，
-    // 真机排障时会把"CONFIG 从未产生"误读成"CONFIG 已重发但丢失"。
-    qCInfo(lcOrchestrator).noquote()
-        << QStringLiteral("lsc.tx: 收到 KEYFRAME_REQ reason=%1 → 强制 IDR%2")
-               .arg(reason)
-               .arg(resentConfig ? QStringLiteral(" + 重发 CONFIG") : QString());
+    // TCP 控制通道的 KEYFRAME_REQ：与 UDP 反馈、ABR 共用同一套按码率自适应的节流。
+    requestKeyframeForGroup(groupOfSession(session ? session->sessionId() : 0), reason, "tcp");
 }
 
 void SessionOrchestrator::onNack(ControlSession* session, quint32 frameId,

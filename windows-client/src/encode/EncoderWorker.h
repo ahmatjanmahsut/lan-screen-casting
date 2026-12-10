@@ -30,6 +30,8 @@ public:
 
     void enqueue(const CapturedFrame& frame);
     void setBitrate(quint32 kbps);
+    /** 时间驱动 IDR 间隔（低码率下 IDR 相对带宽更贵，ABR 会把它拉长到 2–3s） */
+    void setKeyframeIntervalMs(quint16 ms);
     // 下一次编码帧强制 IDR（KEYFRAME_REQ / QoS / 会话加入）。
     void requestKeyframe();
     // 首帧冗余：会话开始后连续 count 个 IDR，相邻间隔 ≥ KeyframePolicy 的 burstSpacingMs。
