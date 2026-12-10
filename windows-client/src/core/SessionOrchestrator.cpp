@@ -904,13 +904,18 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     const qint64 last = m_lastQosMs.value(sid, 0);
-    // 降码率要快（1s 内响应），升码率要慢（至少 3s，且等丢包稳定），避免在临界点上震荡
+    // 降码率要快（1s 内响应），升码率要慢（至少 3s，且等丢包稳定），避免在临界点上震荡。
+    // 极端丢包（≥500‰，WiFi 拥塞）时 1s 也太慢：1.1.2 真机复现 16Mbps 链路丢 85%，
+    // 逐级 10%/20%/40% 降要 5-6 秒才到底，期间画面全黑。改成 250ms 立即砍半。
     const bool wantDown = lossPermille > 30;
-    if (now - last < (wantDown ? 1000 : 3000)) return;
+    const qint64 minInterval = lossPermille >= 500 ? 250 : (wantDown ? 1000 : 3000);
+    if (now - last < minInterval) return;
 
     quint32 current = m_sessionBitrate.value(sid, cfg.bitrateKbps);
     const quint32 before = current;
-    if (lossPermille >= 150) {
+    if (lossPermille >= 500) {
+        current = quint32(current * 0.5);       // 极端丢包：立即砍半（链路已不可用，优先恢复连通）
+    } else if (lossPermille >= 150) {
         current = quint32(current * 0.6);       // 严重丢包：直接砍到 6 折（WiFi 拥塞时最有效）
     } else if (lossPermille >= 80) {
         current = quint32(current * 0.8);
@@ -958,6 +963,16 @@ void SessionOrchestrator::onInputEvent(ControlSession* session, const proto::Inp
 void SessionOrchestrator::onKeyframeRequest(ControlSession* session, quint8 reason) {
     Group* g = groupOfSession(session ? session->sessionId() : 0);
     if (!g || !g->encoder) return;
+    // 节流（真机根因，TV 1.1.2 日志）：WiFi 丢包 85% 时 TV 每个超时关键帧都发一次请求
+    // （frameId 各不相同，TV 端 1.1.3 才加全局限流），PC 每请求强制一个 300+ 分片的 IDR
+    // → 带宽被 IDR 吃光 → 丢包更重 → 更多请求 = 死亡螺旋。这里按 group 做 1s 全局限流：
+    // 高丢包时一次 IDR 就要 300ms+ 才能传完，1s 内再插第二个只会加剧拥塞。
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 last = m_lastKeyframeReqMs.value(g->key, 0);
+    if (reason != 1 && now - last < 1000) {
+        return;   // reason=1（会话启动）不受限流：首帧必须立刻拿到 IDR
+    }
+    m_lastKeyframeReqMs.insert(g->key, now);
     g->encoder->requestKeyframe();
     // 黑屏根治：CONFIG 只在编码器首次产出参数集时发一次；硬件编码器后续强制 IDR
     // 不带带内参数集，TV 若丢了首个 CONFIG（大帧 100+ 分片）将永远无人配置解码器。

@@ -16,6 +16,17 @@ class FrameAssembler(private val fragSize: Int, private val callback: Callback) 
         private const val FRAME_TIMEOUT_MS = 60L             // 基准帧超时
         private const val FRAME_TIMEOUT_MIN_MS = 40L
         private const val FRAME_TIMEOUT_MAX_MS = 100L
+        /**
+         * 大帧超时下限（真机根因，1.1.2 日志）：
+         * 1080p60 H.265 关键帧约 300-400 分片（≥ 348KB），PC 端 token bucket 按码率摊开发送
+         * （16Mbps ≈ 1400 包/秒），单帧传完需 250-350ms；而统一超时上限只有 100ms →
+         * 每个关键帧都"必然超时"，组帧器在分片还没发完时就把它判死并触发 KEYFRAME_REQ，
+         * 形成 IDR 风暴（关键帧永远缺 150+ 片，黑屏）。
+         * 超时改为按分片数自适应：大帧给足接收时间，小帧保持低延迟。
+         */
+        private const val LARGE_FRAME_FRAG_THRESHOLD = 100  // 超过此分片数视为大帧
+        private const val LARGE_FRAME_TIMEOUT_MIN_MS = 500L  // 大帧超时下限
+        private const val LARGE_FRAME_TIMEOUT_MAX_MS = 1200L // 大帧超时上限
     }
 
     interface Callback {
@@ -51,6 +62,21 @@ class FrameAssembler(private val fragSize: Int, private val callback: Callback) 
             lostPermille > 20 -> FRAME_TIMEOUT_MS
             else -> FRAME_TIMEOUT_MIN_MS
         }
+    }
+
+    /**
+     * 按分片数算超时：大帧（关键帧/CONFIG）给足接收时间。
+     * 小帧（< LARGE_FRAME_FRAG_THRESHOLD 分片）沿用自适应 timeoutMs。
+     */
+    private fun timeoutFor(frame: PendingFrame): Long {
+        if (frame.fragCount <= LARGE_FRAME_FRAG_THRESHOLD) return timeoutMs
+        // 大帧：按当前丢包率在 [500, 1200]ms 间取值（丢包越高越宽容）
+        val adaptive = if (timeoutMs >= FRAME_TIMEOUT_MAX_MS) {
+            LARGE_FRAME_TIMEOUT_MAX_MS
+        } else {
+            LARGE_FRAME_TIMEOUT_MIN_MS
+        }
+        return adaptive
     }
 
     @Synchronized
@@ -122,7 +148,7 @@ class FrameAssembler(private val fragSize: Int, private val callback: Callback) 
         val timeouts = mutableListOf<TimedOutFrame>()
         while (it.hasNext()) {
             val (frameId, frame) = it.next()
-            if (now - frame.createdAt > timeoutMs) {
+            if (now - frame.createdAt > timeoutFor(frame)) {
                 val missing = frame.received.indices.filter { i -> !frame.received[i] }
                 it.remove()
                 timeouts.add(TimedOutFrame(frameId, frame.fragCount, missing.toIntArray(), frame.keyframe))

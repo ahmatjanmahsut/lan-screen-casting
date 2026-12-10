@@ -25,6 +25,16 @@ class FeedbackSender(
     companion object {
         /** 头 20 + HMAC 8 = 28B，512-28 = 484B → 3872 分片 */
         private const val MAX_NACK_FRAGMENTS = 3872
+        /**
+         * 关键帧请求全局最小间隔（跨 frameId）。
+         *
+         * 真机根因（1.1.2 日志）：WiFi 丢包 85% 时，每个超时的关键帧（frameId 各不相同）
+         * 都触发一次 requestKeyframe，KeyframeRequestGate 只按 frameId 限流（每帧 2 次），
+         * 于是每秒 8-10 个不同 frameId 的请求打给 PC；PC 每请求强制一个 300+ 分片的 IDR，
+         * 带宽被 IDR 吃光 → 丢包更重 → 更多请求 = 死亡螺旋（rx pps 从 900 掉到 140，
+         * 关键帧永远缺 150+ 片）。全局 1s 限流把 IDR 突发压回 ≤1 个/秒，给链路留出恢复窗口。
+         */
+        private const val KEYFRAME_GLOBAL_INTERVAL_MS = 1000L
     }
 
     private var socket: DatagramSocket? = null
@@ -124,8 +134,22 @@ class FeedbackSender(
         pendingNacks.add(PendingNack(frameId, bitmap, maxSends = 1))
     }
 
-    /** 关键帧请求：立即发；100ms/200ms 无 IDR 再发，仍无则回退 TCP。 */
+    /** 关键帧请求：立即发；100ms/200ms 无 IDR 再发，仍无则回退 TCP。
+     *
+     *  全局限流（KEYFRAME_GLOBAL_INTERVAL_MS）：距上次请求不足 1s 时整个请求（含重发排程与
+     *  TCP 回退）直接丢弃——高丢包下"多 frameId 各自请求"是 IDR 风暴的源头。
+     *  exception：reason=1（会话启动）不受限流，首次必须立刻拿到 IDR。
+     */
     fun requestKeyframe(reason: Int) {
+        val now = System.currentTimeMillis()
+        if (reason != 1) {
+            val last = lastKeyframeReqMs
+            if (last != 0L && now - last < KEYFRAME_GLOBAL_INTERVAL_MS) {
+                throttledKeyframeReqs++
+                return
+            }
+        }
+        lastKeyframeReqMs = now
         sendKeyframeOnce(reason)
         val sch = scheduler
         sch?.schedule({ sendKeyframeOnce(reason) }, 100, TimeUnit.MILLISECONDS)
@@ -133,6 +157,16 @@ class FeedbackSender(
             sendKeyframeOnce(reason)
             onTcpKeyframeFallback?.invoke(reason)
         }, 200, TimeUnit.MILLISECONDS)
+    }
+
+    /** 被全局限流丢弃的关键帧请求数（诊断用） */
+    @Volatile var throttledKeyframeReqs: Long = 0L
+        private set
+    @Volatile private var lastKeyframeReqMs: Long = 0L
+
+    /** 新会话：清限流窗口（会话开始的第一帧必须立刻请求） */
+    fun resetKeyframeThrottle() {
+        lastKeyframeReqMs = 0L
     }
 
     private fun sendKeyframeOnce(reason: Int) {

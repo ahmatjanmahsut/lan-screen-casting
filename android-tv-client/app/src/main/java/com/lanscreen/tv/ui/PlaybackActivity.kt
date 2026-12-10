@@ -541,6 +541,8 @@ class PlaybackActivity : AppCompatActivity() {
                 r.applySession(tag, keys)
                 feedback?.setSession(tag, keys.ctrlKeyC2S)
                 feedback?.retarget(session.currentHost(), feedbackPort)
+                // 新会话：清关键帧请求限流窗口（否则首帧 IDR 请求会被上一会话的 1s 窗口挡掉）
+                feedback?.resetKeyframeThrottle()
                 // 注入会话后立即主动请求一次 IDR（黑屏根治）：
                 // 首帧可能在 socket/密钥就绪前发出，缺片或漏收后只能等下一个 GOP；
                 // 等 KEYFRAME_REQ 立即发，100ms/200ms 无 IDR 自动回退 TCP（覆盖该竞态）。
