@@ -94,9 +94,11 @@ object AppLog {
 
     /** 关键状态事件：写文件 + Log.i（logcat 采集通道会过滤本 tag 防重复） */
     fun event(category: String, message: String) {
-        val line = "[${tsFmt.format(Date())}] [$category] $message"
         Log.i(TAG, "[$category] $message")
-        synchronized(lock) { writeLineLocked(line) }
+        // SimpleDateFormat 非线程安全：格式化必须在 lock 内（调用方来自任意线程）
+        synchronized(lock) {
+            writeLineLocked("[${tsFmt.format(Date())}] [$category] $message")
+        }
     }
 
     /** 会话开始时切换上报端点（连接哪台 PC 就传给哪台） */
