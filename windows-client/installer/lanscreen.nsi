@@ -4,7 +4,7 @@
 
 !define APPNAME "LanScreen Windows Client"
 !define COMPANYNAME "LanScreen"
-!define APPVERSION "1.3.0"
+!define APPVERSION "1.3.1"
 !define APPGUID "{{8F2A9E4D-6C31-4B7A-9D58-1A2B3C4D5E6F}}"
 !define EXENAME "lanscreen.exe"
 
@@ -27,6 +27,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 !include "TextFunc.nsh"
 !include "LogicLib.nsh"
+!include "x64.nsh"
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${NSISDIR}\Contrib\Graphics\Icons\modern-install.ico"
@@ -121,8 +122,13 @@ Section "VirtualDisplay" SEC_VDD
   ${EndIf}
 
   DetailPrint "注册虚拟显示器驱动包..."
+  ; 本安装器是 32 位进程：pnputil.exe 只有 64 位版本（SysWOW64 里没有），
+  ; 不关 WOW64 文件系统重定向的话 CreateProcess 解析到 SysWOW64\pnputil.exe
+  ; 直接失败，nsExec 推入 "error"。certutil 在 SysWOW64 有副本所以不受影响。
+  ${DisableX64FSRedirection}
   nsExec::ExecToLog 'pnputil /add-driver "$INSTDIR\driver\MttVDD.inf" /install'
   Pop $0
+  ${EnableX64FSRedirection}
   ${If} $0 != 0
   ${AndIf} $0 != 3010
     StrCpy $R1 "注册虚拟显示器驱动包"
@@ -206,8 +212,10 @@ Section "Uninstall"
   ; 兼容兜底：按 pnputil 语法再删一次。/uninstall /force 会先断开设备再删包；
   ; 部分系统只接受驱动仓库发布名（oem#.inf），失败无害。
   ${If} ${FileExists} "$INSTDIR\driver\MttVDD.inf"
+    ${DisableX64FSRedirection}
     nsExec::ExecToLog 'pnputil /delete-driver "$INSTDIR\driver\MttVDD.inf" /uninstall /force'
     Pop $0
+    ${EnableX64FSRedirection}
     ${If} $0 != 0
       DetailPrint "提示：pnputil 删除驱动包未成功（退出码 $0），驱动可能已由 nefcon 清理"
     ${EndIf}
