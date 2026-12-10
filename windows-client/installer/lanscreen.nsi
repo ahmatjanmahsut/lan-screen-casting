@@ -129,10 +129,18 @@ Section "VirtualDisplay" SEC_VDD
   nsExec::ExecToLog 'pnputil /add-driver "$INSTDIR\driver\MttVDD.inf" /install'
   Pop $0
   ${EnableX64FSRedirection}
+  ; 259 (ERROR_NO_MORE_ITEMS) 是**良性**状态：驱动包已在 store 里且设备上的驱动已是最新，
+  ; "已添加驱动程序包数: 0" → 没有需要新装的设备。真机复现（1.3.4 重装）：覆盖安装时
+  ; pnputil 必返 259，旧逻辑只放行 0/3010 → 报"退出码 259"中止，而驱动其实完全正常
+  ; （ROOT\DISPLAY\0000 Status=OK）。259/3010 一律放行，后续 nefcon 步骤会校验真实绑定。
   ${If} $0 != 0
   ${AndIf} $0 != 3010
+  ${AndIf} $0 != 259
     StrCpy $R1 "注册虚拟显示器驱动包"
     Call VddInstallFailed
+  ${EndIf}
+  ${If} $0 == 259
+    DetailPrint "驱动包已存在且为最新（pnputil 259），跳过重复注册"
   ${EndIf}
 
   ; 幂等创建 Root\MttVDD：--no-duplicates 在设备已存在时直接返回成功，比只信
@@ -141,8 +149,10 @@ Section "VirtualDisplay" SEC_VDD
   DetailPrint "创建虚拟显示设备..."
   nsExec::ExecToLog '"$INSTDIR\driver\nefconc.exe" --create-device-node --hardware-id "Root\MttVDD" --class-name Display --class-guid 4D36E968-E325-11CE-BFC1-08002BE10318 --no-duplicates'
   Pop $0
+  ; 259 同为"无事可做"（设备已存在）；nefcon 实测成功返 0，但幂等重装时个别版本会返 259。
   ${If} $0 != 0
   ${AndIf} $0 != 3010
+  ${AndIf} $0 != 259
     StrCpy $R1 "创建虚拟显示设备"
     Call VddInstallFailed
   ${EndIf}
@@ -154,12 +164,22 @@ Section "VirtualDisplay" SEC_VDD
   Pop $0
   ${If} $0 != 0
   ${AndIf} $0 != 3010
+  ${AndIf} $0 != 259
     StrCpy $R1 "把驱动绑定到虚拟显示设备"
     Call VddInstallFailed
   ${EndIf}
   ${If} $0 == 3010
     DetailPrint "驱动已安装，需要重启后虚拟显示器才会出现"
   ${EndIf}
+
+  ; 最终存在性校验（不只信退出码）：设备节点必须真的在注册表里。
+  ; 上面三步都放行了 259（"无事可做"），若驱动实际没绑上这里才是真正的失败点。
+  ReadRegStr $1 HKLM "SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY\0000" "DeviceDesc"
+  ${If} $1 == ""
+    StrCpy $R1 "虚拟显示设备节点不存在（驱动未绑定）"
+    Call VddInstallFailed
+  ${EndIf}
+  DetailPrint "虚拟显示设备已就绪：$1"
 
   ; 驱动从 <VDDPATH>\option.txt 读取可用分辨率；给 TV 常用档位
   CreateDirectory "C:\VirtualDisplayDriver"
