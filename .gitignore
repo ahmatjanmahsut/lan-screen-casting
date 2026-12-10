@@ -21,6 +21,20 @@ vcpkg_installed/
 *.obj
 *.o
 *.so
+*.class
+*.dex
+*.jar
+
+# ---- 解包/反编译残留（android.jar、jdk 源码包等解出来的东西） ----
+android-tv-client/java/
+android-tv-client/android/
+android-tv-client/javax/
+android-tv-client/dalvik/
+android-tv-client/org/
+android-tv-client/ojluni/
+android-tv-client/META-INF/
+android-tv-client/NOTICES/
+android-tv-client/jdk17-new/
 
 # ---- 日志与临时 ----
 *.log
