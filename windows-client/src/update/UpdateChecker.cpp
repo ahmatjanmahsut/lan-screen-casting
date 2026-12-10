@@ -39,8 +39,12 @@ QString stripVersionPrefix(const QString& text) {
 UpdateChecker::UpdateChecker(QObject* parent) : QObject(parent) {}
 
 QString UpdateChecker::releaseApiUrl() {
+    // 不能用 releases/latest：本仓库同时发布 android-v*（android-ci.yml），latest 是跨平台
+    // 共享的，Android release 更新时 latest 的 tag_name 会是 android-vX.Y.Z，Windows 端
+    // 解析版本号直接失败（真机复现："无法从 tag_name android-v1.1.1 解析版本号"）。
+    // 拉 /releases 列表（每页 30 条，按发布时间倒序），取其中最新的 windows-v* release。
     return QStringLiteral(
-        "https://api.github.com/repos/ahmatjanmahsut/lan-screen-casting/releases/latest");
+        "https://api.github.com/repos/ahmatjanmahsut/lan-screen-casting/releases?per_page=30");
 }
 
 QString UpdateChecker::currentVersion() {
@@ -157,6 +161,37 @@ UpdateRelease UpdateChecker::parseReleaseJson(const QByteArray& json, QString* e
     return release;
 }
 
+UpdateRelease UpdateChecker::pickWindowsRelease(const QByteArray& json, QString* error) {
+    UpdateRelease none;
+    QJsonParseError parseError{};
+    const QJsonDocument doc = QJsonDocument::fromJson(json, &parseError);
+    if (doc.isNull() || !doc.isArray()) {
+        none.error = QStringLiteral("Release 列表无法解析：%1").arg(parseError.errorString());
+        if (error) *error = none.error;
+        return none;
+    }
+
+    // 按 GitHub 返回顺序（最新优先）找第一个 windows-v* release，跳过 android-v* 与
+    // 其它平台/预览 tag（v0.9.5-preview 之类无 windows- 前缀但能解析出版本号的也不能要）。
+    for (const QJsonValue& value : doc.array()) {
+        const QJsonObject obj = value.toObject();
+        const QString tag = obj.value(QStringLiteral("tag_name")).toString();
+        if (!tag.startsWith(QStringLiteral("windows-"), Qt::CaseInsensitive)) continue;
+        if (obj.value(QStringLiteral("draft")).toBool()) continue;
+
+        // 复用单 release 解析：tag/asset 选择/版本号规则完全一致
+        const QByteArray single = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+        UpdateRelease release = parseReleaseJson(single, error);
+        if (release.found) return release;
+        // 找到 windows-v* 但没有可用 exe：明确报错而不是继续翻更旧的（更旧的一定更旧）
+        return release;
+    }
+
+    none.error = QStringLiteral("没有找到 windows-v* release");
+    if (error) *error = none.error;
+    return none;
+}
+
 void UpdateChecker::check() {
     if (m_inFlight) return;
     if (!m_net) m_net = new QNetworkAccessManager(this);
@@ -190,7 +225,7 @@ void UpdateChecker::check() {
             return;
         }
 
-        release = parseReleaseJson(body);
+        release = pickWindowsRelease(body);
         emit finished(release);
     });
 }

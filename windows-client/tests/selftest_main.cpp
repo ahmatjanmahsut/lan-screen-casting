@@ -3329,6 +3329,52 @@ void testUpdateAssetPick() {
     check(!missing.found && !missing.error.isEmpty(), QStringLiteral("404 响应解析为失败"), missing.error);
 }
 
+void testUpdateReleaseListPick() {
+    std::printf("\n== 在线更新：/releases 列表挑 windows-v* ==\n");
+
+    // 真机 bug 复现（1.3.2）：latest 是跨平台共享的，android-v1.1.1 发布后
+    // releases/latest 的 tag_name 变成 android-v1.1.1 → Windows 端解析版本号失败。
+    // 修复后走 /releases 列表，必须跳过 android-v* 取最新的 windows-v*。
+    const QByteArray listJson = QByteArray(R"JSON([
+  {"tag_name": "android-v1.1.3", "draft": false,
+   "assets": [{"name": "app-release.apk", "browser_download_url": "https://example.invalid/app.apk", "size": 1}]},
+  {"tag_name": "windows-v1.3.3", "draft": false,
+   "assets": [{"name": "LanScreen-Setup-1.3.3.exe", "browser_download_url": "https://example.invalid/LanScreen-Setup-1.3.3.exe", "size": 99}]},
+  {"tag_name": "windows-v1.3.2", "draft": false,
+   "assets": [{"name": "LanScreen-Setup-1.3.2.exe", "browser_download_url": "https://example.invalid/LanScreen-Setup-1.3.2.exe", "size": 88}]}
+])JSON");
+
+    QString error;
+    const UpdateRelease picked = UpdateChecker::pickWindowsRelease(listJson, &error);
+    check(picked.found, QStringLiteral("列表里挑到 windows release"), error);
+    check(picked.version == QStringLiteral("1.3.3"),
+          QStringLiteral("跳过 android-v1.1.3 取最新 windows-v1.3.3"), picked.version);
+    check(picked.downloadUrl.endsWith(QStringLiteral("LanScreen-Setup-1.3.3.exe")),
+          QStringLiteral("安装包直链正确"), picked.downloadUrl);
+
+    // 只有 android release：必须明确失败，不能拿 android tag 硬解析
+    const QByteArray androidOnly = QByteArray(R"JSON([
+  {"tag_name": "android-v1.1.3", "draft": false,
+   "assets": [{"name": "app-release.apk", "browser_download_url": "https://example.invalid/app.apk"}]}
+])JSON");
+    const UpdateRelease none = UpdateChecker::pickWindowsRelease(androidOnly, nullptr);
+    check(!none.found && !none.error.isEmpty(),
+          QStringLiteral("列表里没有 windows-v* 时报错"), none.error);
+
+    // 列表里 windows release 是 draft：跳过（草稿不可下载）
+    const QByteArray draftOnly = QByteArray(R"JSON([
+  {"tag_name": "windows-v1.3.4", "draft": true,
+   "assets": [{"name": "LanScreen-Setup-1.3.4.exe", "browser_download_url": "https://example.invalid/x.exe"}]}
+])JSON");
+    const UpdateRelease draft = UpdateChecker::pickWindowsRelease(draftOnly, nullptr);
+    check(!draft.found, QStringLiteral("draft release 被跳过"));
+
+    // 非数组（单对象 / 错误响应）：不得崩溃
+    const UpdateRelease bad = UpdateChecker::pickWindowsRelease(
+        QByteArray(R"JSON({"message": "Not Found"})JSON"), nullptr);
+    check(!bad.found && !bad.error.isEmpty(), QStringLiteral("非数组响应解析为失败"), bad.error);
+}
+
 // ---------------------------------------------------------------- main
 int main(int argc, char* argv[]) {
     setvbuf(stdout, nullptr, _IONBF, 0);  // 便于崩溃时保留输出
@@ -3355,6 +3401,7 @@ int main(int argc, char* argv[]) {
     testLayout();
     testUpdateVersionCompare();
     testUpdateAssetPick();
+    testUpdateReleaseListPick();
     testDisplayMode();
     testCapture(skipCapture);
     testGdiCapture(skipCapture);

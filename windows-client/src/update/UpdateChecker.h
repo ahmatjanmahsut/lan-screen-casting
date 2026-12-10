@@ -43,8 +43,12 @@ public:
     // 从 assets 里挑安装包：优先 "LanScreen-Setup-*.exe"，退化到名字含 setup 的 .exe。
     static QString pickAssetUrl(const QJsonArray& assets, qint64* size = nullptr,
                                 QString* assetName = nullptr);
-    // 解析 releases/latest 的 JSON（纯函数，不联网）。
+    // 解析单个 release 对象的 JSON（纯函数，不联网）。
     static UpdateRelease parseReleaseJson(const QByteArray& json, QString* error = nullptr);
+    // 从 /releases 列表 JSON 里挑最新的 windows-v* release（纯函数，不联网）。
+    // 跳过 android-v* / 预览 tag —— latest 是跨平台共享的，Android 发版后 Windows 端
+    // 必须自己过滤，否则会拿 android tag 解析版本号而失败。
+    static UpdateRelease pickWindowsRelease(const QByteArray& json, QString* error = nullptr);
 
     // 异步检查；无论成功失败都会发一次 finished（失败时 release.error 非空）。
     void check();
