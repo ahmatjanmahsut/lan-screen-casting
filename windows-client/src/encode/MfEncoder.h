@@ -79,6 +79,9 @@ private:
     bool pumpOnce(int waitMs);
     bool deliverSample(void* sample);
     void handleStreamChange();
+    // 读输出媒体类型的 MF_MT_MPEG_SEQUENCE_HEADER 并转 Annex-B（微软 HEVC/H.264 MFT
+    // 只把 VPS/SPS/PPS 放这里，样本里没有）；不可用时返回空。
+    QByteArray readOutputSequenceHeader();
     bool ensureInputSample(ID3D11Texture2D* texture, qint64 ptsUs, quint64 frameId);
     // 采集直出的 CPU NV12（stride == width）→ IMFSample 系统内存 buffer（无 D3D 往返）。
     bool ensureCpuNv12Sample(const QByteArray& nv12, qint64 ptsUs, quint64 frameId);
@@ -111,6 +114,10 @@ private:
     quint32 m_mftToken = 0;
     bool m_started = false;
     QByteArray m_configData;
+    // 输出媒体类型上的参数集（Annex-B；部分 MFT 只在这里给 VPS/SPS/PPS）。
+    // 有些编码器要等首次 ProcessOutput 后才把属性补到输出类型上，因此允许少量重读。
+    QByteArray m_outputSequenceHeader;
+    int m_headerRefreshAttempts = 0;
     bool m_configSent = false;
     bool m_lastWasKey = false;
     Codec m_actualCodec = Codec::H264;

@@ -977,14 +977,20 @@ void SessionOrchestrator::onKeyframeRequest(ControlSession* session, quint8 reas
     // 黑屏根治：CONFIG 只在编码器首次产出参数集时发一次；硬件编码器后续强制 IDR
     // 不带带内参数集，TV 若丢了首个 CONFIG（大帧 100+ 分片）将永远无人配置解码器。
     // 收到 KEYFRAME_REQ 时把缓存的 CONFIG 一并重发（StreamSender 对 config 包连发 3 次）。
+    bool resentConfig = false;
     if (auto cfg = g->encoder->configData(); !cfg.isEmpty()) {
         QMutexLocker lock(&g->mutex);
         for (auto it = g->senders.begin(); it != g->senders.end(); ++it) {
             it.value()->resendConfig(cfg);
         }
+        resentConfig = true;
     }
+    // 日志必须反映**实际**发送内容：旧实现无论 cfg 是否为空都打印"+重发 CONFIG"，
+    // 真机排障时会把"CONFIG 从未产生"误读成"CONFIG 已重发但丢失"。
     qCInfo(lcOrchestrator).noquote()
-        << QStringLiteral("lsc.tx: 收到 KEYFRAME_REQ reason=%1 → 强制 IDR + 重发 CONFIG").arg(reason);
+        << QStringLiteral("lsc.tx: 收到 KEYFRAME_REQ reason=%1 → 强制 IDR%2")
+               .arg(reason)
+               .arg(resentConfig ? QStringLiteral(" + 重发 CONFIG") : QString());
 }
 
 void SessionOrchestrator::onNack(ControlSession* session, quint32 frameId,

@@ -431,6 +431,30 @@ class VideoDecoder(private val surface: Surface) {
     /** 解码器是否已成功 configure（黑屏排查：区分"没配置"与"配置了没出帧"） */
     fun isConfigured(): Boolean = running.get()
 
+    /**
+     * 当前解码器是否已按**完全相同**的参数（mime/尺寸/csd）配置。
+     *
+     * 用途：PC 现在会在每个 IDR 前补发 CONFIG（防首包丢失），若每收到一个 CONFIG 都
+     * configure()，解码器会被每秒重建 1~2 次，画面永远起不来。csd 不变时跳过重建。
+     * csd 为 null/空 表示"无 csd 兜底配置"，与已应用的空 csd 等价。
+     */
+    @Synchronized
+    fun isConfiguredFor(codecPref: Codec, width: Int, height: Int, csd0: ByteArray?): Boolean {
+        if (codec == null || !running.get()) return false
+        val mime = when (codecPref) {
+            Codec.H265 -> "video/hevc"
+            Codec.H264 -> "video/avc"
+            else -> return false
+        }
+        if (currentMime != mime || lastWidth != width || lastHeight != height) return false
+        val applied = lastCsd
+        return if (csd0 == null || csd0.isEmpty()) {
+            applied == null || applied.isEmpty()
+        } else {
+            applied != null && applied.contentEquals(csd0)
+        }
+    }
+
     @Synchronized
     private fun releaseCodecLocked() {
         try { codec?.stop() } catch (_: Exception) {}

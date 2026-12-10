@@ -681,7 +681,11 @@ bool MfEncoder::configureTransform() {
             IMFMediaType* in = makeInputType();
             hr = in ? m_mft->SetInputType(0, in, 0) : E_OUTOFMEMORY;
             if (in) in->Release();
-            if (SUCCEEDED(hr)) return true;
+            if (SUCCEEDED(hr)) {
+                // 参数集可能只在输出媒体类型的属性里（微软 HEVC/H.264 MFT），这里取一次
+                m_outputSequenceHeader = readOutputSequenceHeader();
+                return true;
+            }
             last = hr;
         } else {
             last = hr;
@@ -696,7 +700,10 @@ bool MfEncoder::configureTransform() {
             IMFMediaType* out = makeOutputType();
             hr = out ? m_mft->SetOutputType(0, out, 0) : E_OUTOFMEMORY;
             if (out) out->Release();
-            if (SUCCEEDED(hr)) return true;
+            if (SUCCEEDED(hr)) {
+                m_outputSequenceHeader = readOutputSequenceHeader();
+                return true;
+            }
             last = hr;
         } else {
             last = hr;
@@ -921,12 +928,58 @@ bool MfEncoder::pumpOnce(int waitMs) {
     return true;
 }
 
+QByteArray MfEncoder::readOutputSequenceHeader() {
+    // 微软文档：MF_MT_MPEG_SEQUENCE_HEADER 对 h264 是 SPS/PPS、h265 是 VPS/SPS/PPS，
+    // 且为带起始码的 Annex-B。微软 HEVCVideoExtensionEncoder 的输出样本里没有参数集，
+    // 只在该属性上提供——不读它 CONFIG 就永远为空（真机黑屏根因）。
+    auto readFrom = [](IMFMediaType* type) -> QByteArray {
+        if (!type) return {};
+        QByteArray blob;
+        UINT32 size = 0;
+        if (SUCCEEDED(type->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &size)) && size > 0) {
+            blob.resize(int(size));
+            UINT32 actual = 0;
+            if (SUCCEEDED(type->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER,
+                                        reinterpret_cast<UINT8*>(blob.data()), size, &actual))) {
+                blob.resize(int(actual));
+            } else {
+                blob.clear();
+            }
+        }
+        return blob;
+    };
+    // 优先当前输出类型；个别编码器只在 available type 上带该属性，兜底再取一次。
+    QByteArray blob;
+    IMFMediaType* type = nullptr;
+    if (SUCCEEDED(m_mft->GetOutputCurrentType(0, &type)) && type) {
+        blob = readFrom(type);
+        type->Release();
+    }
+    if (blob.isEmpty() && SUCCEEDED(m_mft->GetOutputAvailableType(0, 0, &type)) && type) {
+        blob = readFrom(type);
+        type->Release();
+    }
+    if (blob.isEmpty()) return {};
+
+    const QByteArray annexB = codec::sequenceHeaderToAnnexB(m_actualCodec, blob);
+    if (annexB.isEmpty()) {
+        qCWarning(lcMf) << "输出类型参数集格式无法识别，按无 CONFIG 处理 size=" << blob.size();
+        return {};
+    }
+    if (!codec::isAnnexB(blob)) {
+        qCInfo(lcMf) << "输出类型参数集为 avcC/hvcC 记录 → Annex-B size=" << annexB.size();
+    }
+    return annexB;
+}
+
 void MfEncoder::handleStreamChange() {
     IMFMediaType* type = nullptr;
     if (SUCCEEDED(m_mft->GetOutputAvailableType(0, 0, &type)) && type) {
         m_mft->SetOutputType(0, type, 0);
         type->Release();
     }
+    // 流格式变化后输出类型可能换了参数集（分辨率/档次变化），重新读一次
+    m_outputSequenceHeader = readOutputSequenceHeader();
 }
 
 bool MfEncoder::ensureInputSample(ID3D11Texture2D* texture, qint64 ptsUs, quint64 frameId) {
@@ -1038,7 +1091,21 @@ bool MfEncoder::deliverSample(void* samplePtr) {
     const QVector<QByteArray> nals = codec::splitNalUnits(bitstream);
     if (nals.isEmpty()) return false;
 
-    const QByteArray cfg = codec::extractConfig(m_actualCodec, nals);
+    QByteArray cfg = codec::extractConfig(m_actualCodec, nals);
+    if (cfg.isEmpty() && m_outputSequenceHeader.isEmpty() && m_headerRefreshAttempts < 3) {
+        // 部分 MFT 要等首次 ProcessOutput 之后才把参数集补到输出类型上：少量重读。
+        ++m_headerRefreshAttempts;
+        m_outputSequenceHeader = readOutputSequenceHeader();
+    }
+    if (cfg.isEmpty() && !m_outputSequenceHeader.isEmpty()) {
+        // 样本里不带 VPS/SPS/PPS（微软 HEVCVideoExtensionEncoder 等）：
+        // 用输出媒体类型上缓存的参数集，否则 CONFIG 永远为空、TV 解码器无 csd → 黑屏。
+        cfg = m_outputSequenceHeader;
+        if (cfg != m_configData) {
+            qCInfo(lcMf) << "编码器参数集取自输出类型 MF_MT_MPEG_SEQUENCE_HEADER size="
+                         << cfg.size();
+        }
+    }
     const bool isKey = codec::accessUnitIsKeyframe(m_actualCodec, nals);
 
     if (!cfg.isEmpty() && (cfg != m_configData || !m_configSent)) {

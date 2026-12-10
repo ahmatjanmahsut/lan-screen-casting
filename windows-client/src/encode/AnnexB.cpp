@@ -125,6 +125,71 @@ QByteArray extractConfig(Codec codec, const QVector<QByteArray>& nals) {
     return joinAnnexB(params);
 }
 
+QByteArray sequenceHeaderToAnnexB(Codec codec, const QByteArray& blob) {
+    if (blob.isEmpty()) return {};
+    if (isAnnexB(blob)) return blob;   // 微软文档承诺的形式：直接可用
+
+    const auto* p = reinterpret_cast<const uchar*>(blob.constData());
+    const int size = blob.size();
+    if (quint8(p[0]) != 1) return {};   // 不是 avcC/hvcC 配置记录：拒绝，避免污染 csd
+
+    QByteArray out;
+    auto appendNal = [&out](const uchar* data, int len) {
+        if (len <= 0) return false;
+        out.append(char(0));
+        out.append(char(0));
+        out.append(char(0));
+        out.append(char(1));
+        out.append(reinterpret_cast<const char*>(data), len);
+        return true;
+    };
+
+    if (codec == Codec::H265) {
+        // HEVCDecoderConfigurationRecord：22 字节头（configurationVersion..lengthSizeMinusOne）
+        // 之后 numOfArrays(1B)，每个数组：array_completeness+NAL_unit_type(1B)、
+        // numNalus(2B)，每个 NAL：len(2B)+数据。
+        if (size < 23) return {};
+        int offset = 22;
+        const int numArrays = p[offset++];
+        for (int a = 0; a < numArrays; ++a) {
+            if (offset + 3 > size) return {};
+            ++offset;   // array_completeness(1bit) + reserved(1bit) + NAL_unit_type(6bit)
+            const int numNalus = (p[offset] << 8) | p[offset + 1];
+            offset += 2;
+            for (int i = 0; i < numNalus; ++i) {
+                if (offset + 2 > size) return {};
+                const int len = (p[offset] << 8) | p[offset + 1];
+                offset += 2;
+                if (offset + len > size || !appendNal(p + offset, len)) return {};
+                offset += len;
+            }
+        }
+        return out;
+    }
+
+    // AVCDecoderConfigurationRecord：5 字节头 → SPS 段（numOfSequenceParameterSets 在 p[5] 低 5 位）
+    if (size < 7) return {};
+    int offset = 5;
+    const int numSps = p[offset++] & 0x1F;
+    for (int i = 0; i < numSps; ++i) {
+        if (offset + 2 > size) return {};
+        const int len = (p[offset] << 8) | p[offset + 1];
+        offset += 2;
+        if (offset + len > size || !appendNal(p + offset, len)) return {};
+        offset += len;
+    }
+    if (offset >= size) return out;
+    const int numPps = p[offset++];
+    for (int i = 0; i < numPps; ++i) {
+        if (offset + 2 > size) return {};
+        const int len = (p[offset] << 8) | p[offset + 1];
+        offset += 2;
+        if (offset + len > size || !appendNal(p + offset, len)) return {};
+        offset += len;
+    }
+    return out;
+}
+
 bool accessUnitIsKeyframe(Codec codec, const QVector<QByteArray>& nals) {
     for (const QByteArray& nal : nals) {
         if (isKeyframeNal(codec, nal)) return true;

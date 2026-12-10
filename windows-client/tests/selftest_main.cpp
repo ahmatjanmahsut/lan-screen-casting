@@ -1287,6 +1287,89 @@ void testEncode(bool skip) {
             cpuEnc.close();
         }
     }
+
+    // H.265 CONFIG 回归（真机黑屏根因）：微软 HEVCVideoExtensionEncoder 的输出样本不带
+    // VPS/SPS/PPS，参数集只在输出媒体类型的 MF_MT_MPEG_SEQUENCE_HEADER 里。
+    // 若 MfEncoder 不为 H.265 产出非空 CONFIG，TV 解码器无 csd → 收流正常但 fps=0。
+    {
+        EncoderConfig hevcCfg = cfg;
+        hevcCfg.codec = Codec::H265;
+        MfEncoder hevcEnc;
+        hevcEnc.setRequireHardware(true);   // 与 App 的 H.265 硬约束一致
+        int hevcPackets = 0, hevcConfigPackets = 0, hevcSubmitFails = 0;
+        QByteArray hevcConfigData;
+        hevcEnc.setOutput([&](const EncodedPacket& p) {
+            if (p.configPacket) {
+                ++hevcConfigPackets;
+                hevcConfigData = p.config;
+            } else {
+                ++hevcPackets;
+            }
+        });
+        const bool hevcOpened = hevcEnc.open(hevcCfg, device);
+        if (!hevcOpened) {
+            std::printf("        H.265 硬件编码器不可用，跳过 CONFIG 回归: %s\n",
+                        hevcEnc.lastError().toUtf8().constData());
+        } else {
+            std::printf("        H.265 编码器后端: %s (%s) hardware=%d\n",
+                        hevcEnc.info().backend.toUtf8().constData(),
+                        hevcEnc.info().name.toUtf8().constData(),
+                        hevcEnc.info().hardware ? 1 : 0);
+            CapturedFrame hevcFrame;
+            hevcFrame.cpuNv12 = true;
+            hevcFrame.device = makeDevicePtr(device);
+            device->AddRef();
+            hevcFrame.width = hevcCfg.width;
+            hevcFrame.height = hevcCfg.height;
+            const qsizetype nv12Size = qsizetype(hevcCfg.width) * hevcCfg.height * 3 / 2;
+            QByteArray nv12(nv12Size, '\0');
+            for (int i = 0; i < 10; ++i) {
+                uchar* y = reinterpret_cast<uchar*>(nv12.data());
+                for (int r = 0; r < hevcCfg.height; ++r) {
+                    for (int c = 0; c < hevcCfg.width; ++c) {
+                        y[size_t(r) * hevcCfg.width + c] = uchar((c + r + i * 16) & 0xFF);
+                    }
+                }
+                uchar* uv = y + size_t(hevcCfg.width) * hevcCfg.height;
+                std::memset(uv, 0x80, size_t(nv12Size) - size_t(hevcCfg.width) * hevcCfg.height);
+                hevcFrame.nv12 = nv12;
+                hevcFrame.frameId = quint64(i + 1);
+                hevcFrame.ptsUs = qint64(i) * 33333;
+                if (!hevcEnc.submit(hevcFrame, i == 0)) ++hevcSubmitFails;
+                hevcEnc.pump();
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            }
+            for (int i = 0; i < 8; ++i) {
+                hevcEnc.pump();
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            }
+            std::printf("        H.265 submit 失败 %d 次，包 %d，CONFIG 包 %d (size %lld)\n",
+                        hevcSubmitFails, hevcPackets, hevcConfigPackets,
+                        static_cast<long long>(hevcConfigData.size()));
+            check(hevcSubmitFails == 0 && hevcPackets > 0,
+                  QStringLiteral("H.265 硬件编码出包（%1 包，submit 失败 %2 次）")
+                      .arg(hevcPackets)
+                      .arg(hevcSubmitFails),
+                  hevcEnc.lastError());
+            check(hevcConfigPackets > 0 && !hevcConfigData.isEmpty(),
+                  QStringLiteral("H.265 输出非空 CONFIG（样本无参数集时取输出类型属性）"));
+            if (!hevcConfigData.isEmpty()) {
+                const QVector<QByteArray> nals = codec::splitNalUnits(hevcConfigData);
+                bool hasVps = false, hasSps = false, hasPps = false;
+                for (const QByteArray& n : nals) {
+                    if (n.size() < 2) continue;
+                    const int type = (quint8(n.at(0)) >> 1) & 0x3F;
+                    if (type == 32) hasVps = true;
+                    if (type == 33) hasSps = true;
+                    if (type == 34) hasPps = true;
+                }
+                check(hasVps && hasSps && hasPps,
+                      QStringLiteral("H.265 CONFIG 含 VPS/SPS/PPS（VPS=%1 SPS=%2 PPS=%3）")
+                          .arg(hasVps).arg(hasSps).arg(hasPps));
+            }
+            hevcEnc.close();
+        }
+    }
 #if LSC_WITH_FFMPEG
     // FFmpeg CPU NV12 内存输入（GDI 采集直出）：软件路径零拷贝包装 → avcodec_send_frame
     {

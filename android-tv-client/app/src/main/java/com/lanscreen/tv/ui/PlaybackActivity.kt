@@ -109,6 +109,8 @@ class PlaybackActivity : AppCompatActivity() {
     private var currentFps = 0
     private var statsStarted = false
     private var statsVisible = false
+    /** 本次播放是否已出过首帧（决定 STREAMING 时 overlay 是否还显示"等待画面"） */
+    @Volatile private var firstFrameShown = false
     private var awaitingTrust = false
     private var pinDialogShown = false
     private var osdShownThisSession = false
@@ -345,6 +347,12 @@ class PlaybackActivity : AppCompatActivity() {
             decodeExecutor.execute {
                 val d = decoder ?: return@execute
                 val cfg = lastConfig
+                // PC 现在会在每个 IDR 前补发 CONFIG（防首包丢失）。参数没变时绝不能
+                // configure()：那会把解码器每秒重建 1~2 次，画面永远起不来。
+                if (d.isConfiguredFor(cfg.codec, cfg.width, cfg.height, configData)) {
+                    Log.i(TAG, "lsc.rx: CONFIG 未变化 → 跳过解码器重建")
+                    return@execute
+                }
                 if (!d.configure(cfg.codec, cfg.width, cfg.height, configData, cfg.fps)) {
                     // C1(a) 复核修复（恢复计划语义）：仅 H.264 流保留"降到 ≤1080p 重配"的兜底
                     // （部分 4K H.264 电视只能硬解 1080p）；csd 是 AVC 的，换 mime 才安全。
@@ -395,6 +403,7 @@ class PlaybackActivity : AppCompatActivity() {
                 d.listener = object : VideoDecoder.Listener {
                     override fun onFirstFrame() {
                         com.lanscreen.tv.diagnostics.AppLog.event("decoder", "★onFirstFrame 回调 → 隐藏 overlay 露出画面")
+                        firstFrameShown = true
                         handler.post {
                             overlay.visibility = View.GONE
                             if (settings.showStats()) setStatsVisible(true)
@@ -414,12 +423,14 @@ class PlaybackActivity : AppCompatActivity() {
                 }
             }
         }
-        // surface 重建后按缓存的 csd 重新配置
+        // surface 重建后按缓存的 csd 重新配置（参数未变则跳过，避免无谓重建）
         val csd = lastCsd
         val d = decoder
         if (csd != null && d != null) {
             val cfg = lastConfig
-            d.configure(cfg.codec, cfg.width, cfg.height, csd, cfg.fps)
+            if (!d.isConfiguredFor(cfg.codec, cfg.width, cfg.height, csd)) {
+                d.configure(cfg.codec, cfg.width, cfg.height, csd, cfg.fps)
+            }
         }
         // 补建场景：decoder 就绪前排空 jitter 里已堆积的帧（此前 drainJitter 因 decoder 为 null 直接丢弃）
         if (existing == null) drainJitter()
@@ -428,6 +439,7 @@ class PlaybackActivity : AppCompatActivity() {
     private fun releaseDecoder() {
         val d = decoder ?: return
         decoder = null
+        firstFrameShown = false   // 新会话重新等待首帧
         decodeExecutor.execute { d.release() }
         jitter.clear()
     }
@@ -508,6 +520,11 @@ class PlaybackActivity : AppCompatActivity() {
                         // 出帧后由 onFirstFrame 隐藏
                         jitter.onDegraded(false)
                         awaitingTrust = false
+                        // 配对/认证已完成但首帧还没出：必须把 overlay 从"请比对 6 位码"
+                        // 换成"等待画面"，否则用户会误以为配对卡住（真机复现）。
+                        if (!firstFrameShown) {
+                            showOverlay(getString(R.string.playback_wait_first_frame), false)
+                        }
                     }
                     SessionState.DEGRADED -> {
                         jitter.onDegraded(true)
@@ -571,7 +588,10 @@ class PlaybackActivity : AppCompatActivity() {
                 val d = decoder
                 if (csd != null && d != null) {
                     val cfg = lastConfig
-                    d.configure(cfg.codec, cfg.width, cfg.height, csd, cfg.fps)
+                    // ensureDecoder() 刚按同样参数配过：参数没变就跳过，避免同一会话内二次重建
+                    if (!d.isConfiguredFor(cfg.codec, cfg.width, cfg.height, csd)) {
+                        d.configure(cfg.codec, cfg.width, cfg.height, csd, cfg.fps)
+                    }
                 }
                 // 发初始画质
                 session.setQuality(currentConfig())
