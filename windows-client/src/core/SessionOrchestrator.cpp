@@ -895,10 +895,28 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
         const quint64 dLost = stats.lostPackets >= prev.second ? stats.lostPackets - prev.second
                                                                : stats.lostPackets;
         m_lastStatsCounters.insert(sid, qMakePair(stats.recvPackets, stats.lostPackets));
-        const quint64 total = dRecv + dLost;
+        // 发送端主动丢弃的分片（队列裁剪/IDR 合并）**不是网络丢包**：它们分配了 packetSeq
+        // 却从未发出，TV 按 seq 跨度统计时必然记成 lost。不扣掉的话，本地限流造成的丢弃
+        // 会反过来推着 ABR 降码率，形成"越丢越低、越低越丢"的闭环（真机 1.3.6 冻结根因）。
+        quint64 senderDropped = 0;
+        if (Group* qosGroup = groupOfSession(sid)) {
+            quint64 totalDropped = 0;
+            {
+                QMutexLocker lock(&qosGroup->mutex);
+                // 只取本会话的 sender（同 group 可能挂着多条会话，丢别人的账会算错）
+                if (StreamSender* s = qosGroup->senders.value(session->sessionTag(), nullptr)) {
+                    totalDropped = s->stats().droppedQueued;
+                }
+            }
+            const quint64 prevDropped = m_lastSenderDroppedQueued.value(sid, 0);
+            senderDropped = totalDropped >= prevDropped ? totalDropped - prevDropped : totalDropped;
+            m_lastSenderDroppedQueued.insert(sid, totalDropped);
+        }
+        const quint64 dLostNet = dLost > senderDropped ? dLost - senderDropped : 0;
+        const quint64 total = dRecv + dLostNet;
         // 样本太少（<20 包）时不足以判断，沿用上一轮结论
         if (total >= 20) {
-            lossPermille = quint32(std::min<quint64>(1000, dLost * 1000 / total));
+            lossPermille = quint32(std::min<quint64>(1000, dLostNet * 1000 / total));
         }
     }
 
@@ -922,9 +940,15 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
     } else if (lossPermille >= 30) {
         current = quint32(current * 0.9);
     } else if (lossPermille <= 10 && current < cfg.bitrateKbps) {
-        current = std::min<quint32>(cfg.bitrateKbps, current + std::max<quint32>(64, current / 20));
+        // 恢复要够快：从 800kbps 每次 +64kbps 要爬 4 分钟，期间一直卡在低位（真机复现）。
+        // 干净窗口按 ×1.5 回升，约 15s 回到上限；真正拥塞时会立刻再次触发降档。
+        current = std::min<quint32>(cfg.bitrateKbps,
+                                    current + std::max<quint32>(512, current / 2));
     }
-    current = std::max<quint32>(800, current);  // 低于 800kbps 画面已不可用，交给心跳/断线处理
+    // 地板按分辨率：1080p 的一个 IDR 约 150-180KB（≈1.4Mbit），码率低于约 2000kbps 时
+    // 单帧就会超过 TV 的大帧超时（500-1200ms）→ 关键帧永远凑不齐 → 画面永久冻结。
+    const quint32 floorKbps = cfg.height >= 1080 ? 2000u : (cfg.height >= 720 ? 1200u : 800u);
+    current = std::max<quint32>(floorKbps, current);
     if (current == before) return;
 
     // 严重丢包（8%–15%）时画面多半已花；补一个 IDR 重建参考链。

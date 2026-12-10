@@ -168,6 +168,9 @@ private:
     // group key → 上次处理 KEYFRAME_REQ 的时间（ms）。1s 全局限流，防 IDR 风暴吃光带宽。
     QHash<QString, qint64> m_lastKeyframeReqMs;
     QHash<quint32, QPair<quint64, quint64>> m_lastStatsCounters;  // sessionId → (recv, lost) 上次累计值
+    // sessionId → 发送端"已分配 seq 但从未发出"的分片累计数。TV 从 seq 跨度算出的
+    // lostPackets 会把这部分当网络丢包；ABR 必须扣掉，否则本地主动丢弃会推着码率往下走。
+    QHash<quint32, quint64> m_lastSenderDroppedQueued;
     EncoderCapacity m_capacity;
     bool m_capacityProbed = false;
     bool m_inputPaused = false;

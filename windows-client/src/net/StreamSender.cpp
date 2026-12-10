@@ -26,6 +26,9 @@ constexpr double kRateHeadroom = 1.05;
 constexpr double kIdrRateMultiplier = 2.0;   // 仅 IDR：临时 2 倍速率
 constexpr double kIdrMaxBytesPerSec = 4.0 * 1024.0 * 1024.0;  // 且 ≤ 4MB/s
 constexpr double kBurstWindowSeconds = 0.020;  // burst 不超过 20ms
+constexpr double kQueueWindowSeconds = 0.400;  // 发送队列积压上限 = 400ms 的码率
+constexpr qint64 kRetransWindowMs = 250;       // 重传预算刷新周期
+constexpr double kRetransBudgetRatio = 0.25;   // 每周期最多用 25% 码率做 NACK 重传
 }  // namespace
 
 StreamSender::StreamSender(const Config& config, QObject* parent)
@@ -132,6 +135,21 @@ bool StreamSender::writeDatagram(QUdpSocket& socket, const QByteArray& bytes) {
     return false;
 }
 
+void StreamSender::eraseCachedSeq(quint32 seq) {
+    auto it = m_cache.find(seq);
+    if (it == m_cache.end()) return;
+    m_cacheBytes -= it.value().cost;
+    m_cache.erase(it);
+    if (m_cacheBytes < 0) m_cacheBytes = 0;
+}
+
+void StreamSender::dropQueuedDatagram(const QueuedDatagram& q) {
+    // 从未发出的分片：它的 packetSeq 已经在 TV 眼里形成缺口，但这是**发送端主动丢弃**，
+    // 不是网络丢包。计数后由 applyQos 从丢包率里剔除（否则 ABR 会一路误降到地板）。
+    ++m_stats.droppedQueued;
+    eraseCachedSeq(q.seq);
+}
+
 void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
     const QByteArray payload = packet.data;
     if (payload.isEmpty()) return;
@@ -172,32 +190,63 @@ void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
         q.bytes = datagram;
         q.enqueuedMs = nowMs;
         q.idr = packet.keyframe;
+        q.frameId = frameId;
+        q.seq = header.packetSeq;
         if (packet.keyframe) {
+            // IDR 合并：队列里最多保留一个还没发出的 IDR。旧 IDR 的分片已被部分覆盖/必然
+            // 凑不齐，继续排队只会和新 IDR 抢带宽（真机：ABR 掉到 800kbps 后 IDR 越堆越多，
+            // TV 连一个关键帧都凑不齐，累计帧永久停在同一個值）。
+            if (m_idrQueued > 0) {
+                // 注意：目的是合并**不同帧**的 IDR。同一帧的后续分片必须原样追加，
+                // 否则会把刚排进去的前几片当成"旧 IDR"删掉（自测已捕获该回归）。
+                bool sameFrameQueued = false;
+                for (const QueuedDatagram& d : m_urgent) {
+                    if (d.idr && d.frameId == frameId) {
+                        sameFrameQueued = true;
+                        break;
+                    }
+                }
+                if (!sameFrameQueued) {
+                    for (auto it = m_urgent.begin(); it != m_urgent.end();) {
+                        if (it->idr) {
+                            dropQueuedDatagram(*it);
+                            it = m_urgent.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    m_idrQueued = 0;
+                }
+            }
             m_urgent.push_back(q);
             ++m_idrQueued;
         } else {
             m_pending.push_back(q);
         }
 
-        // 队列硬上限：编码输出长期高于 pacing 速率时（码率被 ABR 压低、对端卡顿）
-        // 必须丢旧分片而不是无限堆积——否则延迟会滚到几十秒，TV 永远追不上。
-        // 上限 ≈ 1s 的码率（至少 256 个分片），丢最老的 P 帧分片。
-        const size_t maxPend = std::max<size_t>(256, size_t(m_bitrateKbps) * 1000 / 8 / 1400);
-        while (m_pending.size() > maxPend) {
-            m_pending.pop_front();
-            ++m_stats.droppedOld;
+        // 队列上限按**时间**（400ms 的码率）而不是固定分片数：高码率下也能把积压压到
+        // 亚秒级，避免 queueMs 滚到 10s、TV 一直解码陈旧帧。
+        const double rateBytes = effectiveRateBytesPerSec();
+        const size_t maxPend = std::max<size_t>(
+            64, size_t(rateBytes * kQueueWindowSeconds / proto::kMediaDatagramMax));
+        // 超限时丢**整帧**（从队首最老的帧开始），绝不把某一帧的分片拦腰截断：
+        // 半帧到 TV 只会重组超时，而且已分配的 packetSeq 会让 TV 把本地主动丢弃
+        // 统计成网络丢包 → ABR 误降码率（真机死循环根因）。
+        while (m_pending.size() > maxPend && !m_pending.empty() &&
+               m_pending.front().frameId != frameId) {
+            const quint32 oldFrame = m_pending.front().frameId;
+            while (!m_pending.empty() && m_pending.front().frameId == oldFrame) {
+                dropQueuedDatagram(m_pending.front());
+                m_pending.pop_front();
+            }
+            ++m_stats.droppedFrames;
         }
-        // 优先队列（IDR + 重传）同样设上限；裁剪后重算 IDR 计数，避免 2 倍速率误判
-        const size_t maxUrgent = maxPend * 2;
-        if (m_urgent.size() > maxUrgent) {
-            while (m_urgent.size() > maxUrgent) {
-                m_urgent.pop_front();
-                ++m_stats.droppedOld;
-            }
-            m_idrQueued = 0;
-            for (const QueuedDatagram& d : m_urgent) {
-                if (d.idr) ++m_idrQueued;
-            }
+        // 优先队列（IDR + 重传）：只裁剪非 IDR 的重传分片；IDR 已由合并逻辑保证至多一个
+        const size_t maxUrgent = std::max<size_t>(
+            160, size_t(rateBytes * kQueueWindowSeconds * 1.5 / proto::kMediaDatagramMax));
+        while (m_urgent.size() > maxUrgent && !m_urgent.empty() && !m_urgent.front().idr) {
+            dropQueuedDatagram(m_urgent.front());
+            m_urgent.pop_front();
         }
 
         // 重传缓存：明文分片 + 头（重封时置 RETRANSMIT），按真实占用记账
@@ -231,6 +280,13 @@ void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
 }
 
 void StreamSender::processNacks() {
+    // 重传预算：每 250ms 最多用 25% 码率。没有上限时一轮 NACK 位图就能塞进 1800+ 分片
+    // （真机：2s 内 retrans 从 1960 涨到 3844），把 pacing 队列瞬间打满，反而制造更多丢包。
+    const qint64 budgetNowMs = QDateTime::currentMSecsSinceEpoch();
+    if (m_lastRetransRefillMs < 0 || budgetNowMs - m_lastRetransRefillMs >= kRetransWindowMs) {
+        m_retransTokens = effectiveRateBytesPerSec() * kRetransBudgetRatio;
+        m_lastRetransRefillMs = budgetNowMs;
+    }
     while (!m_nacks.empty()) {
         const quint32 frameId = m_nacks.front().first;
         const QByteArray bitmap = m_nacks.front().second;  // 拷贝：出队后仍要用
@@ -256,10 +312,19 @@ void StreamSender::processNacks() {
             bool ok = false;
             const QByteArray datagram = buildDatagram(c.header, c.plaintext, true, &ok);
             if (!ok) continue;
+            if (double(datagram.size()) > m_retransTokens) {
+                // 预算耗尽：这批 NACK 剩下的分片放弃（TV 端超时后会重新请求关键帧），
+                // 绝不允许重传把实时帧的发送预算吃光。
+                ++m_stats.nackThrottled;
+                continue;
+            }
+            m_retransTokens -= double(datagram.size());
             QueuedDatagram q;
             q.bytes = datagram;
             q.enqueuedMs = QDateTime::currentMSecsSinceEpoch();
             q.idr = false;  // 重传插队但不享受 IDR 的 2 倍速率
+            q.frameId = c.header.frameId;
+            q.seq = c.header.packetSeq;
             m_urgent.push_front(q);  // 重传最优先
             ++resent;
         }
@@ -434,7 +499,7 @@ void StreamSender::run() {
                                         : 0;
                 txLine = QStringLiteral(
                              "lsc.tx: frames=%1 pkts=%2 bytes=%3 fps=%4 kbps=%5 keyframe=%6 "
-                             "retrans=%7 nackReq=%8 dropOld=%9 queueMs=%10")
+                             "retrans=%7 nackReq=%8 dropOld=%9 queueMs=%10 dropQ=%11 nackDrop=%12")
                              .arg(m_stats.frames)
                              .arg(m_stats.packets)
                              .arg(m_stats.bytes)
@@ -444,7 +509,9 @@ void StreamSender::run() {
                              .arg(m_stats.retransmits)
                              .arg(m_stats.nackRequests)
                              .arg(m_stats.droppedOld)
-                             .arg(m_stats.queueMs);
+                             .arg(m_stats.queueMs)
+                             .arg(m_stats.droppedQueued)
+                             .arg(m_stats.nackThrottled);
                 m_lastTxFrames = m_stats.frames;
                 m_lastTxLogMs = nowMs;
             }

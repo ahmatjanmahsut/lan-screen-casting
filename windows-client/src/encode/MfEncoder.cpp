@@ -1149,10 +1149,17 @@ bool MfEncoder::setBitrate(quint32 kbps) {
     VariantInit(&v);
     v.vt = VT_UI4;
     v.ulVal = kbps * 1000u;
-    api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-    api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
+    const HRESULT hrMean = api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+    const HRESULT hrMax = api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
     VariantClear(&v);
     api->Release();
+    // 部分硬件 MFT（含微软 HEVCVideoExtensionEncoder）在 BeginStreaming 后会拒绝/忽略
+    // 动态码率。这里至少把显式失败暴露出来，避免"ABR 降了码率但编码器仍按 16Mbps 出帧"。
+    if (FAILED(hrMean) || FAILED(hrMax)) {
+        qCWarning(lcMf) << "动态码率设置未生效" << kbps << "kbps"
+                        << Qt::hex << quint32(hrMean) << quint32(hrMax);
+        return false;
+    }
     return true;
 }
 

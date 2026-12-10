@@ -56,7 +56,9 @@ public:
         quint64 retransmits = 0;      // 已重发的分片数（累计）
         quint64 nackRequests = 0;     // 收到的 NACK 位图请求数（累计）
         quint64 nackMissed = 0;       // NACK 请求的分片已不在缓存（累计）
-        quint64 droppedOld = 0;       // 重传缓存超龄/超限淘汰的旧分片数（累计）
+        quint64 droppedOld = 0;       // 重传缓存超龄/超限淘汰的分片数（累计；这些包已发出）
+        quint64 droppedQueued = 0;    // 已分配 packetSeq 但**从未发出**就被队列裁剪的分片（累计）
+        quint64 nackThrottled = 0;    // 因重传预算被丢弃的 NACK 分片（累计）
         quint64 droppedFrames = 0;
         quint64 configPackets = 0;
         quint64 keyframes = 0;     // 已分片的 KEYFRAME 帧数（lsc.tx 诊断）
@@ -96,6 +98,8 @@ private:
         QByteArray bytes;
         qint64 enqueuedMs = 0;
         bool idr = false;       // 关键帧分片（非重传）→ 触发 2 倍速率
+        quint32 frameId = 0;    // 所属帧（整帧丢弃/IDR 合并用）
+        quint32 seq = 0;        // packetSeq（丢弃时同步清缓存，避免 NACK 复活）
     };
 
     QByteArray buildDatagram(const proto::MediaHeader& header, const QByteArray& payload,
@@ -105,6 +109,10 @@ private:
     void fragmentAndSeal(const EncodedPacket& packet);
     void processNacks();
     void pruneCache();
+    /** 丢弃一个从未发出的排队分片：清缓存 + 计数（调用方需持有 m_mutex）。 */
+    void dropQueuedDatagram(const QueuedDatagram& q);
+    /** 清掉某一 packetSeq 的重传缓存（该包已被队列裁剪，NACK 不应再复活它）。 */
+    void eraseCachedSeq(quint32 seq);
     void refillTokens();
     /** 当前生效速率（B/s）：码率 × 1.05；有 IDR 待发时翻倍且 ≤ 4MB/s。 */
     double effectiveRateBytesPerSec() const;
@@ -129,6 +137,9 @@ private:
     double m_tokens = 0;
     qint64 m_lastRefillMs = 0;
     qint64 m_lastPruneMs = 0;
+    // NACK 重传预算：每 250ms 只允许用码率的 25% 重传，避免 NACK 风暴把链路打满
+    qint64 m_lastRetransRefillMs = -1;
+    double m_retransTokens = 0;
     qint64 m_lastStatsMs = 0;
     quint64 m_lastStatsBytes = 0;
     // lsc.tx 每 2s 统计
