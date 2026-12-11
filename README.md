@@ -7,10 +7,12 @@
 
 | 端 | 版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.2.0` | [`LanScreen-Setup-1.2.0.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/latest) |
-| Android TV 客户端 | `1.1.0`（versionCode 17） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/latest) |
+| Windows 服务端 | `1.3.9` | [`LanScreen-Setup-1.3.9.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.3.9) |
+| Android TV 客户端 | `1.1.5`（versionCode 22） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.1.5) |
 
-两端都内置「检查更新」，直接读本仓库的 GitHub Release，更新包可覆盖安装。
+两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
+（不用跨平台共享的 `releases/latest`），更新包可覆盖安装。两端独立发布，但涉及跨端协议/解码修复时需配对升级，
+例如黑屏修复链 TV ≥ 1.1.4 + PC ≥ 1.3.6、重连与 ABR 修复链 TV ≥ 1.1.5 + PC ≥ 1.3.7/1.3.9。
 
 ---
 
@@ -20,13 +22,15 @@
 
 - DXGI Desktop Duplication 多显示器采集，每显示器独立线程 + 独立 D3D11 设备
 - `ID3D11VideoProcessor` 完成 BGRA→NV12、区域裁剪、缩放，光标用 shader 叠加
-- H.264 / H.265 双后端：FFmpeg（`h264_nvenc` / `amf` / `qsv`）优先，Media Foundation 硬件 MFT 兜底，零第三方依赖也能跑
+- H.264 / H.265 双后端：FFmpeg（`h264_nvenc` / `amf` / `qsv`）优先，Media Foundation 硬件 MFT 兜底，零第三方依赖也能跑；H.265 默认走硬件
 - 静止检测（脏矩形 + `AccumulatedFrames`）、`ACCESS_LOST` / `DEVICE_REMOVED` 自动重建
+- H.265 参数集从编码器输出类型的 `MF_MT_MPEG_SEQUENCE_HEADER` 提取，解决微软 HEVC MFT「出帧不带 VPS/SPS/PPS」导致的黑屏；CONFIG 去重并随 IDR 按需重发
 
 **多屏**
 
 - 一台 PC 同时驱动多台 TV，每台一个 `ScreenTarget`，独立画质、独立布局位置、独立旋转、独立输入授权
 - 同源同参的屏自动合并成一个 `StreamGroup`：4 台 TV 看同一块屏，GPU 只开 1 路编码
+- 「复制 / 扩展」双显示模式：复制镜像主屏；扩展通过安装包内置的 IddCx 虚拟显示驱动（VDD）+ nefcon 创建真正的第二显示器，窗口可拖到 TV
 - 自动布局（右侧间隔 32 DIP，超 7680 换行），`layout.json` 持久化
 - 旋转 0/90/180/270 的鼠标坐标逆变换，投屏后键鼠定位不会偏
 
@@ -39,8 +43,10 @@
 
 **传输**
 
-- TCP 控制 + UDP 视频 + UDP 反馈三通道
-- 分片发送 + 逐包 GCM + NACK 重传缓存，丢包自动降码率（AIMD）
+- TCP 控制 + UDP 视频 + UDP 反馈三通道，会话重连支持 `RESUME_REQ/OK` 快速恢复
+- 分片发送 + 逐包 GCM + NACK 重传缓存：包级 gap NACK（5 ms 首轮 / 20–80 ms 退避），发送端整帧丢弃 + IDR 合并 + 重传预算
+- 丢包自适应（ABR）：TV 按 `packetSeq` 跨度统计真实丢包（扣除发送端本地丢弃），PC 用 2 s 评估窗 + 升档迟滞调码率；假丢包修复防止乱序回退被当成计数器重置
+- TV 端诊断日志落盘 + logcat 采集，可定时上传到 PC 侧的日志接收脚本（开发/排障工具，见 `scripts/log-receiver.js`）
 
 **托盘**
 
@@ -79,7 +85,7 @@ TCL 等品牌电视的安装限制处理见 [`docs/tv-install-guide.md`](docs/tv
 │      │                                              ▼                │
 │  ScreenTargetManager ◄── LayoutModel          StreamSender (UDP)     │
 │      │                        │                     │                │
-│      └── 虚拟显示驱动扩展点    └── 每屏独立配置       ▼                │
+│      └── IddCx 虚拟显示驱动  └── 每屏独立配置       ▼                │
 │                                             ControlServer (TCP)     │
 │  发现广播 / mDNS  ◄──── DiscoveryResponder   FeedbackReceiver (UDP)   │
 └──────────────────────────────────────────────────────────────────────┘
@@ -95,12 +101,15 @@ TCL 等品牌电视的安装限制处理见 [`docs/tv-install-guide.md`](docs/tv
 
 ### 关于「扩展屏」
 
-v1 的「多屏」是**应用级** `ScreenTarget`（镜像某块显示器 / 投送屏幕区域），不改变 Windows 桌面几何
-——窗口无法被拖到 TV 那块"屏"上。
+「多屏」有两层含义：
 
-要做到真正的系统级扩展显示器，需要 IddCx 间接显示驱动并签名。代码里保留了 `IVirtualDisplayProvider`
-扩展点（`windows-client/src/core/WindowsVirtualDisplayProvider.*`），可对接
-[Virtual-Display-Driver](https://github.com/itsmikethetech/Virtual-Display-Driver)。
+- **复制（应用级）**：`ScreenTarget` 镜像某块显示器 / 投送屏幕区域，不改变 Windows 桌面几何。
+- **扩展（系统级）**：安装包携带已签名的 IddCx 虚拟显示驱动（VDD）与 nefcon，切换到「扩展」时由
+  `WindowsVirtualDisplayProvider` 创建一块真正的第二显示器，窗口可拖到 TV 上；驱动丢失会自愈重建。
+  当前 VDD 只提供 **1 块**虚拟屏——多台 TV 同时选「扩展」会共享这块屏。
+
+虚拟显示驱动技术与 [Virtual-Display-Driver](https://github.com/itsmikethetech/Virtual-Display-Driver)
+同源，`scripts/prepare-driver-payload.ps1` 负责在 CI 里准备驱动载荷。
 
 ---
 
@@ -122,13 +131,16 @@ lan-screen-casting/
 │   └─ app/src/main/java/com/lanscreen/tv/
 │       ├─ control/         控制连接、配对握手、加密
 │       ├─ discovery/       mDNS + 网段扫描
-│       ├─ media/           解码、渲染、分片重组、NACK
+│       ├─ media/           解码、渲染、分片重组、gap NACK
+│       ├─ diagnostics/      TV 端日志落盘 / logcat 采集 / 上传
+│       ├─ update/          在线更新检查
 │       └─ ui/              设备页、画面页、设置页
 ├─ shared-protocol/         双端共用的协议实现与测试向量
 │   ├─ spec/                协议规范（唯一事实来源）
 │   ├─ vectors/             十六进制字节锁定的跨端一致性向量
 │   ├─ cpp/                 C++ 实现（CNG）
 │   └─ kotlin/              Kotlin 实现（JCA）
+├─ scripts/                 驱动载荷准备、日志接收、指标测试等辅助脚本
 ├─ docs/                    设计规范、测试指南、TV 安装指南、发布说明
 └─ .github/workflows/       双端 CI
 ```
@@ -149,7 +161,7 @@ cmake -S windows-client -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
       -DLSC_FFMPEG_ROOT="<ffmpeg-sdk>"
 cmake --build build --config Release
 
-:: 自测
+:: 自测（CI 中还会加 --skip-encode）
 build\lsc_selftest.exe --skip-capture
 ```
 
@@ -187,33 +199,41 @@ gradle -p shared-protocol/kotlin test
 | 47821 | TCP | 控制通道，被占时回退 47825–47830 |
 | 47822 | UDP | 视频数据 |
 | 47823 | UDP | 音频（预留） |
-| 47824 | UDP | 反馈通道（NACK / 关键帧请求） |
+| 47824 | UDP | 反馈通道（NACK / 关键帧请求 / 统计） |
 | 5353 | UDP | mDNS |
+
+控制端口 47821 被占时顺序回退 47825–47830；视频/反馈端口也可协商备用。端口清单与防火墙规则见
+[`shared-protocol/spec/ports.md`](shared-protocol/spec/ports.md)。
+
+另有开发排障用的 TV 日志上传端口 **47890/TCP**（`scripts/log-receiver.js`，15 s 增量 POST
+`http://<PC>:47890/upload`）：它不属于投屏协议，也不在 Windows 安装包监听，需手动启动接收脚本。
 
 ---
 
 ## 现状与已知限制
 
-**可用**：投屏闭环、配对握手、多屏布局、丢包自适应、在线更新、双端 CI。
+**可用**：投屏闭环、配对握手、多屏布局（含系统级扩展）、gap NACK + ABR 丢包自适应、在线更新、双端 CI。
 
 **未实现 / 受限**：
 
 | 项 | 状态 |
 |---|---|
-| 音频传输 | 未实现，TV 设置页标 Phase 2 |
-| 4K 投屏 | 编码默认 1080p，分辨率上限 2560×1440 |
-| 前向纠错（FEC） | 仅有 NACK + 分片优化，未实现 Reed-Solomon |
-| 系统级扩展桌面 | 需装 IddCx 虚拟显示驱动，仅保留接口 |
-| 输入注入（键鼠控制） | 授权链路已通，`SendInput` 未实现 |
-| 剪贴板同步 | 未实现 |
+| 音频传输 | 未实现（端口 47823 与密钥已预留），TV 设置页标 Phase 2 |
+| 4K 投屏 | 编码上限 2560×1440 / 60 fps；虚拟桌面可选 3840×2160，但串流配置仍受上限约束 |
+| 前向纠错（FEC） | 仅有 gap NACK + 分片优化，未实现 Reed-Solomon |
+| 多块独立系统级扩展屏 | IddCx VDD 已随安装包提供，但当前只创建 1 块虚拟显示器；多台 TV 选「扩展」共享该屏 |
+| 输入注入（键鼠控制） | TV 端遥控器/手柄事件已接线并通过授权链路，Windows 端当前丢弃事件（`SendInput` 未实现） |
+| 剪贴板同步 | 未实现（消息/权限管线存在，处理端默认关闭） |
+| 动态码率下调（MF/H.265） | 部分硬件 MFT（如微软 HEVCVideoExtensionEncoder）在 `BeginStreaming` 后拒绝/忽略新的 MeanBitRate，ABR 目标已降但实际出码率可能不变（日志会告警）；未实现重建编码器适配 |
 
-**已知问题**：
+**已知问题 / 待验证**：
 
-- **电视端帧率受限**：WiFi 丢包严重时帧率掉到 ~8fps，与编码无关，属网络层
-- **多块独立虚拟屏**：虚拟显示驱动当前只能提供 1 块屏，多台 TV 切「扩展」会拿到同一块
+- **电视端帧率**：历史上 WiFi 丢包严重时可掉到 ~8fps。后续已加入 gap NACK、真实丢包统计（不再把发送端本地丢弃当网络丢包）与 ABR 假丢包/锯齿修复（Win 1.3.7/1.3.9 + TV 1.1.5），需要先在真机复测确认改善幅度。
+- **重连/编码组变更后的组帧窗口**：TV 1.1.5 修复了 `FrameAssembler` 不复位导致的「已连接但永久无画面」，PC 1.3.8/1.3.9 配套修复了 CONFIG 与 IDR 合并。仍需真机长时间切屏/重连验证。
 - **媒体重传的 GCM nonce 复用**：协议规范要求重传保持同一 `packetSeq` 并置 `RETRANSMIT`，
-  而 AAD 包含该字段，只能同 nonce 重新加密。建议后续把 `RETRANSMIT` 移出 AAD
-- **mDNS 名称冲突探测**：未实现 RFC 6762 probing，同名实例靠 id 后缀区分
+  而 AAD 包含整个 24 B 头（含该标志），只能同 nonce 重新加密。建议后续把 `RETRANSMIT` 移出 AAD。
+- **mDNS 名称冲突探测**：未实现 RFC 6762 probing，同名实例靠 id 后缀区分。
+- **虚拟显示模式抖动**：有实机日志显示「复制→扩展→复制」在数秒内多次切换并重建编码组；原因待查。
 
 ---
 
@@ -222,13 +242,17 @@ gradle -p shared-protocol/kotlin test
 推送 tag 触发 CI 构建并挂到 GitHub Release：
 
 ```bash
-git tag windows-v1.3.0 && git push origin windows-v1.3.0   # Windows 安装包
-git tag android-v1.2.0 && git push origin android-v1.2.0   # TV APK
+git tag windows-v1.3.10 && git push origin windows-v1.3.10   # Windows 安装包
+git tag android-v1.1.6  && git push origin android-v1.1.6    # TV APK
 ```
 
-更新版本号的位置：`windows-client/CMakeLists.txt` 的 `project(... VERSION)`、
-`android-tv-client/app/build.gradle.kts` 的 `versionCode` / `versionName`、
+Windows 发版必须同时改三处版本号（漏改会让 CI 因找不到对应安装包而失败）：
+`windows-client/CMakeLists.txt` 的 `project(... VERSION)`、
+`windows-client/installer/lanscreen.nsi` 的 `APPVERSION`、
 `.github/workflows/windows-ci.yml` 的 `APP_VERSION`。
+Android 改 `android-tv-client/app/build.gradle.kts` 的 `versionCode` / `versionName`。
+CI 用固定 keystore 签 release APK（配置见 `android-ci.yml`，密码见 `RELEASE-KEYSTORE.txt`），
+保证覆盖安装时证书一致。
 
 ---
 
@@ -239,9 +263,12 @@ git tag android-v1.2.0 && git push origin android-v1.2.0   # TV APK
 | [docs/design-specification.md](docs/design-specification.md) | 架构与设计规范 |
 | [docs/TESTING-GUIDE.md](docs/TESTING-GUIDE.md) | 测试指南 |
 | [docs/tv-install-guide.md](docs/tv-install-guide.md) | Android TV 安装指南 |
+| [docs/ui-design-spec.md](docs/ui-design-spec.md) | UI 设计规范（Apple 风格） |
 | [shared-protocol/spec/protocol.md](shared-protocol/spec/protocol.md) | 协议规范 |
+| [shared-protocol/spec/ports.md](shared-protocol/spec/ports.md) | 端口与回退清单 |
 | [windows-client/README.md](windows-client/README.md) | Windows 端模块细节 |
 | [shared-protocol/README.md](shared-protocol/README.md) | 协议库构建与测试 |
+| [HANDOFF.md](HANDOFF.md) | 跨端调试/修复交接记录（含历次黑屏根因） |
 
 ---
 
