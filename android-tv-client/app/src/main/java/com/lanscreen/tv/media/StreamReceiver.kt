@@ -94,6 +94,9 @@ class StreamReceiver(
     @Volatile var actualVideoPort: Int = preferredVideoPort; private set
     @Volatile var actualAudioPort: Int = preferredAudioPort; private set
 
+    /** 音频 socket 是否成功绑定（失败时上层应在 STREAM_CONFIG 请求 audio=0） */
+    @Volatile var audioAvailable: Boolean = false; private set
+
     private val running = AtomicBoolean(false)
     private var videoSocket: DatagramSocket? = null
     private var audioSocket: DatagramSocket? = null
@@ -129,6 +132,10 @@ class StreamReceiver(
     private val tagDrops = AtomicLong(0)
     private val typeDrops = AtomicLong(0)
     private val timeoutLogs = AtomicLong(0)
+    // 音频诊断计数（lsc.rx 统计行 additive 字段）
+    private val audioPackets = AtomicLong(0)
+    private val audioFrames = AtomicLong(0)
+    private val audioDecryptFail = AtomicLong(0)
     @Volatile private var lastPacketSeq: Int = -1
     @Volatile private var firstVideoPacketLogged = false
     @Volatile private var firstConfigLogged = false
@@ -253,18 +260,23 @@ class StreamReceiver(
         val v = bindSocket(preferredVideoPort)
         if (v == null) { running.set(false); return -1 }
         actualVideoPort = v.localPort
-        // 音频约定为 video_port + 1；冲突时同样 +1 回退
-        val a = bindSocket(actualVideoPort + 1)
-        if (a == null) {
-            try { v.close() } catch (_: Exception) {}
-            running.set(false)
-            return -1
+        // 协议 ports.md：音频固定为 media_port + 1。绑定失败则禁用音频（不再占用 +2：
+        // 服务端只会按 media_port+1 发送，占 +2 只会出现“端口看似可用却永远收不到包”）。
+        val audioPort = actualVideoPort + 1
+        val a = bindSocket(audioPort)
+        if (a != null && a.localPort == audioPort) {
+            actualAudioPort = a.localPort
+            audioAvailable = true
+            audioSocket = a
+            audioThread = threadLoop("lsc-audio-recv", a, isVideo = false) { pkt -> handleAudio(pkt) }
+        } else {
+            try { a?.close() } catch (_: Exception) {}
+            actualAudioPort = 0
+            audioAvailable = false
+            Log.w(TAG, "lsc.rx: 音频端口 $audioPort 绑定失败 → 音频禁用（视频照常）")
         }
-        actualAudioPort = a.localPort
         videoSocket = v
-        audioSocket = a
         videoThread = threadLoop("lsc-video-recv", v, isVideo = true) { pkt -> handleVideo(pkt) }
-        audioThread = threadLoop("lsc-audio-recv", a, isVideo = false) { pkt -> handleAudio(pkt) }
         // 帧超时/NACK 主路径：每 10ms 触发 checkTimeouts（否则缺片帧永不超时），
         // 同时驱动包级空洞 NACK 的 5ms/退避重发
         timeoutThread = Thread {
@@ -319,6 +331,9 @@ class StreamReceiver(
         expectedPackets.set(0)
         uniqueReceived.set(0)
         maxSeqSeen = -1
+        audioPackets.set(0)
+        audioFrames.set(0)
+        audioDecryptFail.set(0)
         sessionTag = tag
         // 只打印长度，绝不打印密钥内容：用于判断"密钥没注入"导致的解密失败
         Log.i(TAG, "lsc.rx: 注入会话 tag=${hex32(tag)} videoKey=${keys.videoKey.size}B " +
@@ -500,17 +515,25 @@ class StreamReceiver(
         for (r in requests) l.onGapNackNeeded(r.frameId, r.fragCount, r.missingFrags)
     }
 
-    private fun handleAudio(pkt: MediaPacket) {        if (sessionTag == 0 || pkt.sessionTag != sessionTag) return
+    private fun handleAudio(pkt: MediaPacket) {
+        if (sessionTag == 0 || pkt.sessionTag != sessionTag) return
         if (pkt.payloadType != Protocol.PAYLOAD_OPUS) return
+        audioPackets.incrementAndGet()
         val plain: ByteArray
         try {
             plain = MediaCodec.decryptPayload(pkt, audioKey, audioSalt)
         } catch (e: Exception) {
+            val n = audioDecryptFail.incrementAndGet()
+            if (n <= MAX_LOGGED_FAILURES) {
+                Log.w(TAG, "lsc.audio: 音频解密失败 #$n seq=${pkt.packetSeq} frameId=${pkt.frameId} " +
+                    "keyLen=${audioKey.size} saltLen=${audioSalt.size}")
+            }
             return
         }
         val seq64 = pkt.packetSeq.toLong() and 0xFFFFFFFFL
         if (!audioReplay.accept(seq64)) return
-        // 音频包不组帧：MARKER/单包即整帧（Opus 20ms 单包）
+        // 音频包不组帧：单包即一帧（Opus 20ms 单包）；大静音包由解码器按包内帧数展开
+        audioFrames.incrementAndGet()
         listener?.onAudioFrame(pkt.frameId, plain)
     }
 
@@ -544,7 +567,9 @@ class StreamReceiver(
     private fun logStats() {
         Log.i(TAG, "lsc.rx: pkts=${rxPackets.get()} bytes=${rxBytes.get()} " +
             "decryptFail=${decryptFailures.get()} frames=${assembledFrames.get()} " +
-            "lastSeq=$lastPacketSeq sessionTag=${hex32(sessionTag)}")
+            "lastSeq=$lastPacketSeq sessionTag=${hex32(sessionTag)} " +
+            "audioPkts=${audioPackets.get()} audioFrames=${audioFrames.get()} " +
+            "audioFail=${audioDecryptFail.get()}")
     }
 
     private fun hex32(v: Int): String = String.format("%08x", v)

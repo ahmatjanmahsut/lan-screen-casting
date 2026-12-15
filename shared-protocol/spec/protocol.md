@@ -219,6 +219,7 @@ GCM 提供机密性与完整性（AAD 覆盖完整 16 B 头）；HMAC 提供显�
 - 加密：`nonce = 4B salt || u64(packetSeq) 小端`；AAD = 24 B 头；tag 16 B 追加；总载荷 ≤ 1200 B（24 + 密文 ≤ 1160 + 16）。
 - 分片：`fragCount = ceil(frameBytes / 1160)`，`fragIndex` 从 0；`MARKER` 标最后一片；单帧 ≤ 8 MiB 且 `fragCount ≤ 8192`。
 - config 包：`flags = CONFIG|KEYFRAME|MARKER`，payload 为 Annex-B 的 VPS/SPS/PPS；发送端在 IDR 前连发 3 次**相同 packetSeq** 的同一包；接收端只在尚未应用该 config 时接受，已应用则按重复丢弃。
+- 音频（`payloadType=3` Opus，实现约定，不改线格式）：单包一帧（`fragCount=1`、`fragIndex=0`、`MARKER=1`，不带 `KEYFRAME/CONFIG`）；48 kHz 立体声约 128 kbps，每 20 ms 一包，发送端无采集数据时补静音以保持时间线连续；音频不参与 NACK/重传。接收端按 §7.1 音频重放窗口（2048）去重后按 `frameId` 交 Opus 解码器，单包可含多帧（静音包由编码器合并）。
 - `sendTsUs` 用于抖动/延迟趋势，不参与鉴权语义。
 
 ### 7.1 重放窗口与重传规则

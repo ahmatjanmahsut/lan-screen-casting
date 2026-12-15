@@ -217,6 +217,7 @@ constexpr quint64 kH264Dec = 1ULL << 0;
 constexpr quint64 kH265Dec = 1ULL << 1;
 constexpr quint64 kH264Enc = 1ULL << 2;
 constexpr quint64 kH265Enc = 1ULL << 3;
+constexpr quint64 kCapAudioOpus = 1ULL << 4;
 constexpr quint64 kMultiTarget = 1ULL << 13;
 }  // namespace caps
 

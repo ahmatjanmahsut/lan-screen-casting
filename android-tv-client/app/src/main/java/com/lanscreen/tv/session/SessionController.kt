@@ -124,6 +124,10 @@ class SessionController(
     private val _rttMs = MutableStateFlow(0)
     val rttMs: StateFlow<Int> get() = _rttMs
 
+    /** 服务端确认的实际音频状态（STREAM_CONFIG_ACK.audio）；驱动 TV 端 AudioPlayer 启停 */
+    private val _audioActive = MutableStateFlow(false)
+    val audioActive: StateFlow<Boolean> get() = _audioActive
+
     @Volatile private var client: ControlClient? = null
     private var device: DeviceInfo? = null
     private val reconnect = ReconnectPolicy()
@@ -270,13 +274,16 @@ class SessionController(
                         resumeToken = if (ev.resumeToken.isNotEmpty()) ev.resumeToken else ByteArray(0)
                         _state.value = SessionState.STREAMING
                         _stateText.value = "已连接"
+                        // 新会话尚未下发配置：音频等待 STREAM_CONFIG_ACK 的实际值
+                        _audioActive.value = false
                         onSessionReady?.invoke(ev.sessionTag, ev.feedbackPort)
                     }
                     is ControlEvent.StreamConfigAck -> {
                         negotiatedCodec = com.lanscreen.tv.proto.Codec.from(ev.codec)
                         com.lanscreen.tv.diagnostics.AppLog.event("session",
-                            "STREAM_CONFIG_ACK codec=${negotiatedCodec} ${ev.width}x${ev.height}@${ev.fps}")
+                            "STREAM_CONFIG_ACK codec=${negotiatedCodec} ${ev.width}x${ev.height}@${ev.fps} audio=${ev.audio}")
                         _stateText.value = "画质已生效 ${ev.width}x${ev.height}@${ev.fps}"
+                        _audioActive.value = ev.audio
                     }
                     is ControlEvent.StreamStart -> {
                         com.lanscreen.tv.diagnostics.AppLog.event("session", "STREAM_START（等待视频流）")
@@ -483,6 +490,7 @@ class SessionController(
 
     private fun closeAll() {
         _state.value = SessionState.CLOSED
+        _audioActive.value = false
         reconnectJob?.cancel(); reconnectJob = null
         resumeToken = ByteArray(0)
         client?.close()

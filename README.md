@@ -7,8 +7,8 @@
 
 | 端 | 版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.3.9` | [`LanScreen-Setup-1.3.9.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.3.9) |
-| Android TV 客户端 | `1.1.5`（versionCode 22） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.1.5) |
+| Windows 服务端 | `1.4.0` | [`LanScreen-Setup-1.4.0.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.4.0) |
+| Android TV 客户端 | `1.1.6`（versionCode 23） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.1.6) |
 
 两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
 （不用跨平台共享的 `releases/latest`），更新包可覆盖安装。两端独立发布，但涉及跨端协议/解码修复时需配对升级，
@@ -25,6 +25,12 @@
 - H.264 / H.265 双后端：FFmpeg（`h264_nvenc` / `amf` / `qsv`）优先，Media Foundation 硬件 MFT 兜底，零第三方依赖也能跑；H.265 默认走硬件
 - 静止检测（脏矩形 + `AccumulatedFrames`）、`ACCESS_LOST` / `DEVICE_REMOVED` 自动重建
 - H.265 参数集从编码器输出类型的 `MF_MT_MPEG_SEQUENCE_HEADER` 提取，解决微软 HEVC MFT「出帧不带 VPS/SPS/PPS」导致的黑屏；CONFIG 去重并随 IDR 按需重发
+
+**音频**
+
+- 系统默认输出设备 WASAPI 环回采集 → 48 kHz 立体声 → FFmpeg 原生 Opus（20 ms/包，约 128 kbps）
+- 与视频同格式媒体包走 UDP 47823（`payloadType=3`、独立 `audioKey/audioSalt`、AES-256-GCM、无重传），每 20 ms 一包，静音时补静音保持时间线连续
+- TV 端 MediaCodec `audio/opus` 解码 + AudioTrack 流式播放；能力位 `CAP_AUDIO_OPUS` + `STREAM_CONFIG.audio` 协商，TV 设置页"音频"开关默认开启，会话中可切换
 
 **多屏**
 
@@ -198,7 +204,7 @@ gradle -p shared-protocol/kotlin test
 | 47820 | UDP | 设备发现（PROBE / ANNOUNCE / BYE） |
 | 47821 | TCP | 控制通道，被占时回退 47825–47830 |
 | 47822 | UDP | 视频数据 |
-| 47823 | UDP | 音频（预留） |
+| 47823 | UDP | 音频数据（Opus，`media_port + 1`） |
 | 47824 | UDP | 反馈通道（NACK / 关键帧请求 / 统计） |
 | 5353 | UDP | mDNS |
 
@@ -212,13 +218,12 @@ gradle -p shared-protocol/kotlin test
 
 ## 现状与已知限制
 
-**可用**：投屏闭环、配对握手、多屏布局（含系统级扩展）、gap NACK + ABR 丢包自适应、在线更新、双端 CI。
+**可用**：投屏闭环、配对握手、多屏布局（含系统级扩展）、系统音频同步推送（WASAPI→Opus→TV 播放）、gap NACK + ABR 丢包自适应、在线更新、双端 CI。
 
 **未实现 / 受限**：
 
 | 项 | 状态 |
 |---|---|
-| 音频传输 | 未实现（端口 47823 与密钥已预留），TV 设置页标 Phase 2 |
 | 4K 投屏 | 编码上限 2560×1440 / 60 fps；虚拟桌面可选 3840×2160，但串流配置仍受上限约束 |
 | 前向纠错（FEC） | 仅有 gap NACK + 分片优化，未实现 Reed-Solomon |
 | 多块独立系统级扩展屏 | IddCx VDD 已随安装包提供，但当前只创建 1 块虚拟显示器；多台 TV 选「扩展」共享该屏 |
@@ -242,7 +247,7 @@ gradle -p shared-protocol/kotlin test
 推送 tag 触发 CI 构建并挂到 GitHub Release：
 
 ```bash
-git tag windows-v1.3.10 && git push origin windows-v1.3.10   # Windows 安装包
+git tag windows-v1.4.0 && git push origin windows-v1.4.0   # Windows 安装包
 git tag android-v1.1.6  && git push origin android-v1.1.6    # TV APK
 ```
 

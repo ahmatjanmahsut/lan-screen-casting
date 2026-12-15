@@ -60,7 +60,7 @@ vcpkg manifest（`vcpkg.json`）只声明分发版允许的 FFmpeg 特性
 | 47820 | UDP | 发现（PROBE/ANNOUNCE/BYE），被占则启动报错 |
 | 47821 | TCP | 控制，冲突回退 47825-47830 并在发现通告 |
 | 47822 | UDP | 视频 |
-| 47823 | UDP | 音频（v1 未实现音频编码，预留） |
+| 47823 | UDP | 音频（Opus；WASAPI 环回→FFmpeg 原生 opus→AES-GCM，固定 `media_port+1`） |
 | 47824 | UDP | 反馈（NACK/KEYFRAME_REQ），冲突在 AUTH_OK 通告备用端口 |
 | 5353 | UDP | mDNS（`_lanscreen._tcp.local`） |
 
@@ -80,8 +80,8 @@ BGRA→NV12 缩放与 Y 值验证、MF 编码器枚举/容量探测/45 帧编码
 EncoderManager 自动选择、UDP 分片/逐包解密/重组、控制服务器完整握手
 （HELLO→签名验证→PAIR→AUTH→加密 STREAM_CONFIG/ACK/START→PING/PONG）。
 
-本机实测结果（2026-12-07，Session 0 无桌面）：**116 通过，0 失败，1 环境跳过**。
-采集用例因当前会话无 DXGI 输出而跳过（未能在真实桌面验证 `DuplicateOutput` 与光标合成）。
+本机实测结果（2026-12-15，`--skip-capture`，含音频链路）：**290 通过，0 失败，0 环境跳过**。
+采集用例因无桌面环境跳过（未能在真实桌面验证 `DuplicateOutput` 与光标合成）。
 mDNS 用例改用空闲端口 53530 验证（本机 5353 已被系统进程占用，Windows 下共享端口的
 单播报文只投递给其中一个 socket）。
 
@@ -98,7 +98,7 @@ mDNS 用例改用空闲端口 53530 验证（本机 5353 已被系统进程占�
   组播公告不受影响。
 - `RESUME_REQ/RESUME_OK`（30s 会话保持 + 5s 幂等缓存）已实现，但自测只覆盖完整握手，
   恢复流程未做端到端用例。
-- 输入注入、剪贴板、音频、OS 级 VDD 未实现（分别属于 W16/W17/W18/Phase 2）。
+- 输入注入、剪贴板、OS 级 VDD 未实现（分别属于 W16/W17/Phase 2）。
 
 ## 7. 目录
 

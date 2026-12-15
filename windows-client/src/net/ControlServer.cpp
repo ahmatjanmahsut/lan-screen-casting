@@ -722,7 +722,11 @@ bool ControlSession::handleAuthReq(const QByteArray& body) {
     proto::TlvWriter w;
     w.addU32(proto::Tag::SessionId, m_sessionId);
     w.addU32(proto::Tag::SessionTag, m_sessionTag);
-    w.addU64(proto::Tag::CapsGranted, 1ULL << 13);  // MULTI_TARGET
+    quint64 capsGranted = 1ULL << 13;  // MULTI_TARGET
+    if (m_server->host() && m_server->host()->audioAvailable()) {
+        capsGranted |= proto::caps::kCapAudioOpus;
+    }
+    w.addU64(proto::Tag::CapsGranted, capsGranted);
     w.addBytes(proto::Tag::ResumeToken, m_resumeToken);
     w.addU16(proto::Tag::HeartbeatMs, 2000);
     w.addU64(proto::Tag::ServerTimeMs, quint64(QDateTime::currentMSecsSinceEpoch()));

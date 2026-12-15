@@ -31,6 +31,11 @@ class DiscoveryResponder;
 class FeedbackReceiver;
 class EncoderWorker;
 class StreamSender;
+class AudioStreamSender;
+
+namespace audio {
+class AudioEngine;
+}
 
 class SessionOrchestrator : public QObject, public IControlHost {
     Q_OBJECT
@@ -118,6 +123,7 @@ public:
 
     quint16 feedbackPort() const override;
     quint32 maxBitrateKbps() const override { return 50000; }
+    bool audioAvailable() const override;
 
 signals:
     void logMessage(const QString& text);
@@ -145,6 +151,10 @@ private:
     void applyQos(ControlSession* session, const SessionStats& stats);
     Group* groupOfSession(quint32 sessionId) const;
     quint32 effectiveBitrate(ControlSession* session) const;
+    /** 音频（系统环回→Opus→UDP 47823）：按会话配置启停发送器；共享 AudioEngine。 */
+    void updateSessionAudio(ControlSession* session);
+    void stopAudioForSession(quint32 sessionTag);
+    void stopAllAudio();
     /** 统一的 KEYFRAME_REQ 入口（UDP 反馈 / TCP 控制 / ABR 共用一套按码率自适应的节流）。 */
     void requestKeyframeForGroup(Group* group, quint8 reason, const char* via);
     /**
@@ -171,6 +181,11 @@ private:
     std::unique_ptr<FeedbackReceiver> m_feedback;
     std::unique_ptr<ControlServer> m_control;
     std::unique_ptr<DiscoveryResponder> m_discovery;
+    std::unique_ptr<audio::AudioEngine> m_audio;
+    mutable QRecursiveMutex m_audioControlMutex;  // 串行化音频启停（控制线程并发）
+    mutable QMutex m_audioMutex;
+    QHash<quint32, AudioStreamSender*> m_audioSenders;  // sessionTag → sender
+    bool m_audioSupported = false;
 
     mutable QMutex m_groupsMutex;
     QHash<QString, Group*> m_groups;              // key → group

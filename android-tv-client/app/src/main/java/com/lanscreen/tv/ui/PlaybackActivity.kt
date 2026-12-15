@@ -19,6 +19,7 @@ import androidx.appcompat.app.AppCompatActivity
 import com.lanscreen.tv.R
 import com.lanscreen.tv.control.ControlClient
 import com.lanscreen.tv.input.InputDispatcher
+import com.lanscreen.tv.media.AudioPlayer
 import com.lanscreen.tv.media.FeedbackSender
 import com.lanscreen.tv.media.JitterBuffer
 import com.lanscreen.tv.media.StreamReceiver
@@ -90,6 +91,9 @@ class PlaybackActivity : AppCompatActivity() {
     private var receiver: StreamReceiver? = null
     private var feedback: FeedbackSender? = null
     private var decoder: VideoDecoder? = null
+    @Volatile private var audioPlayer: AudioPlayer? = null
+    /** 最近一次下发给服务端的 audio 请求值（onResume 检测设置页开关变化用） */
+    private var lastRequestedAudio: Boolean? = null
     private val jitter = JitterBuffer()
     private lateinit var inputDispatcher: InputDispatcher
 
@@ -373,7 +377,8 @@ class PlaybackActivity : AppCompatActivity() {
         }
 
         override fun onAudioFrame(frameId: Int, data: ByteArray) {
-            // 音频 Phase 2：暂不播放（设置项 audioEnabled 决定是否请求）
+            // 收到即播：已解密/去重的 Opus 包交给 AudioPlayer（由 STREAM_CONFIG_ACK.audio 启停）
+            audioPlayer?.push(frameId, data)
         }
 
         override fun onVideoFrameLost(frameId: Int, fragCount: Int, missingFrags: IntArray) {
@@ -461,8 +466,9 @@ class PlaybackActivity : AppCompatActivity() {
         // 设置项"解码优先级"生效：非自动时覆盖预设 codec
         val pref = settings.codecPref()
         if (pref != Codec.AUTO) cfg = cfg.copy(codec = pref)
-        // 设置项"音频"生效
-        return cfg.copy(audio = settings.audioEnabled())
+        // 设置项"音频"生效：仅在本端音频 socket 绑定成功时请求（端口冲突则回落 0，由 ACK 回填）
+        val audioRequested = settings.audioEnabled() && (receiver?.audioAvailable == true)
+        return cfg.copy(audio = audioRequested)
     }
 
     /**
@@ -548,6 +554,10 @@ class PlaybackActivity : AppCompatActivity() {
                 if (policy == Protocol.POLICY_PIN) maybePromptPin()
             }
         }
+        // 服务端确认的实际音频状态（STREAM_CONFIG_ACK.audio）→ 启停 AudioPlayer
+        uiScope.launch {
+            session.audioActive.collect { active -> applyAudioActive(active) }
+        }
         // AUTH_OK 后启动媒体接收（session tag + 反馈端口 + 密钥）
         session.onSessionReady = { tag, feedbackPort ->
             val r = receiver
@@ -594,7 +604,41 @@ class PlaybackActivity : AppCompatActivity() {
                     }
                 }
                 // 发初始画质
-                session.setQuality(currentConfig())
+                val cfgNow = currentConfig()
+                lastRequestedAudio = cfgNow.audio
+                session.setQuality(cfgNow)
+            }
+        }
+    }
+
+    /** 按服务端 ACK 的实际音频值启停播放器（主线程调用） */
+    private fun applyAudioActive(active: Boolean) {
+        if (active) {
+            if (audioPlayer == null) {
+                val p = AudioPlayer(applicationContext)
+                if (p.start()) {
+                    audioPlayer = p
+                } else {
+                    com.lanscreen.tv.diagnostics.AppLog.event("audio", "AudioPlayer 启动失败（无 opus 解码器）")
+                }
+            }
+        } else {
+            audioPlayer?.let { it.stop() }
+            audioPlayer = null
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 设置页切换音频开关后返回：重发 STREAM_CONFIG，由服务端按实际能力 ACK audio 再启停播放器
+        val st = session.state.value
+        if (st == SessionState.STREAMING || st == SessionState.DEGRADED) {
+            val cfg = currentConfig()
+            if (cfg.audio != lastRequestedAudio) {
+                lastRequestedAudio = cfg.audio
+                com.lanscreen.tv.diagnostics.AppLog.event(
+                    "audio", "播放页恢复：音频开关变化 → 重发 STREAM_CONFIG audio=${cfg.audio}")
+                session.setQuality(cfg)
             }
         }
     }
@@ -760,6 +804,8 @@ class PlaybackActivity : AppCompatActivity() {
         session.disconnect()
         session.close()
         inputDispatcher.releaseControl()
+        audioPlayer?.stop()
+        audioPlayer = null
         receiver?.stop()
         feedback?.stop()
         releaseDecoder()

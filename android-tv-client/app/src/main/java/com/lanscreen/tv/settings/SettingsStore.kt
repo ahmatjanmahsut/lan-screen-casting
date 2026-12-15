@@ -38,7 +38,8 @@ class SettingsStore(context: Context) {
         }).apply()
     }
 
-    fun audioEnabled(): Boolean = prefs.getBoolean(K_AUDIO, false)
+    /** 音频默认开启（投屏即出声）；用户可在设置页关闭 */
+    fun audioEnabled(): Boolean = prefs.getBoolean(K_AUDIO, true)
     fun setAudioEnabled(v: Boolean) = prefs.edit().putBoolean(K_AUDIO, v).apply()
 
     fun autoConnect(): Boolean = prefs.getBoolean(K_AUTO_CONNECT, true)

@@ -117,11 +117,12 @@ data class DeviceInfo(
     override fun hashCode(): Int = id.hashCode()
 }
 
-/** TV 能力位计算 */
-fun tvCaps(h265: Boolean, h264: Boolean, gamepad: Boolean, wideRes: Boolean, lowLatency: Boolean, mouse: Boolean): Long {
+/** TV 能力位计算（audio = 本机具备 audio/opus 解码器 → 通告 CAP_AUDIO_OPUS） */
+fun tvCaps(h265: Boolean, h264: Boolean, gamepad: Boolean, wideRes: Boolean, lowLatency: Boolean, mouse: Boolean, audio: Boolean = false): Long {
     var caps = 0L
     if (h264) caps = caps or Protocol.CAP_H264_DEC
     if (h265) caps = caps or Protocol.CAP_H265_DEC
+    if (audio) caps = caps or Protocol.CAP_AUDIO_OPUS
     if (gamepad) caps = caps or Protocol.CAP_INPUT_GAMEPAD
     if (wideRes) caps = caps or Protocol.CAP_RES_1440P
     if (lowLatency) caps = caps or Protocol.CAP_LOW_LATENCY_DEC

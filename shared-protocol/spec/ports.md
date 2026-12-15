@@ -7,7 +7,7 @@
 | 47820 | UDP | 发现（PROBE/ANNOUNCE/BYE） | Windows 端监听；TV 发送并监听应答 | **不回退**：绑定失败则 UI 报错并提示 `netstat -ano | findstr 47820`，发现功能不可用 |
 | 47821 | TCP | 控制面 | Windows 端监听 | 顺序尝试 47821 → 47825…47830；实际端口必须由 ANNOUNCE / mDNS TXT 通告 |
 | 47822 | UDP | 视频 | Windows 端发送；TV 在 `media_port` 通告接收端口 | TV 侧自行选择（默认 47822），冲突由 TV 选择其它端口并在 HELLO/AUTH_REQ 通告 |
-| 47823 | UDP | 音频 | 同上（video_port+1 约定） | 同视频；若 47823 被占，TV 使用 `media_port + 1` 并在 `caps`/配置协商中体现 |
+| 47823 | UDP | 音频 | 同上（接收端口固定 `media_port + 1` 约定） | 同视频；该端口被占时 TV 不绑定其它端口并请求 `audio=0`（禁用音频），视频照常 |
 | 47824 | UDP | 反馈（NACK/KEYFRAME_REQ/STATS_FAST） | Windows 端监听 | 冲突时由 AUTH_OK 的 `feedback_port` 通告备用端口（47824 起顺序探测，最多 3 个） |
 
 ## 2. 启动检测顺序

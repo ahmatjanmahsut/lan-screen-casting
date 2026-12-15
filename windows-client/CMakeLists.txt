@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(LanScreenWindowsClient VERSION 1.3.9 LANGUAGES CXX)
+project(LanScreenWindowsClient VERSION 1.4.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # LanScreen Windows 客户端（Qt 6 + CMake + vcpkg）
@@ -57,10 +57,16 @@ set(LSC_CORE_SOURCES
     src/encode/EncoderWorker.cpp
     src/encode/MfEncoder.cpp
 
+    src/audio/AudioPcm.cpp
+    src/audio/WasapiLoopbackCapture.cpp
+    src/audio/OpusAudioEncoder.cpp
+    src/audio/AudioEngine.cpp
+
     src/net/ControlServer.cpp
     src/net/DiscoveryResponder.cpp
     src/net/FeedbackReceiver.cpp
     src/net/StreamSender.cpp
+    src/net/AudioStreamSender.cpp
 
     src/ui/Theme.cpp
     src/ui/Icons.cpp

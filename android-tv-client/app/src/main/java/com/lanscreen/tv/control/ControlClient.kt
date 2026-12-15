@@ -104,6 +104,7 @@ class ControlClient(
             wideRes = hwH265Supported(),
             lowLatency = true,
             mouse = true,
+            audio = com.lanscreen.tv.media.AudioPlayer.probeOpusDecoder(),
         )
     }
 
@@ -308,6 +309,7 @@ class ControlClient(
                 height = m[Protocol.TAG_HEIGHT]?.asInt() ?: 0,
                 fps = m[Protocol.TAG_FPS]?.asInt() ?: 0,
                 bitrateKbps = m[Protocol.TAG_BITRATE_KBPS]?.asInt() ?: 0,
+                audio = (m[Protocol.TAG_AUDIO]?.asInt() ?: 0) != 0,
             )
         )
     }

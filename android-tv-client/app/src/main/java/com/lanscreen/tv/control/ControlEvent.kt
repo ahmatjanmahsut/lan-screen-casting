@@ -19,9 +19,10 @@ sealed interface ControlEvent {
     data class AuthOk(
         val sessionTag: Int, val feedbackPort: Int, val resumeToken: ByteArray = ByteArray(0)
     ) : ControlEvent
-    /** 流配置确认（以服务端 STREAM_CONFIG_ACK 实际值为准） */
+    /** 流配置确认（以服务端 STREAM_CONFIG_ACK 实际值为准；audio=服务端实际是否启用音频） */
     data class StreamConfigAck(
-        val codec: Int, val width: Int, val height: Int, val fps: Int, val bitrateKbps: Int
+        val codec: Int, val width: Int, val height: Int, val fps: Int, val bitrateKbps: Int,
+        val audio: Boolean = false,
     ) : ControlEvent
     /** 流开始（STREAM_START，等待 IDR） */
     data class StreamStart(val sessionTag: Int) : ControlEvent

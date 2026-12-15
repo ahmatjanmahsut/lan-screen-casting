@@ -53,6 +53,8 @@ public:
 
     virtual quint16 feedbackPort() const = 0;
     virtual quint32 maxBitrateKbps() const { return 50000; }
+    /// 本机是否具备音频推送能力（FFmpeg opus 编码器可用）；AUTH_OK capsGranted 据此通告。
+    virtual bool audioAvailable() const { return false; }
 };
 
 }  // namespace lsc

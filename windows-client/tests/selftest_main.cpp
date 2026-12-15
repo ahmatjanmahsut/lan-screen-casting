@@ -27,6 +27,9 @@
 #include "net/DiscoveryResponder.h"
 #include "net/FeedbackReceiver.h"
 #include "net/StreamSender.h"
+#include "net/AudioStreamSender.h"
+#include "audio/AudioPcm.h"
+#include "audio/OpusAudioEncoder.h"
 #include "protocol/Protocol.h"
 #include "security/Crypto.h"
 #include "update/UpdateChecker.h"
@@ -60,6 +63,7 @@
 #include <cstdio>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <functional>
 #include <memory>
 
@@ -3482,6 +3486,205 @@ void testQosMath() {
     check(qosLossPermille(0, 100) == 1000, QStringLiteral("全丢 → 1000‰"));
 }
 
+// ---------------------------------------------------------------- 音频
+void testAudio(bool skipEncode) {
+    std::printf("\n== 音频（Opus / UDP 47823） ==\n");
+
+    // 1) 媒体头：payloadType=Opus、MARKER、单包
+    {
+        proto::MediaHeader h;
+        h.payloadType = proto::PayloadType::Opus;
+        h.sessionTag = 0x12345678;
+        h.packetSeq = 7;
+        h.frameId = 3;
+        h.fragIndex = 0;
+        h.fragCount = 1;
+        h.sendTsUs = 123456;
+        h.flags = proto::kFlagMarker;
+        const QByteArray bytes = h.encode();
+        proto::MediaHeader parsed;
+        check(bytes.size() == 24 && proto::MediaHeader::parse(bytes, &parsed),
+              QStringLiteral("音频媒体头 24B 编解码"));
+        check(parsed.payloadType == proto::PayloadType::Opus &&
+                  (parsed.flags & proto::kFlagMarker) != 0 &&
+                  (parsed.flags & proto::kFlagKeyframe) == 0 && parsed.packetSeq == 7 &&
+                  parsed.frameId == 3 && parsed.fragCount == 1 && parsed.sendTsUs == 123456,
+              QStringLiteral("音频头字段（Opus/MARKER/seq/frameId）"));
+    }
+
+    // 2) AudioStreamSender 端到端：UDP 发出 → 解析头 → AES-GCM 解密 → 篡改拒绝
+    {
+        QUdpSocket rx;
+        const bool bound = rx.bind(QHostAddress::LocalHost, 0);
+        check(bound, QStringLiteral("音频测试接收 socket 绑定"));
+        if (bound) {
+            const QByteArray audioKey = crypto::sha256(QByteArrayLiteral("lsc-audio-selftest-key"));
+            const QByteArray audioSalt = QByteArray::fromHex("01020304");
+            crypto::SessionKeyMaterial keys;
+            keys.audioKey = audioKey;
+            keys.audioSalt = audioSalt;
+
+            AudioStreamSender::Config cfg;
+            cfg.address = QHostAddress::LocalHost;
+            cfg.port = rx.localPort();
+            cfg.sessionTag = 0xAABBCCDD;
+            cfg.keys = keys;
+            cfg.encrypt = true;
+
+            AudioStreamSender sender(cfg);
+            sender.start();
+            const QByteArray opus = QByteArray::fromHex("f8fffe0102030405060708");
+            sender.enqueue(opus);
+
+            char buf[2048];
+            qint64 n = -1;
+            QElapsedTimer waitTimer;
+            waitTimer.start();
+            while (waitTimer.elapsed() < 1500 && n < 0) {
+                if (rx.hasPendingDatagrams() || rx.waitForReadyRead(100)) {
+                    n = rx.readDatagram(buf, qint64(sizeof(buf)));
+                }
+            }
+            sender.stopSending();
+            check(n > 24, QStringLiteral("收到音频 UDP 包（%1 B）").arg(n));
+
+            if (n > 24) {
+                const QByteArray data(buf, int(n));
+                proto::MediaHeader h;
+                check(proto::MediaHeader::parse(data.left(24), &h) &&
+                          h.payloadType == proto::PayloadType::Opus &&
+                          (h.flags & proto::kFlagEncryptedMedia) != 0 &&
+                          (h.flags & proto::kFlagMarker) != 0 &&
+                          h.sessionTag == 0xAABBCCDD && h.packetSeq == 1 &&
+                          h.frameId == 1 && h.fragCount == 1,
+                      QStringLiteral("音频包头部（Opus/加密/MARKER/会话/序号）"));
+
+                crypto::AesGcm aes(audioKey);
+                const QByteArray sealed = data.mid(24);
+                const QByteArray nonce = crypto::makeNonce(audioSalt, h.packetSeq);
+                QByteArray plain;
+                check(aes.isValid() && aes.open(nonce, data.left(24), sealed, &plain) &&
+                          plain == opus,
+                      QStringLiteral("音频包 AES-GCM 解密回原文"));
+                QByteArray tampered = sealed;
+                tampered[0] = char(tampered.at(0) ^ 0x55);
+                QByteArray badPlain;
+                check(!aes.open(nonce, data.left(24), tampered, &badPlain),
+                      QStringLiteral("音频包篡改密文被 GCM 拒绝"));
+            }
+            const AudioStreamSender::Stats st = sender.stats();
+            check(st.packets >= 1 && st.dropped == 0 && st.sendErrors == 0,
+                  QStringLiteral("音频发送统计（包=%1 丢=%2 错=%3）")
+                      .arg(st.packets)
+                      .arg(st.dropped)
+                      .arg(st.sendErrors));
+        }
+    }
+
+    // 3) PCM 转换：格式/声道/重采样
+    {
+        audio::PcmFormat fmt;
+        fmt.sampleRate = 48000;
+        fmt.channels = 2;
+        fmt.bitsPerSample = 32;
+        fmt.isFloat = true;
+        const float in[6] = {0.25f, -0.25f, 0.5f, -0.5f, 0.75f, -0.75f};
+        std::vector<float> out;
+        audio::convertToStereoFloat(in, 3, fmt, &out);
+        check(out.size() == 6 && out[0] == 0.25f && out[5] == -0.75f,
+              QStringLiteral("float32 立体声直通"));
+
+        const qint16 mono[2] = {16384, -16384};
+        audio::PcmFormat m = fmt;
+        m.channels = 1;
+        m.bitsPerSample = 16;
+        m.isFloat = false;
+        out.clear();
+        audio::convertToStereoFloat(mono, 2, m, &out);
+        check(out.size() == 4 && std::abs(out[0] - 0.5f) < 1e-4f &&
+                  std::abs(out[1] - 0.5f) < 1e-4f && std::abs(out[2] + 0.5f) < 1e-4f &&
+                  std::abs(out[3] + 0.5f) < 1e-4f,
+              QStringLiteral("int16 单声道复制到左右声道"));
+
+        const float six[12] = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f,
+                               0.7f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f};
+        audio::PcmFormat s = fmt;
+        s.channels = 6;
+        s.channelMask = 0x3F;  // FL FR FC LFE BL BR
+        out.clear();
+        audio::convertToStereoFloat(six, 2, s, &out);
+        check(out.size() == 4 && out[0] == 0.1f && out[1] == 0.2f && out[2] == 0.7f &&
+                  out[3] == 0.8f,
+              QStringLiteral("5.1 降混取 FL/FR"));
+
+        audio::StereoResampler rs(44100, 48000);
+        std::vector<float> inRes(size_t(4410) * 2, 0.5f);
+        std::vector<float> resOut;
+        const int produced = rs.process(inRes.data(), 4410, &resOut);
+        check(produced >= 4799 && produced <= 4801 &&
+                  resOut.size() == size_t(produced) * 2,
+              QStringLiteral("44.1k→48k 重采样比例（%1 帧）").arg(produced));
+        bool flat = !resOut.empty();
+        for (float v : resOut) {
+            if (std::abs(v - 0.5f) > 1e-3f) {
+                flat = false;
+                break;
+            }
+        }
+        check(flat, QStringLiteral("重采样常量信号保持幅度"));
+
+        audio::StereoResampler same(48000, 48000);
+        std::vector<float> inSame = {0.1f, 0.2f, 0.3f, 0.4f};
+        std::vector<float> outSame;
+        check(same.process(inSame.data(), 2, &outSame) == 2 && outSame == inSame,
+              QStringLiteral("48k 直通不重采样"));
+    }
+
+    // 4) FFmpeg 原生 Opus 编码冒烟（帧长 960 / 包 ≤1400B）
+#if LSC_WITH_FFMPEG
+    if (!skipEncode) {
+        audio::OpusAudioEncoder enc;
+        const bool supported = audio::OpusAudioEncoder::isSupported();
+        check(supported, QStringLiteral("FFmpeg 提供 opus 编码器"));
+        if (supported) {
+            const bool opened = enc.open(128, 48000, 2);
+            check(opened, QStringLiteral("Opus 编码器打开（48k/立体声/experimental）"),
+                  enc.lastError());
+            if (opened) {
+                const int fs = enc.frameSize();
+                check(fs == 960, QStringLiteral("Opus 帧长 960（20ms@48k）"),
+                      QString::number(fs));
+                std::vector<float> pcm(size_t(fs) * 2, 0.0f);
+                for (size_t i = 0; i < pcm.size(); ++i) {
+                    pcm[i] = float((int(i % 200) - 100) / 400.0);
+                }
+                int total = 0;
+                int maxBytes = 0;
+                bool ok = true;
+                for (int i = 0; i < 20; ++i) {
+                    QVector<QByteArray> pkts;
+                    if (!enc.encode(pcm.data(), fs, &pkts)) {
+                        ok = false;
+                        break;
+                    }
+                    for (const QByteArray& p : pkts) {
+                        ++total;
+                        maxBytes = std::max(maxBytes, int(p.size()));
+                    }
+                }
+                check(ok, QStringLiteral("Opus 编码 20 帧无错误"), enc.lastError());
+                check(total >= 15, QStringLiteral("Opus 产出数据包（%1 包，低延迟 20ms lookahead）").arg(total));
+                check(maxBytes > 0 && maxBytes <= 1400,
+                      QStringLiteral("Opus 包 ≤1400B（实际 %1）").arg(maxBytes));
+                enc.close();
+            }
+        }
+    }
+#else
+    (void)skipEncode;
+#endif
+}
+
 // ---------------------------------------------------------------- main
 int main(int argc, char* argv[]) {
     setvbuf(stdout, nullptr, _IONBF, 0);  // 便于崩溃时保留输出
@@ -3527,6 +3730,7 @@ int main(int argc, char* argv[]) {
     testStreamSender();
     testStreamSenderNack();
     testFeedbackKeyframe();
+    testAudio(skipEncode);
     if (!skipControl) testControlLoopback();
     if (!skipControl) testControlPairDuringConsent();
     testCodecNegotiationByCaps();

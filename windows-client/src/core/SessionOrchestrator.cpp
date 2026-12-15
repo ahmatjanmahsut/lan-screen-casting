@@ -1,9 +1,11 @@
 ﻿#include "SessionOrchestrator.h"
 
+#include "audio/AudioEngine.h"
 #include "encode/EncoderWorker.h"
 #include "encode/MfEncoder.h"
 #include "core/QosMath.h"
 #include "core/WindowsVirtualDisplayProvider.h"
+#include "net/AudioStreamSender.h"
 #include "net/ControlServer.h"
 #include "net/DiscoveryResponder.h"
 #include "net/FeedbackReceiver.h"
@@ -113,6 +115,18 @@ bool SessionOrchestrator::init(const QString& layoutPath, QString* error) {
                            << "默认模式:" << (m_extendModeDefault ? "扩展" : "复制");
     m_feedback = std::make_unique<FeedbackReceiver>(this);
 
+    // 音频引擎（进程级单实例）：系统默认输出设备环回 → Opus 20ms 帧 → 扇出到各音频会话。
+    // 未启用 FFmpeg/无 opus 编码器时 m_audioSupported=false，协商一律回填 audio=0。
+    m_audio = std::make_unique<audio::AudioEngine>();
+    m_audioSupported = audio::AudioEngine::isSupported();
+    m_audio->setOutput([this](const QByteArray& opus) {
+        QMutexLocker lock(&m_audioMutex);
+        for (AudioStreamSender* s : m_audioSenders) {
+            if (s) s->enqueue(opus);
+        }
+    });
+    qCInfo(lcOrchestrator) << "音频能力:" << (m_audioSupported ? "可用(Opus)" : "不可用");
+
     QString layoutError;
     if (!m_layout->load(layoutPath, &layoutError)) {
         qCWarning(lcOrchestrator) << "layout.json 读取失败:" << layoutError;
@@ -199,6 +213,7 @@ bool SessionOrchestrator::init(const QString& layoutPath, QString* error) {
 
 void SessionOrchestrator::shutdown() {
     if (!m_initialized) return;
+    stopAllAudio();
     QVector<Group*> groups;
     {
         QMutexLocker lock(&m_groupsMutex);
@@ -677,9 +692,21 @@ StreamConfig SessionOrchestrator::applyStreamConfig(ControlSession* session,
                                << actual.bitrateKbps << "kbps";
     }
     // ACK 携带实际生效值；若发生了 codec 回填，error_code/error_text 一并回传（0x1008）。
+    // 音频：仅在“客户端请求 + TV 声明 AUDIO_OPUS + 本机编码器可用”时生效，否则回填 0。
+    const bool tvAudioCap = (tvCaps & proto::caps::kCapAudioOpus) != 0;
+    actual.audio = requested.audio && tvAudioCap && audioAvailable();
+    if (requested.audio && !actual.audio) {
+        qCInfo(lcOrchestrator).noquote()
+            << QStringLiteral("lsc.audio: 请求音频但不可用 → 回填 audio=0（tvCaps=0x%1 pcAudio=%2）")
+                   .arg(tvCaps, 0, 16)
+                   .arg(audioAvailable() ? 1 : 0);
+    }
     if (errorCode) *errorCode = negotiateErr;
     if (errorText) *errorText = negotiateText;
-    if (session) m_sessionConfig.insert(session->sessionId(), actual);
+    if (session) {
+        m_sessionConfig.insert(session->sessionId(), actual);
+        if (session->isStreaming()) updateSessionAudio(session);
+    }
     qCInfo(lcOrchestrator) << "流配置 session" << (session ? session->sessionId() : 0)
                            << actual.width << "x" << actual.height << "@" << actual.fps
                            << actual.bitrateKbps << "kbps" << toString(actual.codec);
@@ -859,6 +886,7 @@ bool SessionOrchestrator::startStream(ControlSession* session, quint16* errorCod
     }
     attachSession(group, session);
     session->setStreaming(true);
+    updateSessionAudio(session);
     emit sessionStateChanged(session->sessionId(), SessionState::Streaming, target.alias);
     emit inputIndicatorChanged(true, session->deviceName());
     qCInfo(lcOrchestrator) << "会话开始串流 session" << session->sessionId() << "target"
@@ -1324,6 +1352,7 @@ void SessionOrchestrator::attachSession(Group* group, ControlSession* session) {
 
 void SessionOrchestrator::detachSession(ControlSession* session) {
     if (!session) return;
+    stopAudioForSession(session->sessionTag());
     Group* group = nullptr;
     {
         QMutexLocker lock(&m_groupsMutex);
@@ -1353,6 +1382,91 @@ void SessionOrchestrator::detachSession(ControlSession* session) {
         empty = group->members.isEmpty();
     }
     if (empty) destroyGroup(group);
+}
+
+// ---------------------------------------------------------------- 音频
+bool SessionOrchestrator::audioAvailable() const { return m_audioSupported; }
+
+void SessionOrchestrator::updateSessionAudio(ControlSession* session) {
+    if (!session || !m_audio) return;
+    QMutexLocker<QRecursiveMutex> control(&m_audioControlMutex);
+    const quint32 tag = session->sessionTag();
+    const StreamConfig cfg = m_sessionConfig.value(session->sessionId(), session->config());
+    const bool tvAudioCap = (session->clientCaps() & proto::caps::kCapAudioOpus) != 0;
+    const bool want = session->isStreaming() && cfg.audio && tvAudioCap && m_audioSupported;
+    if (!want || tag == 0) {
+        stopAudioForSession(tag);
+        return;
+    }
+    {
+        QMutexLocker lock(&m_audioMutex);
+        if (m_audioSenders.contains(tag)) return;
+    }
+    if (!m_audio->isRunning()) {
+        QString err;
+        if (!m_audio->start(&err)) {
+            qCWarning(lcOrchestrator) << "lsc.audio: 音频引擎启动失败:" << err;
+            return;
+        }
+    }
+    AudioStreamSender::Config ac;
+    ac.address = session->peerAddress();
+    ac.port = quint16(session->mediaPort() + 1);  // 协议 ports.md：音频 = media_port + 1
+    ac.sessionTag = tag;
+    ac.keys = session->keys();
+    ac.bitrateKbps = 128;
+    auto* sender = new AudioStreamSender(ac, this);
+    sender->start();
+    {
+        QMutexLocker lock(&m_audioMutex);
+        if (m_audioSenders.contains(tag)) {
+            sender->stopSending();
+            sender->deleteLater();
+            return;
+        }
+        m_audioSenders.insert(tag, sender);
+    }
+    qCInfo(lcOrchestrator).noquote()
+        << QStringLiteral("lsc.audio: 会话 %1 开始推送音频 → %2:%3 tag=%4")
+               .arg(session->sessionId())
+               .arg(ac.address.toString())
+               .arg(ac.port)
+               .arg(tag);
+}
+
+void SessionOrchestrator::stopAudioForSession(quint32 sessionTag) {
+    if (sessionTag == 0) return;
+    QMutexLocker<QRecursiveMutex> control(&m_audioControlMutex);
+    AudioStreamSender* sender = nullptr;
+    bool stopEngine = false;
+    {
+        QMutexLocker lock(&m_audioMutex);
+        sender = m_audioSenders.take(sessionTag);
+        stopEngine = m_audioSenders.isEmpty();
+    }
+    if (sender) {
+        sender->stopSending();
+        sender->deleteLater();
+        qCInfo(lcOrchestrator) << "lsc.audio: 停止会话音频 tag=" << sessionTag;
+    }
+    // 锁已释放（音频引擎线程回调会取 m_audioMutex）；最后一条音频会话结束后停止采集/编码
+    if (stopEngine && m_audio) m_audio->stop();
+}
+
+void SessionOrchestrator::stopAllAudio() {
+    QMutexLocker<QRecursiveMutex> control(&m_audioControlMutex);
+    QVector<AudioStreamSender*> senders;
+    {
+        QMutexLocker lock(&m_audioMutex);
+        senders = m_audioSenders.values().toVector();
+        m_audioSenders.clear();
+    }
+    for (AudioStreamSender* s : senders) {
+        if (!s) continue;
+        s->stopSending();
+        s->deleteLater();
+    }
+    if (m_audio) m_audio->stop();
 }
 
 void SessionOrchestrator::routeFrame(const CapturedFrame& frame) {
@@ -1443,6 +1557,12 @@ QString SessionOrchestrator::diagnosticSummary() const {
     lines << QStringLiteral("编码容量：%1（%2 路）")
                  .arg(m_capacity.backend.isEmpty() ? QStringLiteral("未探测") : m_capacity.backend)
                  .arg(m_capacity.maxSessions);
+    {
+        QMutexLocker lock(&m_audioMutex);
+        lines << QStringLiteral("音频：%1（会话 %2）")
+                     .arg(m_audio ? m_audio->statusSummary() : QStringLiteral("未初始化"))
+                     .arg(m_audioSenders.size());
+    }
     return lines.join(QLatin1Char('\n'));
 }
 
