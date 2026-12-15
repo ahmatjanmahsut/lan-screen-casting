@@ -136,76 +136,92 @@ class AudioPlayer(context: Context) {
         var pending: AudioJitterBuffer.Frame? = null
         try {
             while (running) {
-                var mc = decoder
-                if (mc == null) {
-                    mc = openDecoder()
+                try {
+                    var mc = decoder
                     if (mc == null) {
-                        rebuildAttempts++
-                        if (rebuildAttempts > 3) {
-                            AppLog.event("audio", "Opus 解码器连续打开失败 $rebuildAttempts 次，停止音频")
-                            running = false
-                            break
+                        mc = openDecoder()
+                        if (mc == null) {
+                            rebuildAttempts++
+                            if (rebuildAttempts > 3) {
+                                AppLog.event("audio", "Opus 解码器连续打开失败 $rebuildAttempts 次，停止音频")
+                                running = false
+                                break
+                            }
+                            sleepQuiet(100)
+                            continue
                         }
-                        sleepQuiet(100)
-                        continue
                     }
-                }
 
-                var didWork = false
-                if (pending == null) pending = queue.poll(System.currentTimeMillis())
-                val fr = pending
-                if (fr != null) {
-                    val inIdx = mc.dequeueInputBuffer(0)
-                    if (inIdx >= 0) {
-                        val buf = mc.getInputBuffer(inIdx)
-                        if (buf != null) {
-                            buf.clear()
-                            buf.put(fr.data)
-                            mc.queueInputBuffer(inIdx, 0, fr.data.size, fr.frameId.toLong(), 0)
-                            pending = null
+                    var didWork = false
+                    if (pending == null) pending = queue.poll(System.currentTimeMillis())
+                    val fr = pending
+                    if (fr != null) {
+                        val inIdx = mc.dequeueInputBuffer(0)
+                        if (inIdx >= 0) {
+                            val buf = mc.getInputBuffer(inIdx)
+                            if (buf != null) {
+                                buf.clear()
+                                buf.put(fr.data)
+                                mc.queueInputBuffer(inIdx, 0, fr.data.size, fr.frameId.toLong(), 0)
+                                pending = null
+                                didWork = true
+                            }
+                        }
+                    }
+
+                    val outIdx = mc.dequeueOutputBuffer(info, if (didWork) 5_000L else 0L)
+                    when {
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {}
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            setupTrack(mc.outputFormat)
+                            didWork = true
+                        }
+                        outIdx >= 0 -> {
+                            if (track == null) {
+                                try { setupTrack(mc.outputFormat) } catch (_: Exception) {}
+                            }
+                            val buf = mc.getOutputBuffer(outIdx)
+                            if (buf != null && info.size > 0) {
+                                buf.position(info.offset)
+                                buf.limit(info.offset + info.size)
+                                if (writePcm(buf, info.size)) rebuildAttempts = 0
+                            }
+                            mc.releaseOutputBuffer(outIdx, false)
                             didWork = true
                         }
                     }
-                }
 
-                val outIdx = mc.dequeueOutputBuffer(info, if (didWork) 5_000L else 0L)
-                when {
-                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {}
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        setupTrack(mc.outputFormat)
-                        didWork = true
+                    if (System.currentTimeMillis() - lastLogMs >= 2000L) {
+                        lastLogMs = System.currentTimeMillis()
+                        Log.i(TAG, "lsc.audio: pkts=${packets.get()} bytes=${bytes.get()} " +
+                            "decoded=${decoded.get()} err=${errors.get()} underrun=${underruns.get()} " +
+                            "queue=${queue.size()}")
                     }
-                    outIdx >= 0 -> {
-                        if (track == null) {
-                            try { setupTrack(mc.outputFormat) } catch (_: Exception) {}
-                        }
-                        val buf = mc.getOutputBuffer(outIdx)
-                        if (buf != null && info.size > 0) {
-                            buf.position(info.offset)
-                            buf.limit(info.offset + info.size)
-                            if (writePcm(buf, info.size)) rebuildAttempts = 0
-                        }
-                        mc.releaseOutputBuffer(outIdx, false)
-                        didWork = true
+
+                    if (!didWork) {
+                        synchronized(lock) { lock.wait(5L) }
                     }
+                } catch (e: InterruptedException) {
+                    if (!running) break
+                } catch (e: Exception) {
+                    if (!running) break
+                    errors.incrementAndGet()
+                    rebuildAttempts++
+                    Log.w(TAG, "音频播放异常: ${e.javaClass.simpleName}: ${e.message}")
+                    AppLog.event("audio",
+                        "音频播放异常（第 $rebuildAttempts 次）: ${e.javaClass.simpleName}: ${e.message}")
+                    // 释放解码器/AudioTrack，下一轮自动重建（不拖累视频）
+                    releaseDecoder()
+                    releaseTrackOnly()
+                    pending = null
+                    queue.clear()
+                    if (rebuildAttempts > 3) {
+                        AppLog.event("audio", "音频播放连续异常 $rebuildAttempts 次，停止音频（视频不受影响）")
+                        running = false
+                        break
+                    }
+                    sleepQuiet(100)
                 }
-
-                if (System.currentTimeMillis() - lastLogMs >= 2000L) {
-                    lastLogMs = System.currentTimeMillis()
-                    Log.i(TAG, "lsc.audio: pkts=${packets.get()} bytes=${bytes.get()} " +
-                        "decoded=${decoded.get()} err=${errors.get()} underrun=${underruns.get()} " +
-                        "queue=${queue.size()}")
-                }
-
-                if (!didWork) {
-                    synchronized(lock) { lock.wait(5L) }
-                }
-            }
-        } catch (e: Exception) {
-            if (running) {
-                errors.incrementAndGet()
-                Log.w(TAG, "音频播放异常: ${e.javaClass.simpleName}: ${e.message}")
-                AppLog.event("audio", "音频播放异常: ${e.javaClass.simpleName}: ${e.message}")
             }
         } finally {
             releaseDecoder()
