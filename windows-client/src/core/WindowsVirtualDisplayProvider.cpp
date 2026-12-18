@@ -175,6 +175,173 @@ bool WindowsVirtualDisplayProvider::pickClosestMode(const QString& deviceName, c
     return true;
 }
 
+// ---- 旋转角度与 DEVMODE 方向字段映射 -----------------------------------------
+quint16 WindowsVirtualDisplayProvider::normalizeRotationDegrees(quint16 degrees) {
+    const quint16 r = quint16(degrees % 360);
+    switch (r) {
+        case 0:
+        case 90:
+        case 180:
+        case 270:
+            return r;
+        default:
+            return quint16((r / 90) * 90);
+    }
+}
+
+quint16 WindowsVirtualDisplayProvider::orientationFieldFromDegrees(quint16 degrees) {
+    switch (normalizeRotationDegrees(degrees)) {
+        case 90:
+            return 1;  // DMDO_90
+        case 180:
+            return 2;  // DMDO_180
+        case 270:
+            return 3;  // DMDO_270
+        default:
+            return 0;  // DMDO_DEFAULT
+    }
+}
+
+quint16 WindowsVirtualDisplayProvider::degreesFromOrientationField(quint16 field) {
+    switch (field & 0x3) {
+        case 1:
+            return 90;
+        case 2:
+            return 180;
+        case 3:
+            return 270;
+        default:
+            return 0;
+    }
+}
+
+quint16 WindowsVirtualDisplayProvider::rotateOrientationField(quint16 field, qint16 deltaDegrees) {
+    const int steps = int(deltaDegrees) / 90;
+    const int base = int(field & 0x3);
+    const int v = ((base + steps) % 4 + 4) % 4;
+    return quint16(v);
+}
+
+bool WindowsVirtualDisplayProvider::rotationSwapsAxes(quint16 degrees) {
+    const quint16 r = normalizeRotationDegrees(degrees);
+    return r == 90 || r == 270;
+}
+
+quint16 WindowsVirtualDisplayProvider::currentRotation(const QString& deviceName) {
+    if (deviceName.isEmpty()) return 0;
+    const std::wstring dev = deviceName.toStdWString();
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm)) return 0;
+    return degreesFromOrientationField(dm.dmDisplayOrientation);
+}
+
+QString WindowsVirtualDisplayProvider::stageRotation(const QString& deviceName, quint16 degrees,
+                                                     bool* staged) {
+    if (staged) *staged = false;
+    if (deviceName.isEmpty()) return QStringLiteral("显示器设备名为空");
+    const quint16 rot = normalizeRotationDegrees(degrees);
+    const quint16 targetField = orientationFieldFromDegrees(rot);
+    const std::wstring dev = deviceName.toStdWString();
+
+    // 读取当前设置：已是目标旋转则直接返回，绝不调用 ChangeDisplaySettingsEx
+    // （采集占用期间切换显示模式可能阻塞数秒，拖住 STREAM_START / 首帧）。
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+        return QStringLiteral("枚举当前显示设置失败（%1）").arg(deviceName);
+    }
+    if (dm.dmDisplayOrientation == WORD(targetField)) {
+        return {};
+    }
+
+    // 只标记方向字段：ENUM_CURRENT_SETTINGS 会把分辨率/位置等位也带进 dmFields，
+    // 若一并提交会在「分辨率 + 旋转分别暂存」时把 applyMode 暂存的分辨率覆盖回旧值。
+    // CDS_UPDATEREGISTRY | CDS_NORESET 写入注册表但不立即全局应用，由
+    // applyPendingLayout() 统一生效。
+    dm.dmFields = DM_DISPLAYORIENTATION;
+    dm.dmDisplayOrientation = WORD(targetField);
+    const LONG rc =
+        ChangeDisplaySettingsExW(dev.c_str(), &dm, nullptr,
+                                 CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+    if (rc != DISP_CHANGE_SUCCESSFUL) {
+        return QStringLiteral("设置旋转 %1° 失败 rc=%2（%3）").arg(rot).arg(rc).arg(deviceName);
+    }
+    if (staged) *staged = true;
+    return {};
+}
+
+bool WindowsVirtualDisplayProvider::isEnabled() const {
+    return findVirtualMonitor(CaptureEngine::enumerateMonitors(), nullptr);
+}
+
+MonitorInfo WindowsVirtualDisplayProvider::virtualMonitor() const {
+    MonitorInfo out;
+    if (findVirtualMonitor(CaptureEngine::enumerateMonitors(), &out)) return out;
+    return MonitorInfo{};
+}
+
+QString WindowsVirtualDisplayProvider::statusSummary() const {
+    if (!isAvailable()) {
+        return QStringLiteral("未安装虚拟显示驱动（副屏不可用）");
+    }
+    MonitorInfo vdd;
+    if (!findVirtualMonitor(CaptureEngine::enumerateMonitors(), &vdd)) {
+        return QStringLiteral("虚拟显示驱动已安装，副屏未启用");
+    }
+    int rot = vdd.rotation;
+    if (rot != 90 && rot != 180 && rot != 270) rot = int(currentRotation(vdd.deviceName));
+    return QStringLiteral("副屏已启用：%1 %2x%3 旋转 %4° 位置 (%5,%6)")
+        .arg(vdd.deviceName)
+        .arg(vdd.geometry.width())
+        .arg(vdd.geometry.height())
+        .arg(rot)
+        .arg(vdd.geometry.x())
+        .arg(vdd.geometry.y());
+}
+
+void WindowsVirtualDisplayProvider::setDesiredRotation(quint16 degrees) {
+    QMutexLocker lock(&m_mutex);
+    m_desiredRotation = normalizeRotationDegrees(degrees);
+}
+
+quint16 WindowsVirtualDisplayProvider::desiredRotation() const {
+    QMutexLocker lock(&m_mutex);
+    return m_desiredRotation;
+}
+
+bool WindowsVirtualDisplayProvider::setRotation(quint16 degrees, QString* error) {
+    const quint16 rot = normalizeRotationDegrees(degrees);
+    QMutexLocker lock(&m_mutex);
+    m_desiredRotation = rot;
+    MonitorInfo vdd;
+    if (!findVirtualMonitor(CaptureEngine::enumerateMonitors(), &vdd)) {
+        // 虚拟屏未启用：只记录期望旋转，create() 时应用到位
+        if (error) error->clear();
+        return true;
+    }
+    bool staged = false;
+    const QString rotErr = stageRotation(vdd.deviceName, rot, &staged);
+    if (!rotErr.isEmpty()) {
+        if (error) *error = rotErr;
+        return false;
+    }
+    if (!staged) {
+        // 已是目标旋转：不调用 ChangeDisplaySettingsEx / 全局布局重放
+        if (error) error->clear();
+        return true;
+    }
+    const QString applyErr = applyPendingLayout();
+    if (!applyErr.isEmpty()) {
+        if (error) *error = applyErr;
+        return false;
+    }
+    qCInfo(lcVdd).noquote()
+        << QStringLiteral("副屏旋转已应用 %1°（%2）").arg(rot).arg(vdd.deviceName);
+    if (error) error->clear();
+    return true;
+}
+
 QString WindowsVirtualDisplayProvider::applyMode(const QString& deviceName, const QSize& size,
                                                  int hz) {
     const std::wstring dev = deviceName.toStdWString();
@@ -409,35 +576,52 @@ bool WindowsVirtualDisplayProvider::create(const QString& label, const QSize& si
     // 虚拟屏是"桌面的物理尺寸"，推流尺寸只是编码尺寸——不能因为选了 720p 推流
     // 就把桌面缩成 720p（窗口会变大、布局被破坏）。这里只增不减：
     // 桌面已 ≥ 请求尺寸时保持原样，编码侧自行缩放。
-    const QSize desktop = vdd.geometry.size();
-    QSize want = size;
-    if (desktop.width() >= want.width() && desktop.height() >= want.height()) {
-        want = desktop;
+    // 旋转 90/270 时桌面几何宽高会交换，因此统一换算到「未旋转模式尺寸」再比较，
+    // 避免采集占用期间因误判分辨率不符而多调一次 ChangeDisplaySettingsEx。
+    const quint16 desiredRot = m_desiredRotation;
+    const quint16 curRot = currentRotation(vdd.deviceName);
+    QSize desktopMode = vdd.geometry.size();
+    if (rotationSwapsAxes(curRot)) desktopMode.transpose();
+    // 只增不减：当前未旋转模式尺寸已满足请求（兼容 size 表示未旋转模式尺寸或旋转后
+    // 有效尺寸两种约定）时保持现状；否则切到请求档位（90/270 时按旋转后的有效尺寸
+    // 换算回未旋转模式尺寸）。全部已满足时不调用 ChangeDisplaySettingsEx。
+    bool satisfied = desktopMode.width() >= size.width() && desktopMode.height() >= size.height();
+    if (!satisfied && rotationSwapsAxes(desiredRot)) {
+        satisfied = desktopMode.width() >= size.height() && desktopMode.height() >= size.width();
     }
-
-    // 分辨率与定位是两件独立的事：
-    //  - 分辨率：已是目标就**不要**再调 ChangeDisplaySettingsEx——这块屏此时可能
-    //    正被 DXGI 采集占用，切换模式会阻塞数秒，进而拖住 STREAM_START，表现为
-    //    TV 端 rx=0 反复重连。
-    //  - 位置：即使分辨率已对，屏也可能堆叠在主屏上（默认 1080p 档位根本不走
-    //    分支切换，以及自愈重建出来的新屏），所以定位与模式切换解耦，
-    //    由下面无条件执行。
-    const bool alreadyRight = desktop == want;
+    QSize wantMode = satisfied ? desktopMode
+                               : (rotationSwapsAxes(desiredRot) ? size.transposed() : size);
+    bool resolutionStaged = false;
+    const bool alreadyRight = satisfied;
     if (!alreadyRight) {
         QSize chosen;
         int hz = 0;
-        if (!pickClosestMode(vdd.deviceName, want, &chosen, &hz)) {
+        if (!pickClosestMode(vdd.deviceName, wantMode, &chosen, &hz)) {
             if (error) *error = QStringLiteral("虚拟屏没有可用分辨率（%1）").arg(vdd.deviceName);
             return false;
         }
         // 60Hz 是有意为之：IddCx 虚拟屏 60Hz 与 TV 面板的主流刷新率对齐，推流 30/60fps
         // 都能整除分频，且低于 60Hz 的档位会让 DXGI 采集节奏掉帧。驱动分辨率集
         // （option.txt）由安装器按 60Hz 生成，这里固定请求 60 即落在标准档位上。
-        const QString setError = applyMode(vdd.deviceName, want, 60);
+        const QString setError = applyMode(vdd.deviceName, wantMode, 60);
         if (!setError.isEmpty()) {
             if (error) *error = setError;
             return false;
         }
+        resolutionStaged = true;
+    }
+
+    // 旋转与分辨率分别暂存（CDS_UPDATEREGISTRY | CDS_NORESET），由末尾一次
+    // applyPendingLayout() 统一应用。已是目标旋转时 stageRotation 直接跳过，
+    // 不调用 ChangeDisplaySettingsEx。
+    bool rotationStaged = false;
+    const QString rotationError = stageRotation(vdd.deviceName, desiredRot, &rotationStaged);
+    if (!rotationError.isEmpty()) {
+        qCWarning(lcVdd) << "虚拟屏旋转暂存失败" << rotationError;
+        // 已暂存的分辨率不能留在注册表里不生效，先应用再返回失败
+        if (resolutionStaged) applyPendingLayout();
+        if (error) *error = rotationError;
+        return false;
     }
 
     // E4：分辨率就绪后把虚拟屏挪到所有物理屏最右端。IddCx 虚拟屏默认可能堆叠在
@@ -446,28 +630,41 @@ bool WindowsVirtualDisplayProvider::create(const QString& label, const QSize& si
     bool positionStaged = false;
     positionVirtualDisplay(vdd, &positionStaged);
 
-    // 统一应用：applyMode（CDS_NORESET）暂存的分辨率、positionVirtualDisplay 暂存的
-    // 位置，都在这里生效。**无条件调用**：即使定位失败/枚举不到物理屏（staged=false），
-    // 分辨率的暂存更改也不能留在注册表里不生效；没有暂存更改时是安全 no-op。
-    const QString applyError = applyPendingLayout();
-    if (!applyError.isEmpty()) {
-        qCWarning(lcVdd) << "统一应用显示布局失败" << applyError
-                         << "（注册表里可能残留待应用的暂存模式，下次全局应用时生效）";
+    // 统一应用：只有确实暂存了更改才调用全局布局应用；分辨率/旋转/位置全部已就绪
+    // 时跳过（避免在 DXGI 采集占用虚拟屏期间无谓重放拓扑导致阻塞）。
+    const bool needApply = resolutionStaged || rotationStaged || positionStaged;
+    if (needApply) {
+        const QString applyError = applyPendingLayout();
+        if (!applyError.isEmpty()) {
+            qCWarning(lcVdd) << "统一应用显示布局失败" << applyError;
+            if (error) *error = QStringLiteral("应用虚拟屏显示布局失败：%1").arg(applyError);
+            return false;
+        }
+    } else {
+        qCInfo(lcVdd).noquote()
+            << QStringLiteral("虚拟屏分辨率/旋转/位置均已就绪，跳过 ChangeDisplaySettingsEx 重放");
     }
 
     m_lastMonitorPath = vdd.deviceName;
     if (displayId) *displayId = vdd.id;
-    // 日志如实反映：暂存了什么、是否已应用。分辨率若处于暂存未应用状态
-    // （applyPendingLayout 失败），TV 实际看到的还是旧桌面，不能宣称"就绪"。
-    qCInfo(lcVdd).noquote() << QStringLiteral("虚拟屏就绪 %1 (id=%2) → 桌面 %3x%4%5%6")
-                                   .arg(vdd.deviceName)
-                                   .arg(vdd.id)
-                                   .arg(want.width())
-                                   .arg(want.height())
-                                   .arg(alreadyRight ? QStringLiteral("（已是该分辨率，跳过切换）")
-                                                     : QString())
-                                   .arg(positionStaged ? QStringLiteral("（位置已暂存并应用）")
-                                                       : QString());
+    // 旋转 90/270 时模式尺寸（未旋转）与旋转后有效桌面宽高互换；日志报有效桌面尺寸，
+    // 仅在两者不同时附注未旋转模式尺寸，避免“模式 WxH”与桌面不一致。
+    const QSize effectiveSize = rotationSwapsAxes(desiredRot) ? wantMode.transposed() : wantMode;
+    const QString modeSuffix =
+        (effectiveSize == wantMode)
+            ? QString()
+            : QStringLiteral("（模式 %1x%2）").arg(wantMode.width()).arg(wantMode.height());
+    qCInfo(lcVdd).noquote()
+        << QStringLiteral("虚拟屏就绪 %1 (id=%2) → 桌面 %3x%4%5 旋转 %6°%7%8%9")
+               .arg(vdd.deviceName)
+               .arg(vdd.id)
+               .arg(effectiveSize.width())
+               .arg(effectiveSize.height())
+               .arg(modeSuffix)
+               .arg(desiredRot)
+               .arg(alreadyRight ? QStringLiteral("（已是该分辨率，跳过切换）") : QString())
+               .arg(rotationStaged ? QStringLiteral("（旋转已暂存并应用）") : QString())
+               .arg(positionStaged ? QStringLiteral("（位置已暂存并应用）") : QString());
     return true;
 }
 

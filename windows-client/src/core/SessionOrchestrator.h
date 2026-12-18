@@ -12,6 +12,7 @@
 #include "core/ScreenTargetManager.h"
 #include "core/SourceSupervisor.h"
 #include "encode/EncoderManager.h"
+#include "net/CastDiscovery.h"
 #include "net/ControlHost.h"
 #include "security/ConsentGate.h"
 #include "security/TrustStore.h"
@@ -20,6 +21,7 @@
 #include <QMutex>
 #include <QObject>
 #include <QPair>
+#include <QSize>
 #include <QString>
 
 #include <memory>
@@ -32,6 +34,8 @@ class FeedbackReceiver;
 class EncoderWorker;
 class StreamSender;
 class AudioStreamSender;
+class WindowsVirtualDisplayProvider;
+class DlnaCastSession;
 
 namespace audio {
 class AudioEngine;
@@ -81,6 +85,24 @@ public:
     QString virtualDisplayStatus() const {
         return m_targets ? m_targets->virtualDisplayStatus() : QString();
     }
+
+    // ---- 副屏 / DLNA 投送（OS 级虚拟屏 + 接收端发现）----
+    CastDiscovery* castDiscovery() const { return m_castDiscovery.get(); }
+    /** 副屏状态：未安装驱动 / 未启用 / 已启用+分辨率+旋转+位置 */
+    QString secondaryDisplayStatus() const;
+    /** 记住期望尺寸/旋转并调用 provider create() + 旋转；成功 emit secondaryDisplayChanged() */
+    bool ensureSecondaryDisplay(const QSize& size, quint16 rotationDegrees,
+                                QString* error = nullptr);
+    /** 释放虚拟屏（SETDISPLAYCOUNT 0）；DLNA 投送中或有活跃 StreamGroup 使用虚拟屏时拒绝 */
+    bool releaseSecondaryDisplay(QString* error = nullptr);
+    /** 触发 LanScreen TV App 接收端：确保副屏启用 + 设备设扩展模式 + 发 tv-cast */
+    bool startLanScreenCast(const CastDevice& receiver, QString* error = nullptr);
+    /** 启动 DLNA 实时流投送（虚拟屏采集 + H264/TS/HTTP + AAC 音频 + AVTransport） */
+    bool startDlnaCast(const CastDevice& device, const StreamConfig& config,
+                       QString* error = nullptr);
+    void stopDlnaCast();
+    bool isDlnaCasting() const;
+    QString dlnaCastStatus() const;
 
     QVector<EncoderInfo> availableBackends(Codec codec = Codec::H264);
     /// 流配置协商（纯函数，便于自测）：数值钳制 + 按 TV caps / PC 硬件编码能力解析 codec。
@@ -136,6 +158,10 @@ signals:
     void networkError(const QString& text);
     // 设备显示模式已切换（extend=true 扩展 / false 复制）；失败时 ok=false
     void displayModeChanged(const QString& deviceId, bool extend, bool ok, const QString& detail);
+    // 副屏（虚拟显示）配置/状态变化
+    void secondaryDisplayChanged();
+    // DLNA 投送状态变化（active=true 开始投送，false 已停止）
+    void dlnaCastStateChanged(bool active, const QString& detail);
 
 private:
     struct Group;
@@ -186,6 +212,15 @@ private:
     mutable QMutex m_audioMutex;
     QHash<quint32, AudioStreamSender*> m_audioSenders;  // sessionTag → sender
     bool m_audioSupported = false;
+
+    std::shared_ptr<WindowsVirtualDisplayProvider> m_virtualDisplay;
+    std::unique_ptr<CastDiscovery> m_castDiscovery;
+    DlnaCastSession* m_dlnaSession = nullptr;  // 受 m_groupsMutex 保护
+    QString m_dlnaStatus;                      // 受 m_groupsMutex 保护
+    QSize m_secondaryDesiredSize{1920, 1080};
+    quint16 m_secondaryDesiredRotation = 0;
+    bool m_secondaryConfigured = false;
+    QString m_alias;
 
     mutable QMutex m_groupsMutex;
     QHash<QString, Group*> m_groups;              // key → group

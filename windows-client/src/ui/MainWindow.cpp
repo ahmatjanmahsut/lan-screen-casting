@@ -10,7 +10,6 @@
 
 #include "capture/CaptureEngine.h"
 #include "core/DeviceRegistry.h"
-#include "core/LayoutModel.h"
 #include "core/SessionOrchestrator.h"
 #include "net/ControlServer.h"
 #include "net/DiscoveryResponder.h"
@@ -67,35 +66,14 @@ QPushButton* makeButton(const QString& text, const char* objectName, QWidget* pa
     return button;
 }
 
-QString sourceStateText(SourceState state) {
-    switch (state) {
-        case SourceState::Starting: return QStringLiteral("启动中");
-        case SourceState::Active: return QStringLiteral("运行中");
-        case SourceState::Suspended: return QStringLiteral("挂起");
-        case SourceState::Fallback: return QStringLiteral("降级");
-        case SourceState::Lost: return QStringLiteral("丢失");
-    }
-    return QStringLiteral("未知");
-}
+int fpsIndex(quint8 fps) { return fps >= 60 ? 0 : 1; }
 
-Token sourceStateToken(SourceState state) {
-    switch (state) {
-        case SourceState::Starting: return Token::AccentText;
-        case SourceState::Active: return Token::Ok;
-        case SourceState::Suspended: return Token::Warn;
-        case SourceState::Fallback: return Token::Warn;
-        case SourceState::Lost: return Token::Error;
-    }
-    return Token::TextSecondary;
-}
-
-int resolutionIndex(const StreamConfig& config) {
+/** StreamConfig 宽度 → 画质页分辨率分段（1080p/720p/540p）索引 */
+int qualityResolutionIndex(const StreamConfig& config) {
     if (config.width >= 1920) return 0;
     if (config.width >= 1280) return 1;
     return 2;
 }
-
-int fpsIndex(quint8 fps) { return fps >= 60 ? 0 : 1; }
 
 QScrollArea* makeScrollArea(QWidget* content, QWidget* parent) {
     auto* scroll = new QScrollArea(parent);
@@ -250,7 +228,7 @@ MainWindow::MainWindow(SessionOrchestrator* orchestrator, DeviceRegistry* regist
 
     m_rail = new NavRail(root);
     m_rail->addItem(QStringLiteral("nav_devices"), QStringLiteral("设备"));
-    m_rail->addItem(QStringLiteral("layout"), QStringLiteral("布局"));
+    m_rail->addItem(QStringLiteral("layout"), QStringLiteral("副屏"));
     m_rail->addItem(QStringLiteral("quality"), QStringLiteral("画质"));
     m_rail->addItem(QStringLiteral("diagnostics"), QStringLiteral("诊断"));
     m_rail->addItem(QStringLiteral("nav_settings"), QStringLiteral("设置"));
@@ -264,7 +242,7 @@ MainWindow::MainWindow(SessionOrchestrator* orchestrator, DeviceRegistry* regist
 
     m_stack = new QStackedWidget(right);
     m_stack->addWidget(buildDevicesPage());
-    m_stack->addWidget(buildLayoutPage());
+    m_stack->addWidget(buildSecondaryPage());
     m_stack->addWidget(buildQualityPage());
     m_stack->addWidget(buildDiagnosticsPage());
     m_stack->addWidget(buildSettingsPage());
@@ -278,6 +256,11 @@ MainWindow::MainWindow(SessionOrchestrator* orchestrator, DeviceRegistry* regist
     setContentWidget(root);
     Theme::apply(this);
     refreshAll();
+
+    // 副屏页构建完成后异步触发一轮接收端扫描（不阻塞构造期；CastDiscovery 全异步）。
+    QTimer::singleShot(200, this, [this]() {
+        if (m_orchestrator && m_orchestrator->castDiscovery()) scanCastDevices();
+    });
 
     if (m_orchestrator) {
         connect(m_orchestrator, &SessionOrchestrator::devicesChanged, this, [this]() {
@@ -293,7 +276,7 @@ MainWindow::MainWindow(SessionOrchestrator* orchestrator, DeviceRegistry* regist
                     if (!detail.isEmpty()) setStatusText(detail);
                 });
         connect(m_orchestrator, &SessionOrchestrator::sourceStateChanged, this,
-                [this](const QString&, SourceState, const QString&) { refreshTargets(); });
+                [this](const QString&, SourceState, const QString&) { refreshDiagnostics(); });
         connect(m_orchestrator, &SessionOrchestrator::displayModeChanged, this,
                 [this](const QString& deviceId, bool extend, bool ok, const QString& detail) {
                     Q_UNUSED(deviceId);
@@ -317,6 +300,33 @@ MainWindow::MainWindow(SessionOrchestrator* orchestrator, DeviceRegistry* regist
                             Token::Warn);
                     }
                 });
+        connect(m_orchestrator, &SessionOrchestrator::secondaryDisplayChanged, this,
+                [this]() { refreshSecondary(); });
+        connect(m_orchestrator, &SessionOrchestrator::dlnaCastStateChanged, this,
+                [this](bool active, const QString& detail) {
+                    m_dlnaCastingDeviceId = active ? m_dlnaCastingDeviceId : QString();
+                    if (active) {
+                        setStatusText(QStringLiteral("DLNA 投送已开始：%1").arg(detail));
+                    } else {
+                        setStatusText(detail.isEmpty() ? QStringLiteral("DLNA 投送已停止")
+                                                       : detail);
+                    }
+                    refreshCastList();
+                    updateSecondaryActions();
+                });
+        if (m_orchestrator->castDiscovery()) {
+            connect(m_orchestrator->castDiscovery(), &CastDiscovery::devicesChanged, this,
+                    &MainWindow::refreshCastList);
+            connect(m_orchestrator->castDiscovery(), &CastDiscovery::scanningChanged, this,
+                    [this](bool scanning) {
+                        if (m_scanCastBtn) {
+                            m_scanCastBtn->setEnabled(!scanning && !m_secondaryBusy);
+                            m_scanCastBtn->setText(scanning ? QStringLiteral("扫描中…")
+                                                            : QStringLiteral("扫描设备"));
+                        }
+                    });
+            // 发现日志经由 orchestrator 的 logMessage 转发，无需重复连接。
+        }
         if (m_orchestrator->capture()) {
             connect(m_orchestrator->capture(), &CaptureEngine::backendChanged, this,
                     [this](const QString&, const QString&) { updateCaptureBackend(); });
@@ -537,63 +547,169 @@ QWidget* MainWindow::buildDevicesPage() {
                      refresh);
 }
 
-// ---------------------------------------------------------------- W2 布局
-QWidget* MainWindow::buildLayoutPage() {
-    auto* body = new QWidget;
-    auto* layout = new QVBoxLayout(body);
+// ---------------------------------------------------------------- W2 副屏
+// UU 风格副屏页：上半是「虚拟副屏」（OS 级虚拟显示器，画质/旋转/系统设置入口），
+// 下半是「投送到电视」（发现接收端 → TV App 触发回连 / DLNA 实时流投送）。
+QWidget* MainWindow::buildSecondaryPage() {
+    auto* content = new QWidget;
+    auto* layout = new QVBoxLayout(content);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(Theme::space(3));
+    layout->setSpacing(Theme::Metrics::CardGap);
 
-    m_targetStack = new QStackedWidget(body);
-    m_targetList = new QListWidget(m_targetStack);
-    m_targetList->setObjectName(QStringLiteral("CardList"));
-    m_targetList->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_targetList->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    m_targetList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_targetList->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
-    m_targetList->setFrameShape(QFrame::NoFrame);
-    m_targetList->setUniformItemSizes(true);
-    m_targetList->setMouseTracking(true);
-    m_targetList->setItemDelegate(
-        m_targetDelegate = new CardListDelegate(CardListMode::Target, m_targetList));
+    auto addCard = [content, layout](const QString& title, const QString& description) {
+        auto* card = makeCard(content);
+        auto* cardLayout = static_cast<QVBoxLayout*>(card->layout());
+        cardLayout->addWidget(
+            makeLabel(title, QStringLiteral("SectionTitle"), TypeToken::Section, 600, card));
+        auto* desc = makeLabel(description, QStringLiteral("Caption"), TypeToken::Caption, 400,
+                               card);
+        desc->setWordWrap(true);
+        cardLayout->addWidget(desc);
+        layout->addWidget(card);
+        return card;
+    };
 
-    m_targetEmpty = new EmptyState(
-        QStringLiteral("还没有屏幕目标"),
-        QStringLiteral("为电视创建一路画面：选择主屏镜像，设置布局与画质。"),
-        QStringLiteral("新增主屏镜像目标"), m_targetStack);
-    m_targetEmpty->onAction = [this]() { addMirrorTarget(); };
+    // ---- 卡片 1：虚拟副屏 ----
+    auto* vddCard = addCard(
+        QStringLiteral("虚拟副屏"),
+        QStringLiteral("在系统里创建一块虚拟显示器作为第二屏；电视/设备投送都采集这块屏。"
+                       "位置与布局方向请在系统显示设置里拖动虚拟屏，画质在「画质」页设置。"));
+    {
+        auto* cardLayout = static_cast<QVBoxLayout*>(vddCard->layout());
+        m_secondaryStatusLabel = makeLabel(QStringLiteral("—"), QStringLiteral("Caption"),
+                                           TypeToken::Body, 600, vddCard);
+        m_secondaryStatusLabel->setWordWrap(true);
+        cardLayout->addWidget(m_secondaryStatusLabel);
 
-    m_targetStack->addWidget(m_targetList);
-    m_targetStack->addWidget(m_targetEmpty);
-    layout->addWidget(m_targetStack, 1);
+        auto* resolutionRow = new QWidget(vddCard);
+        auto* resolutionLayout = new QHBoxLayout(resolutionRow);
+        resolutionLayout->setContentsMargins(0, 0, 0, 0);
+        resolutionLayout->setSpacing(Theme::Metrics::InlineGap);
+        resolutionLayout->addWidget(
+            makeLabel(QStringLiteral("分辨率"), QStringLiteral("Muted"), TypeToken::Caption, 400,
+                      resolutionRow));
+        resolutionLayout->addStretch(1);
+        m_vddResolutionSeg = new SegmentedControl(
+            {QStringLiteral("1920×1080"), QStringLiteral("1280×720"),
+             QStringLiteral("2560×1440")},
+            resolutionRow);
+        resolutionLayout->addWidget(m_vddResolutionSeg);
+        cardLayout->addWidget(resolutionRow, 0, Qt::AlignLeft);
 
-    auto* actions = new QHBoxLayout();
-    actions->setContentsMargins(0, 0, 0, 0);
-    actions->setSpacing(Theme::Metrics::InlineGap);
-    auto* add = makeButton(QStringLiteral("新增主屏镜像目标"), "Primary", body);
-    m_rotateBtn = makeButton(QStringLiteral("旋转 +90°"), "Secondary", body);
-    m_deleteTargetBtn = makeButton(QStringLiteral("删除目标"), "Danger", body);
-    actions->addWidget(add);
-    actions->addWidget(m_rotateBtn);
-    actions->addStretch(1);
-    actions->addWidget(m_deleteTargetBtn);
-    layout->addLayout(actions);
+        auto* rotationRow = new QWidget(vddCard);
+        auto* rotationLayout = new QHBoxLayout(rotationRow);
+        rotationLayout->setContentsMargins(0, 0, 0, 0);
+        rotationLayout->setSpacing(Theme::Metrics::InlineGap);
+        rotationLayout->addWidget(
+            makeLabel(QStringLiteral("旋转"), QStringLiteral("Muted"), TypeToken::Caption, 400,
+                      rotationRow));
+        rotationLayout->addStretch(1);
+        m_vddRotationSeg = new SegmentedControl(
+            {QStringLiteral("0°"), QStringLiteral("90°"), QStringLiteral("180°"),
+             QStringLiteral("270°")},
+            rotationRow);
+        rotationLayout->addWidget(m_vddRotationSeg);
+        cardLayout->addWidget(rotationRow, 0, Qt::AlignLeft);
 
-    connect(add, &QPushButton::clicked, this, &MainWindow::addMirrorTarget);
-    connect(m_rotateBtn, &QPushButton::clicked, this, &MainWindow::rotateSelectedTarget);
-    connect(m_deleteTargetBtn, &QPushButton::clicked, this, &MainWindow::deleteSelectedTarget);
-    connect(m_targetList, &QListWidget::itemSelectionChanged, this, [this]() {
-        const bool has = !selectedTargetId().isEmpty();
-        if (m_rotateBtn) m_rotateBtn->setEnabled(has);
-        if (m_deleteTargetBtn) m_deleteTargetBtn->setEnabled(has);
-        refreshQualityFromSelection();
-    });
+        // 记住上次选择（QSettings），与设置页主题持久化同一命名空间。
+        QSettings settings;
+        const int savedResolution =
+            qBound(0, settings.value(QStringLiteral("ui/secondaryResolution"), 0).toInt(), 2);
+        const int savedRotation =
+            qBound(0, settings.value(QStringLiteral("ui/secondaryRotation"), 0).toInt(), 3);
+        m_vddResolutionSeg->setCurrent(savedResolution);
+        m_vddRotationSeg->setCurrent(savedRotation);
+        m_vddResolutionSeg->onChanged = [this](int index) {
+            QSettings s;
+            s.setValue(QStringLiteral("ui/secondaryResolution"), index);
+        };
+        m_vddRotationSeg->onChanged = [this](int index) {
+            QSettings s;
+            s.setValue(QStringLiteral("ui/secondaryRotation"), index);
+        };
 
-    auto* refresh = makeButton(QStringLiteral("刷新"), "Secondary");
-    connect(refresh, &QPushButton::clicked, this, &MainWindow::refreshTargets);
+        auto* actions = new QWidget(vddCard);
+        auto* actionLayout = new QHBoxLayout(actions);
+        actionLayout->setContentsMargins(0, 0, 0, 0);
+        actionLayout->setSpacing(Theme::Metrics::InlineGap);
+        m_applyVddBtn = makeButton(QStringLiteral("启用副屏"), "Primary", actions);
+        m_releaseVddBtn = makeButton(QStringLiteral("停用副屏"), "Secondary", actions);
+        auto* systemSettingsBtn =
+            makeButton(QStringLiteral("打开系统显示设置…"), "Secondary", actions);
+        actionLayout->addWidget(m_applyVddBtn);
+        actionLayout->addWidget(m_releaseVddBtn);
+        actionLayout->addStretch(1);
+        actionLayout->addWidget(systemSettingsBtn);
+        cardLayout->addWidget(actions);
 
-    return buildPage(QStringLiteral("布局"), QStringLiteral("为每台电视定义画面区域与旋转"), body,
-                     refresh);
+        connect(m_applyVddBtn, &QPushButton::clicked, this,
+                &MainWindow::applySecondaryDisplay);
+        connect(m_releaseVddBtn, &QPushButton::clicked, this,
+                &MainWindow::releaseSecondaryDisplay);
+        connect(systemSettingsBtn, &QPushButton::clicked, this,
+                &MainWindow::openSystemDisplaySettings);
+    }
+
+    // ---- 卡片 2：投送到电视 ----
+    auto* castCard = addCard(
+        QStringLiteral("投送到电视"),
+        QStringLiteral("扫描局域网内的接收端：LanScreen TV App 触发电视回连（首次需在电视端"
+                       "确认配对），DLNA 设备走实时流投送；AirPlay/多屏互动本期仅发现。"));
+    {
+        auto* cardLayout = static_cast<QVBoxLayout*>(castCard->layout());
+        m_castStack = new QStackedWidget(castCard);
+        m_castList = new QListWidget(m_castStack);
+        m_castList->setObjectName(QStringLiteral("CardList"));
+        m_castList->setSelectionMode(QAbstractItemView::SingleSelection);
+        m_castList->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        m_castList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        m_castList->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+        m_castList->setFrameShape(QFrame::NoFrame);
+        m_castList->setUniformItemSizes(true);
+        m_castList->setMouseTracking(true);
+        m_castList->setItemDelegate(
+            m_castDelegate = new CardListDelegate(CardListMode::Device, m_castList));
+        m_castList->setMaximumHeight(int(Theme::Metrics::RowHeight * 4.5));
+
+        m_castEmpty = new EmptyState(
+            QStringLiteral("没有发现可投送的设备"),
+            QStringLiteral("点击「扫描设备」搜索局域网内的电视 / DLNA 接收端。"),
+            QStringLiteral("扫描设备"), m_castStack);
+        m_castEmpty->onAction = [this]() { scanCastDevices(); };
+
+        m_castStack->addWidget(m_castList);
+        m_castStack->addWidget(m_castEmpty);
+        cardLayout->addWidget(m_castStack);
+
+        auto* actions = new QWidget(castCard);
+        auto* actionLayout = new QHBoxLayout(actions);
+        actionLayout->setContentsMargins(0, 0, 0, 0);
+        actionLayout->setSpacing(Theme::Metrics::InlineGap);
+        m_castBtn = makeButton(QStringLiteral("投送到选中设备"), "Primary", actions);
+        m_stopDlnaBtn = makeButton(QStringLiteral("停止 DLNA 投送"), "Danger", actions);
+        m_scanCastBtn = makeButton(QStringLiteral("扫描设备"), "Secondary", actions);
+        actionLayout->addWidget(m_castBtn);
+        actionLayout->addWidget(m_stopDlnaBtn);
+        actionLayout->addStretch(1);
+        actionLayout->addWidget(m_scanCastBtn);
+        cardLayout->addWidget(actions);
+
+        m_castHint = makeLabel(
+            QStringLiteral("提示：投送 TV App 前先启用副屏；DLNA 投送会按虚拟副屏分辨率输出。"),
+            QStringLiteral("Muted"), TypeToken::Caption, 400, castCard);
+        m_castHint->setWordWrap(true);
+        cardLayout->addWidget(m_castHint);
+
+        connect(m_scanCastBtn, &QPushButton::clicked, this, &MainWindow::scanCastDevices);
+        connect(m_castBtn, &QPushButton::clicked, this, &MainWindow::castToSelected);
+        connect(m_stopDlnaBtn, &QPushButton::clicked, this, &MainWindow::stopDlnaCast);
+        connect(m_castList, &QListWidget::itemSelectionChanged, this,
+                &MainWindow::updateSecondaryActions);
+    }
+
+    return buildPage(QStringLiteral("副屏"),
+                     QStringLiteral("把电视变成电脑的无线第二屏（画面 + 音频，仅显示）"),
+                     makeScrollArea(content, nullptr));
 }
 
 // ---------------------------------------------------------------- W3 画质
@@ -602,19 +718,6 @@ QWidget* MainWindow::buildQualityPage() {
     auto* layout = new QVBoxLayout(content);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(Theme::Metrics::CardGap);
-
-    auto* scopeRow = new QWidget(content);
-    auto* scopeLayout = new QHBoxLayout(scopeRow);
-    scopeLayout->setContentsMargins(0, 0, 0, 0);
-    scopeLayout->setSpacing(Theme::Metrics::InlineGap);
-    scopeLayout->addWidget(makeLabel(QStringLiteral("作用范围"),
-                                     QStringLiteral("SectionTitle"), TypeToken::Body, 600,
-                                     scopeRow));
-    scopeLayout->addStretch(1);
-    m_scopeSeg = new SegmentedControl(
-        {QStringLiteral("选中目标"), QStringLiteral("新会话默认")}, scopeRow);
-    scopeLayout->addWidget(m_scopeSeg);
-    layout->addWidget(scopeRow);
 
     auto addCard = [this, content, layout](const QString& title, const QString& description,
                                            QWidget* control) {
@@ -649,13 +752,13 @@ QWidget* MainWindow::buildQualityPage() {
             m_bitrateStepper);
 
     m_qualityHint = makeLabel(
-        QStringLiteral("「选中目标」立即写入该目标的配置；「新会话默认」用于之后新增的目标。"),
+        QStringLiteral("画质作为「副屏默认」作用域保存：影响之后发起的副屏投送与 DLNA 实时流。"),
         QStringLiteral("Muted"), TypeToken::Caption, 400, content);
     m_qualityHint->setWordWrap(true);
     layout->addWidget(m_qualityHint);
     layout->addStretch(1);
 
-    auto* apply = makeButton(QStringLiteral("应用到选中目标"), "Primary");
+    auto* apply = makeButton(QStringLiteral("应用画质设置"), "Primary");
     connect(apply, &QPushButton::clicked, this, &MainWindow::applyQuality);
 
     return buildPage(QStringLiteral("画质"), QStringLiteral("编码、分辨率、帧率与码率"), 
@@ -908,12 +1011,14 @@ QWidget* MainWindow::buildSettingsPage() {
 // ---------------------------------------------------------------- 刷新
 void MainWindow::refreshAll() {
     refreshDevices();
-    refreshTargets();
+    refreshSecondary();
+    refreshCastList();
     refreshDiagnostics();
     refreshSettingsState();
-    refreshQualityFromSelection();
+    refreshQuality();
     refreshDisplayMode();
     updateCaptureBackend();
+    updateSecondaryActions();
 }
 
 void MainWindow::updateCaptureBackend() {
@@ -984,57 +1089,118 @@ void MainWindow::refreshDevices() {
     updateDeviceActions();
 }
 
-void MainWindow::refreshTargets() {
-    if (!m_targetList || !m_orchestrator) return;
-    LayoutModel* model = m_orchestrator->layout();
-    const QString keep = selectedTargetId();
+void MainWindow::refreshSecondary() {
+    if (m_secondaryStatusLabel && m_orchestrator) {
+        const QString status = m_orchestrator->secondaryDisplayStatus();
+        m_secondaryStatusLabel->setText(status.isEmpty() ? QStringLiteral("—") : status);
+    }
+    updateSecondaryActions();
+}
+
+void MainWindow::refreshCastList() {
+    if (!m_castList || !m_orchestrator || !m_orchestrator->castDiscovery()) return;
+    const QString keep = selectedCastId();
+    const bool dlnaCasting = m_orchestrator->isDlnaCasting();
     {
-        QSignalBlocker blocker(m_targetList);
-        m_targetList->clear();
-        const QVector<ScreenTarget> targets = model ? model->targets() : QVector<ScreenTarget>();
-        for (const ScreenTarget& target : targets) {
-            auto* item = new QListWidgetItem(m_targetList);
+        QSignalBlocker blocker(m_castList);
+        m_castList->clear();
+        const QVector<CastDevice> devices = m_orchestrator->castDiscovery()->devices();
+        for (const CastDevice& device : devices) {
+            auto* item = new QListWidgetItem(m_castList);
             item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
-            item->setData(RoleId, target.id);
-            item->setData(RoleTitle,
-                          target.alias.isEmpty() ? QStringLiteral("未命名目标") : target.alias);
-            const QString codec = toString(target.config.codec);
-            QString subtitle = target.monitorPath.isEmpty() ? QStringLiteral("—")
-                                                            : target.monitorPath;
-            subtitle += QStringLiteral(" · %1×%2@%3 %4")
-                            .arg(target.config.width)
-                            .arg(target.config.height)
-                            .arg(target.config.fps)
-                            .arg(codec);
-            subtitle += QStringLiteral(" · 布局 %1,%2 %3×%4")
-                            .arg(target.layout.x)
-                            .arg(target.layout.y)
-                            .arg(target.layout.w)
-                            .arg(target.layout.h);
-            subtitle += QStringLiteral(" · 旋转 %1°").arg(target.layout.rotation);
+            item->setData(RoleId, device.id);
+            item->setData(RoleTitle, device.name.isEmpty() ? QStringLiteral("(未命名设备)")
+                                                           : device.name);
+            // 副标题：发现详情 + 主机；不可投送时追加原因说明。
+            QString subtitle = device.detail.isEmpty() ? QStringLiteral("—") : device.detail;
+            if (!device.host.isEmpty() && !subtitle.contains(device.host)) {
+                subtitle += QStringLiteral(" · ") + device.host;
+            }
+            if (!device.castable && !device.unsupportedReason.isEmpty()) {
+                subtitle += QStringLiteral("（") + device.unsupportedReason +
+                            QStringLiteral("，仅发现，暂不支持投送）");
+            }
             item->setData(RoleSubtitle, subtitle);
-            item->setData(RoleIcon, QStringLiteral("layout"));
-            item->setData(RoleStatusText, sourceStateText(target.sourceState));
-            item->setData(RoleStatusToken,
-                          static_cast<int>(sourceStateToken(target.sourceState)));
+            item->setData(RoleIcon, device.kind == CastKind::LanScreenTv ||
+                                            device.kind == CastKind::DlnaRenderer
+                                        ? QStringLiteral("device_tv")
+                                        : QStringLiteral("device_pc"));
+
+            // 类型 / 状态胶囊：优先显示投送中状态。
+            QString pill;
+            Token pillToken = Token::TextSecondary;
+            if (dlnaCasting && device.id == m_dlnaCastingDeviceId) {
+                pill = QStringLiteral("DLNA 投送中");
+                pillToken = Token::Ok;
+            } else if (!device.castable) {
+                pill = QStringLiteral("仅发现");
+                pillToken = Token::Warn;
+            } else {
+                switch (device.kind) {
+                    case CastKind::LanScreenTv:
+                        pill = QStringLiteral("TV App");
+                        pillToken = Token::AccentText;
+                        break;
+                    case CastKind::DlnaRenderer:
+                        pill = QStringLiteral("DLNA");
+                        pillToken = Token::Ok;
+                        break;
+                    case CastKind::AirPlay:
+                        pill = QStringLiteral("AirPlay");
+                        pillToken = Token::Warn;
+                        break;
+                    case CastKind::MultiScreen:
+                        pill = QStringLiteral("多屏互动");
+                        pillToken = Token::Warn;
+                        break;
+                }
+            }
+            item->setData(RolePillText, pill);
+            item->setData(RolePillToken, static_cast<int>(pillToken));
         }
         if (!keep.isEmpty()) {
-            for (int row = 0; row < m_targetList->count(); ++row) {
-                if (m_targetList->item(row)->data(RoleId).toString() == keep) {
-                    m_targetList->setCurrentRow(row);
+            for (int row = 0; row < m_castList->count(); ++row) {
+                if (m_castList->item(row)->data(RoleId).toString() == keep) {
+                    m_castList->setCurrentRow(row);
                     break;
                 }
             }
         }
-        if (m_targetStack) {
-            m_targetStack->setCurrentWidget(m_targetList->count() > 0
-                                                ? static_cast<QWidget*>(m_targetList)
-                                                : static_cast<QWidget*>(m_targetEmpty));
+        if (m_castStack) {
+            m_castStack->setCurrentWidget(m_castList->count() > 0
+                                              ? static_cast<QWidget*>(m_castList)
+                                              : static_cast<QWidget*>(m_castEmpty));
         }
     }
-    const bool hasSelection = !selectedTargetId().isEmpty();
-    if (m_rotateBtn) m_rotateBtn->setEnabled(hasSelection);
-    if (m_deleteTargetBtn) m_deleteTargetBtn->setEnabled(hasSelection);
+    updateSecondaryActions();
+}
+
+void MainWindow::updateSecondaryActions() {
+    // 扫描按钮：扫描中 / 副屏操作进行中时禁用（防抖）。
+    const bool scanning = m_orchestrator && m_orchestrator->castDiscovery() &&
+                          m_orchestrator->castDiscovery()->isScanning();
+    if (m_scanCastBtn) {
+        m_scanCastBtn->setEnabled(!scanning && !m_secondaryBusy);
+        m_scanCastBtn->setText(scanning ? QStringLiteral("扫描中…") : QStringLiteral("扫描设备"));
+    }
+    if (m_castEmpty && m_castEmpty->findChild<QPushButton*>()) {
+        m_castEmpty->findChild<QPushButton*>()->setEnabled(!scanning && !m_secondaryBusy);
+    }
+    // 投送按钮：仅可投送设备可点。
+    if (m_castBtn) {
+        const CastDevice device = selectedCastDevice();
+        m_castBtn->setEnabled(!m_secondaryBusy && !device.id.isEmpty() && device.castable);
+    }
+    // 停止 DLNA：仅投送中可用。
+    if (m_stopDlnaBtn) {
+        const bool casting = m_orchestrator && m_orchestrator->isDlnaCasting();
+        m_stopDlnaBtn->setEnabled(casting);
+        m_stopDlnaBtn->setToolTip(casting ? QString()
+                                          : QStringLiteral("当前没有进行中的 DLNA 投送"));
+    }
+    // 启用/停用副屏：配置操作进行中禁用，避免重复触发。
+    if (m_applyVddBtn) m_applyVddBtn->setEnabled(!m_secondaryBusy);
+    if (m_releaseVddBtn) m_releaseVddBtn->setEnabled(!m_secondaryBusy);
 }
 
 void MainWindow::refreshDiagnostics() {
@@ -1086,19 +1252,13 @@ void MainWindow::refreshSettingsState() {
     }
 }
 
-void MainWindow::refreshQualityFromSelection() {
+void MainWindow::refreshQuality() {
     if (!m_codecSeg || !m_resolutionSeg || !m_fpsSeg || !m_bitrateStepper) return;
-    StreamConfig config = m_defaultConfig;
-    const QString id = selectedTargetId();
-    if (!id.isEmpty() && m_orchestrator && m_orchestrator->layout()) {
-        if (const ScreenTarget* target = m_orchestrator->layout()->find(id)) {
-            config = target->config;
-        }
-    }
-    m_codecSeg->setCurrent(static_cast<int>(config.codec));
-    m_resolutionSeg->setCurrent(resolutionIndex(config));
-    m_fpsSeg->setCurrent(fpsIndex(config.fps));
-    m_bitrateStepper->setValue(qBound(2, int(config.bitrateKbps / 1000), 20));
+    // 画质页不再依赖选中目标：直接反映「副屏默认」配置。
+    m_codecSeg->setCurrent(static_cast<int>(m_defaultConfig.codec));
+    m_resolutionSeg->setCurrent(qualityResolutionIndex(m_defaultConfig));
+    m_fpsSeg->setCurrent(fpsIndex(m_defaultConfig.fps));
+    m_bitrateStepper->setValue(qBound(2, int(m_defaultConfig.bitrateKbps / 1000), 20));
 }
 
 void MainWindow::updateDeviceActions() {
@@ -1179,52 +1339,161 @@ void MainWindow::applyDisplayMode(int index) {
     refreshDisplayMode();
 }
 
-// ---------------------------------------------------------------- 动作
-void MainWindow::addMirrorTarget() {
-    if (!m_orchestrator || !m_orchestrator->layout()) return;
-    const QVector<MonitorInfo> monitors = CaptureEngine::enumerateMonitors();
-    if (monitors.isEmpty()) {
-        MessageDialog::present(this, QStringLiteral("布局"),
-                               QStringLiteral("未发现可采集的显示器。请确认桌面会话已登录。"),
+// ---------------------------------------------------------------- 副屏动作
+void MainWindow::applySecondaryDisplay() {
+    if (!m_orchestrator || m_secondaryBusy) return;
+    m_secondaryBusy = true;
+    updateSecondaryActions();
+    QString error;
+    const bool ok = m_orchestrator->ensureSecondaryDisplay(selectedVddSize(),
+                                                           selectedVddRotation(), &error);
+    m_secondaryBusy = false;
+    if (ok) {
+        refreshSecondary();
+        setStatusText(QStringLiteral("副屏设置已应用（%1 · %2°）")
+                          .arg(selectedVddSize().width())
+                          .arg(selectedVddRotation()));
+    } else {
+        setStatusText(QStringLiteral("副屏启用失败"));
+        MessageDialog::present(this, QStringLiteral("副屏启用失败"),
+                               error.isEmpty() ? QStringLiteral("虚拟副屏创建失败，请确认已安装"
+                                                               "虚拟显示驱动。")
+                                               : error,
+                               Token::Warn);
+    }
+    updateSecondaryActions();
+}
+
+void MainWindow::releaseSecondaryDisplay() {
+    if (!m_orchestrator || m_secondaryBusy) return;
+    m_secondaryBusy = true;
+    updateSecondaryActions();
+    QString error;
+    const bool ok = m_orchestrator->releaseSecondaryDisplay(&error);
+    m_secondaryBusy = false;
+    if (ok) {
+        refreshSecondary();
+        setStatusText(QStringLiteral("虚拟副屏已停用"));
+    } else {
+        // 常见拒绝：DLNA 投送中 / 有电视正使用虚拟副屏串流。
+        setStatusText(QStringLiteral("停用副屏被拒绝"));
+        MessageDialog::present(this, QStringLiteral("停用副屏失败"),
+                               error.isEmpty() ? QStringLiteral("当前有会话正在使用虚拟副屏，"
+                                                               "请先停止投送。")
+                                               : error,
+                               Token::Warn);
+    }
+    updateSecondaryActions();
+}
+
+void MainWindow::openSystemDisplaySettings() {
+    QDesktopServices::openUrl(QUrl(QStringLiteral("ms-settings:display")));
+    setStatusText(QStringLiteral("已打开系统显示设置：位置/布局方向请在这里拖动虚拟屏"));
+}
+
+void MainWindow::scanCastDevices() {
+    if (!m_orchestrator || !m_orchestrator->castDiscovery()) return;
+    if (m_orchestrator->castDiscovery()->isScanning()) return;  // 扫描中防重复
+    m_orchestrator->castDiscovery()->scan();
+    updateSecondaryActions();
+}
+
+void MainWindow::castToSelected() {
+    if (!m_orchestrator || m_secondaryBusy) return;
+    const CastDevice device = selectedCastDevice();
+    if (device.id.isEmpty()) {
+        setStatusText(QStringLiteral("请先在列表中选择要投送的设备"));
+        return;
+    }
+    if (!device.castable) {
+        setStatusText(QStringLiteral("该设备暂不支持投送"));
+        MessageDialog::present(this, QStringLiteral("暂不支持投送"),
+                               device.unsupportedReason.isEmpty()
+                                   ? QStringLiteral("该设备仅支持发现，暂不支持投送。")
+                                   : device.unsupportedReason,
                                Token::Warn);
         return;
     }
-    MonitorInfo primary = monitors.first();
-    for (const MonitorInfo& monitor : monitors) {
-        if (monitor.primary) primary = monitor;
+
+    m_secondaryBusy = true;
+    updateSecondaryActions();
+
+    // 先确保虚拟副屏已启用（两种接收端都采集这块屏）。
+    QString error;
+    if (!m_orchestrator->ensureSecondaryDisplay(selectedVddSize(), selectedVddRotation(),
+                                                &error)) {
+        m_secondaryBusy = false;
+        setStatusText(QStringLiteral("副屏启用失败，投送未开始"));
+        MessageDialog::present(this, QStringLiteral("副屏启用失败"),
+                               error.isEmpty() ? QStringLiteral("虚拟副屏创建失败，请确认已安装"
+                                                               "虚拟显示驱动。")
+                                               : error,
+                               Token::Warn);
+        updateSecondaryActions();
+        return;
     }
-    DeviceInfo synthetic;
-    synthetic.id = QStringLiteral("local-preview");
-    synthetic.name = QStringLiteral("本机预览");
-    StreamConfig config = m_defaultConfig;
-    config.width = quint16(primary.geometry.width());
-    config.height = quint16(primary.geometry.height());
-    m_orchestrator->layout()->addTarget(synthetic, primary, config);
-    refreshTargets();
+
+    bool ok = false;
+    if (device.kind == CastKind::LanScreenTv) {
+        ok = m_orchestrator->startLanScreenCast(device, &error);
+        if (ok) {
+            setStatusText(QStringLiteral("已通知电视 %1，等待电视连接（首次需在电视端确认配对）")
+                              .arg(device.name.isEmpty() ? device.host : device.name));
+        }
+    } else if (device.kind == CastKind::DlnaRenderer) {
+        // DLNA 实时流：按虚拟副屏实际桌面分辨率输出；码率按主尺寸分档，音频走 AAC。
+        // 旋转 90/270 时虚拟屏桌面几何宽高与所选分辨率互换（rotationSwapsAxes），
+        // 编码尺寸必须同步转置，否则采集帧会被缩放到错误宽高（画面拉伸/方向错误）。
+        const QSize baseSize = selectedVddSize();
+        QSize outSize = baseSize;
+        const quint16 rot = selectedVddRotation();
+        if (rot == 90 || rot == 270) outSize.transpose();
+        StreamConfig config = m_defaultConfig;
+        config.codec = Codec::H264;
+        config.width = quint16(outSize.width());
+        config.height = quint16(outSize.height());
+        config.fps = 30;
+        config.bitrateKbps = baseSize.width() >= 2560 ? 20000
+                             : baseSize.width() >= 1920 ? 12000
+                                                        : 6000;
+        config.gopMs = 2000;
+        config.quality = 3;
+        config.audio = true;
+        ok = m_orchestrator->startDlnaCast(device, config, &error);
+        if (ok) {
+            m_dlnaCastingDeviceId = device.id;
+            setStatusText(QStringLiteral("DLNA 投送已开始：%1").arg(
+                device.name.isEmpty() ? device.host : device.name));
+        }
+    } else {
+        error = QStringLiteral("该设备类型暂不支持投送");
+    }
+
+    m_secondaryBusy = false;
+    if (!ok && !error.isEmpty()) {
+        MessageDialog::present(this, QStringLiteral("投送失败"), error, Token::Warn);
+    }
+    refreshSecondary();
+    refreshCastList();
+    updateSecondaryActions();
 }
 
-void MainWindow::rotateSelectedTarget() {
-    const QString id = selectedTargetId();
-    if (id.isEmpty() || !m_orchestrator || !m_orchestrator->layout()) return;
-    const ScreenTarget* target = m_orchestrator->layout()->find(id);
-    if (!target) return;
-    LayoutRect rect = target->layout;
-    rect.rotation = quint16((int(rect.rotation) + 90) % 360);
-    m_orchestrator->layout()->setRect(id, rect);
-    refreshTargets();
-}
-
-void MainWindow::deleteSelectedTarget() {
-    const QString id = selectedTargetId();
-    if (id.isEmpty() || !m_orchestrator || !m_orchestrator->layout()) return;
-    m_orchestrator->layout()->removeTarget(id);
-    refreshTargets();
+void MainWindow::stopDlnaCast() {
+    if (!m_orchestrator) return;
+    if (!m_orchestrator->isDlnaCasting()) {
+        setStatusText(QStringLiteral("当前没有进行中的 DLNA 投送"));
+        return;
+    }
+    m_orchestrator->stopDlnaCast();
+    // dlnaCastStateChanged(false, …) 处理器负责状态文字、列表与按钮刷新。
+    updateSecondaryActions();
 }
 
 void MainWindow::applyQuality() {
-    if (!m_codecSeg || !m_resolutionSeg || !m_fpsSeg || !m_bitrateStepper || !m_scopeSeg) {
+    if (!m_codecSeg || !m_resolutionSeg || !m_fpsSeg || !m_bitrateStepper) {
         return;
     }
+    // 画质页是单一「副屏默认」作用域：写入 m_defaultConfig，影响之后发起的副屏投送。
     StreamConfig config = m_defaultConfig;
     config.codec = static_cast<Codec>(m_codecSeg->current());
     switch (m_resolutionSeg->current()) {
@@ -1234,30 +1503,8 @@ void MainWindow::applyQuality() {
     }
     config.fps = m_fpsSeg->current() == 0 ? 60 : 30;
     config.bitrateKbps = quint32(m_bitrateStepper->value() * 1000);
-
-    const bool targetScope = m_scopeSeg->current() == 0;
-    const QString id = selectedTargetId();
-    if (!targetScope) {
-        m_defaultConfig = config;
-        setStatusText(QStringLiteral("已保存为新会话默认画质"));
-        return;
-    }
-    if (id.isEmpty() || !m_orchestrator || !m_orchestrator->layout()) {
-        setStatusText(QStringLiteral("请先在「布局」页选择一个目标"));
-        return;
-    }
-    LayoutModel* model = m_orchestrator->layout();
-    const ScreenTarget* found = model->find(id);
-    if (!found) return;
-    const ScreenTarget target = *found;
-    model->setConfig(id, config);
-    LayoutRect rect = target.layout;
-    rect.w = config.width;
-    rect.h = config.height;
-    model->setRect(id, rect);
-    refreshTargets();
-    setStatusText(QStringLiteral("画质已应用到「%1」")
-                      .arg(target.alias.isEmpty() ? target.id : target.alias));
+    m_defaultConfig = config;
+    setStatusText(QStringLiteral("已保存为副屏默认画质"));
 }
 
 void MainWindow::clearAllPairings() {
@@ -1358,12 +1605,40 @@ QString MainWindow::selectedDeviceId() const {
     return QString();
 }
 
-QString MainWindow::selectedTargetId() const {
-    if (!m_targetList) return QString();
-    if (QListWidgetItem* item = m_targetList->currentItem()) {
+QString MainWindow::selectedCastId() const {
+    if (!m_castList) return QString();
+    if (QListWidgetItem* item = m_castList->currentItem()) {
         return item->data(RoleId).toString();
     }
     return QString();
+}
+
+CastDevice MainWindow::selectedCastDevice() const {
+    if (!m_castList || !m_orchestrator || !m_orchestrator->castDiscovery()) return CastDevice();
+    const QString id = selectedCastId();
+    if (id.isEmpty()) return CastDevice();
+    const QVector<CastDevice> devices = m_orchestrator->castDiscovery()->devices();
+    for (const CastDevice& device : devices) {
+        if (device.id == id) return device;
+    }
+    return CastDevice();
+}
+
+QSize MainWindow::selectedVddSize() const {
+    switch (m_vddResolutionSeg ? m_vddResolutionSeg->current() : 0) {
+        case 1: return QSize(1280, 720);
+        case 2: return QSize(2560, 1440);
+        default: return QSize(1920, 1080);
+    }
+}
+
+quint16 MainWindow::selectedVddRotation() const {
+    switch (m_vddRotationSeg ? m_vddRotationSeg->current() : 0) {
+        case 1: return 90;
+        case 2: return 180;
+        case 3: return 270;
+        default: return 0;
+    }
 }
 
 // ---------------------------------------------------------------- 在线更新

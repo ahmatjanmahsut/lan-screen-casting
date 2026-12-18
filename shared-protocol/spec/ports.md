@@ -9,6 +9,8 @@
 | 47822 | UDP | 视频 | Windows 端发送；TV 在 `media_port` 通告接收端口 | TV 侧自行选择（默认 47822），冲突由 TV 选择其它端口并在 HELLO/AUTH_REQ 通告 |
 | 47823 | UDP | 音频 | 同上（接收端口固定 `media_port + 1` 约定） | 同视频；该端口被占时 TV 不绑定其它端口并请求 `audio=0`（禁用音频），视频照常 |
 | 47824 | UDP | 反馈（NACK/KEYFRAME_REQ/STATS_FAST） | Windows 端监听 | 冲突时由 AUTH_OK 的 `feedback_port` 通告备用端口（47824 起顺序探测，最多 3 个） |
+| 47825 | UDP | 副屏接收服务发现/触发（LanScreen TV App：`tv-probe` / `tv-info` / `tv-cast` / `tv-cast-ack`） | TV App 监听 47825；Windows 端仅用临时源端口广播探测并接收单播回复（**PC 不监听**） | **不回退**：固定 47825；TV 不可达时只是不出现在发现列表，不影响既有 TCP 控制回退（47825 TCP 属不同协议，不冲突） |
+| 47828–47830 | TCP | DLNA 实时流 HTTP（`GET/HEAD /live.ts`，`video/mp2t` MPEG-TS） | Windows 端监听 `AnyIPv4` | 默认 47828，冲突依次回退 47829、47830；三者均被占用（含控制面回退占用）时 DLNA 投送启动失败并报错 |
 
 ## 2. 启动检测顺序
 
@@ -37,3 +39,15 @@
 | 发送反馈 | 目标 = AUTH_OK 的 `feedback_port`（默认 47824）；无 AUTH_OK 时用 47824 |
 | 发现 | 源端口临时（不绑定 47820）；目标 47820 |
 | 控制 | 连接 ANNOUNCE/TXT 通告的 `tcp_port` |
+| 副屏 TV 接收服务发现 | PC 源端口临时；向各 IPv4 网卡广播地址与 255.255.255.255 的 UDP 47825 发 2 次 `tv-probe`（间隔 ~800ms），单播收 `tv-info`；触发投送向接收端 47825 发 `tv-cast` 并短超时等 `tv-cast-ack` |
+| DLNA 实时流 | PC 监听 TCP 47828–47830 之一（`/live.ts`）；DLNA 设备通过 `SetAVTransportURI` 中的 `http://<PC IPv4>:<实际端口>/live.ts` 主动拉流 |
+
+## 6. 副屏 / DLNA 端口与防火墙
+
+- `UDP 47825`（TV 接收服务发现/触发）与 `TCP 47828-47830`（DLNA 实时流 HTTP）都落在 §4 的既有
+  Windows Defender 防火墙入站规则范围内（`TCP 47821-47830`、`UDP 47820-47827`），无需新增规则。
+- 控制面回退（TCP 47825–47830）与 DLNA HTTP（TCP 47828–47830）共用端口段：若控制面已占用
+  47828/47829/47830，DLNA 服务会按顺序跳过已占用端口；全部被占用时 DLNA 投送启动失败并返回可读错误。
+- 副屏发现还会访问 `UDP 5353`（mDNS 查询 `_airplay._tcp.local`、`_raop._tcp.local`、
+  `_leboremote._tcp.local`）与 `UDP 1900`（SSDP M-SEARCH 239.255.255.250），仅发现展示；
+  5353 被系统 mDNS 占用时退回临时端口单播查询，失败只记录日志不崩溃。

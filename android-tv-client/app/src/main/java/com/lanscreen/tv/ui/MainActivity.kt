@@ -81,6 +81,13 @@ class MainActivity : AppCompatActivity(),
         // TV 强制深色由 LanApp（Application）统一处理（G14 收敛 1 处）
         setContentView(FormResolver.layoutId(this, "page_devices"))
 
+        // 副屏接收常驻监听（PC 主动投送）：幂等；FGS 失败自动 Application 兜底，不崩溃
+        com.lanscreen.tv.receiver.CastReceiverLauncher.ensureStarted(applicationContext)
+        // Android 13+ 通知运行时权限：首次进入按需申请（未授权只影响常驻通知显示，
+        // 不影响 FGS 监听与投送；用户拒绝后下次启动会因"已拒绝"系统不再弹，不骚扰）
+        com.lanscreen.tv.receiver.CastReceiverLauncher
+            .requestNotificationPermissionIfNeeded(this)
+
         // 晚初始化（见字段注释）：此处 Activity 已 attach，Context.getResources() 可用
         adapter = DeviceAdapter()
 
@@ -255,6 +262,16 @@ class MainActivity : AppCompatActivity(),
     override fun onStop() {
         com.lanscreen.tv.update.UpdateInstallRouter.unregister(this)
         super.onStop()
+    }
+
+    /**
+     * 每次回前台重试副屏接收监听（复核 III-3）：UDP 47825 曾绑定失败（端口临时被占）
+     * 时，用户停留在本页即可自动恢复 —— ensureStarted 幂等，Service 已监听则无操作；
+     * Service 存活但未监听则经 onStartCommand → startListening 重新绑定。
+     */
+    override fun onResume() {
+        super.onResume()
+        com.lanscreen.tv.receiver.CastReceiverLauncher.ensureStarted(applicationContext)
     }
 
     /** 一级导航跳转（§7.3）：设备/画面/设置 */

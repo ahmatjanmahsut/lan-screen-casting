@@ -139,6 +139,8 @@
     <string name="settings_codec_h264">仅 H.264</string>
     <string name="settings_codec_h265">仅 H.265</string>
     <string name="settings_audio">音频</string>
+    <!-- 副屏模式：音频恒开（跟随投送画面），本地开关已禁用 -->
+    <string name="settings_audio_locked_desc">副屏模式下音频跟随画面始终开启，可用遥控器音量键静音</string>
     <string name="settings_auto_connect">自动连接上次电脑</string>
     <string name="settings_auto_connect_desc">仅指纹匹配时自动连接</string>
     <string name="settings_show_stats">显示统计浮层</string>
@@ -186,4 +188,12 @@
 
     <!-- 输入 -->
     <string name="mouse_mode_hint">方向键移动鼠标，OK 为左键单击，长按 OK 拖动，返回键退出</string>
+
+    <!-- 副屏接收（PC 主动投送）：前台服务通知 + 渠道 -->
+    <string name="receiver_channel_name">副屏接收服务</string>
+    <string name="receiver_channel_desc">保持就绪以接收电脑发起的副屏投送</string>
+    <string name="receiver_notif_title">LanScreen 副屏接收就绪</string>
+    <string name="receiver_notif_title_unavailable">LanScreen 副屏接收暂不可用</string>
+    <string name="receiver_notif_text">等待电脑投送画面…</string>
+    <string name="receiver_notif_text_unavailable">端口暂不可用，回前台后自动重试</string>
 </resources>

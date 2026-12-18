@@ -16,6 +16,13 @@
     <!-- 在线更新：PackageInstaller MODE_FULL_INSTALL 发起系统安装确认需要此权限
          （用户还需在系统设置允许"安装未知应用"；未授权时 installSession 捕获异常走 onFailed） -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- 副屏接收常驻监听（PC 主动投送）：Android 8+ 前台服务保证后台/播放页期间 UDP 47825 仍在监听。
+         FOREGROUND_SERVICE_CONNECTED_DEVICE 为 targetSdk 34+ 声明 FGS 类型所必需。
+         POST_NOTIFICATIONS（Android 13+ 运行时权限）：MainActivity 首次进入时申请；
+         未授权时前台服务仍在运行（副屏投送不受影响），只是常驻通知不显示。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- leanback 非必需：支持手机/平板安装（TV 检测走 UI mode + hasSystemFeature） -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
@@ -80,5 +87,12 @@
                 <action android:name="com.lanscreen.tv.UPDATE_INSTALL_STATUS" />
             </intent-filter>
         </receiver>
+
+        <!-- 副屏接收常驻监听（PC 主动投送）：UDP 47825，前台服务（低重要性通知）。
+             exported=false：仅本应用组件可启动；connectedDevice 类型（mediaPlayback 需播放态证明）。 -->
+        <service
+            android:name="com.lanscreen.tv.receiver.CastReceiverService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
     </application>
 </manifest>

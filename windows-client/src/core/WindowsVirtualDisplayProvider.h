@@ -40,15 +40,49 @@ public:
     /** 配置目录（option.txt / vdd_settings.xml 所在处）。缺省读驱动注册表，再退回 C:\VirtualDisplayDriver */
     QString configDir() const { return m_configDir; }
 
+    // ---- 副屏状态与旋转（0/90/180/270°）----
+    /** 虚拟屏当前是否存在（枚举到 VDD 显示器） */
+    bool isEnabled() const;
+    /** 当前虚拟屏 MonitorInfo；不存在返回空结构 */
+    MonitorInfo virtualMonitor() const;
+    /** 人类可读状态：未安装驱动 / 未启用 / 已启用+分辨率+旋转+位置 */
+    QString statusSummary() const;
+    /** 期望旋转（setRotation() 记录，create() 时应用到虚拟屏） */
+    void setDesiredRotation(quint16 degrees);
+    quint16 desiredRotation() const;
+    /**
+     * 记录期望旋转；虚拟屏存在时立即暂存（CDS_UPDATEREGISTRY | CDS_NORESET）并
+     * applyPendingLayout() 持久化应用。已是目标旋转时不调用 ChangeDisplaySettingsEx。
+     */
+    bool setRotation(quint16 degrees, QString* error = nullptr);
+
     // ---- 静态工具（可单测） ----
     /** 在所有显示器里找出虚拟显示驱动提供的那一块 */
     static bool findVirtualMonitor(const QVector<MonitorInfo>& monitors, MonitorInfo* out);
     /** 从模式列表里挑最接近请求尺寸的一档（返回 false 表示该显示器没有可用模式） */
     static bool pickClosestMode(const QString& deviceName, const QSize& want, QSize* chosen,
                                 int* hz);
-
     /** 把某显示器切到指定分辨率（不需要管理员）。返回空串=成功，否则为错误说明 */
     static QString applyMode(const QString& deviceName, const QSize& size, int hz);
+
+    // ---- 旋转角度与 DEVMODE 方向字段映射（纯函数可单测） ----
+    /** 规范化为 0/90/180/270（非 90 倍数向下取整到最近的 90° 档） */
+    static quint16 normalizeRotationDegrees(quint16 degrees);
+    /** 0/90/180/270 → DEVMODE dmDisplayOrientation（DMDO_DEFAULT/90/180/270 = 0/1/2/3） */
+    static quint16 orientationFieldFromDegrees(quint16 degrees);
+    /** dmDisplayOrientation → 0/90/180/270 */
+    static quint16 degreesFromOrientationField(quint16 field);
+    /** 方向翻转辅助：在现有 DMDO 字段上顺时针叠加 deltaDegrees（负值为逆时针） */
+    static quint16 rotateOrientationField(quint16 field, qint16 deltaDegrees);
+    /** 90/270 旋转会交换桌面宽高 */
+    static bool rotationSwapsAxes(quint16 degrees);
+    /** 读取显示器当前旋转（EnumDisplaySettingsW ENUM_CURRENT_SETTINGS）；失败返回 0 */
+    static quint16 currentRotation(const QString& deviceName);
+    /**
+     * 把旋转暂存到注册表（CDS_UPDATEREGISTRY | CDS_NORESET）。已是目标旋转时直接返回
+     * 空串且 *staged=false（不调用 ChangeDisplaySettingsEx，避免采集占用期间阻塞）。
+     */
+    static QString stageRotation(const QString& deviceName, quint16 degrees, bool* staged = nullptr);
 
     // ---- 桌面定位（E4，纯逻辑可单测） ----
     /**
@@ -99,7 +133,8 @@ private:
 
     QString m_configDir;
     QString m_lastMonitorPath;
-    mutable QMutex m_mutex;   // create() 可能被多个会话并发调用
+    quint16 m_desiredRotation = 0;  // 期望旋转（0/90/180/270），受 m_mutex 保护
+    mutable QMutex m_mutex;         // create() 可能被多个会话并发调用
 };
 
 }  // namespace lsc

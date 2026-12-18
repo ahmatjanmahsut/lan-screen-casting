@@ -28,8 +28,14 @@
 #include "net/FeedbackReceiver.h"
 #include "net/StreamSender.h"
 #include "net/AudioStreamSender.h"
+#include "net/CastDiscovery.h"
+#include "dlna/MpegTsMuxer.h"
+#include "dlna/DlnaControl.h"
+#include "dlna/HttpLiveServer.h"
 #include "audio/AudioPcm.h"
 #include "audio/OpusAudioEncoder.h"
+#include "audio/AacAudioEncoder.h"
+#include "audio/DlnaAudioStream.h"
 #include "protocol/Protocol.h"
 #include "security/Crypto.h"
 #include "update/UpdateChecker.h"
@@ -47,6 +53,9 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QHostAddress>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
 #include <QLoggingCategory>
 #include <QMutex>
 #include <QMutexLocker>
@@ -56,6 +65,7 @@
 #include <QSysInfo>
 #include <QTemporaryDir>
 #include <QDir>
+#include <QTcpServer>
 #include <QTcpSocket>
 #include <QThread>
 #include <QTimer>
@@ -83,6 +93,16 @@ void check(bool condition, const QString& name, const QString& detail = {}) {
         ++g_failures;
         std::printf("  [FAIL] %s %s\n", name.toUtf8().constData(), detail.toUtf8().constData());
     }
+}
+
+bool waitUntilCondition(const std::function<bool()>& cond, int timeoutMs) {
+    QElapsedTimer timer;
+    timer.start();
+    while (!cond() && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(5);
+    }
+    return cond();
 }
 
 QString hex(const QByteArray& b) { return QString::fromLatin1(b.toHex()); }
@@ -3685,6 +3705,876 @@ void testAudio(bool skipEncode) {
 #endif
 }
 
+// ---------------------------------------------------------------- 副屏：旋转映射 / 发现 / DLNA 构造与封装
+void testVirtualDisplayRotationMapping() {
+    std::printf("\n== 虚拟副屏旋转映射 ==\n");
+    check(WindowsVirtualDisplayProvider::orientationFieldFromDegrees(0) == 0 &&
+              WindowsVirtualDisplayProvider::orientationFieldFromDegrees(90) == 1 &&
+              WindowsVirtualDisplayProvider::orientationFieldFromDegrees(180) == 2 &&
+              WindowsVirtualDisplayProvider::orientationFieldFromDegrees(270) == 3,
+          QStringLiteral("角度→DMDO 字段映射（0/90/180/270 → 0/1/2/3）"));
+    check(WindowsVirtualDisplayProvider::degreesFromOrientationField(0) == 0 &&
+              WindowsVirtualDisplayProvider::degreesFromOrientationField(1) == 90 &&
+              WindowsVirtualDisplayProvider::degreesFromOrientationField(2) == 180 &&
+              WindowsVirtualDisplayProvider::degreesFromOrientationField(3) == 270,
+          QStringLiteral("DMDO 字段→角度映射"));
+    check(WindowsVirtualDisplayProvider::rotateOrientationField(0, 90) == 1 &&
+              WindowsVirtualDisplayProvider::rotateOrientationField(3, 90) == 0 &&
+              WindowsVirtualDisplayProvider::rotateOrientationField(1, -90) == 0 &&
+              WindowsVirtualDisplayProvider::rotateOrientationField(1, 180) == 3,
+          QStringLiteral("方向翻转/叠加辅助（顺/逆时针与回绕）"));
+    check(WindowsVirtualDisplayProvider::rotationSwapsAxes(90) &&
+              WindowsVirtualDisplayProvider::rotationSwapsAxes(270) &&
+              !WindowsVirtualDisplayProvider::rotationSwapsAxes(0) &&
+              !WindowsVirtualDisplayProvider::rotationSwapsAxes(180),
+          QStringLiteral("90/270 交换桌面宽高"));
+    check(WindowsVirtualDisplayProvider::normalizeRotationDegrees(360) == 0 &&
+              WindowsVirtualDisplayProvider::normalizeRotationDegrees(450) == 90 &&
+              WindowsVirtualDisplayProvider::normalizeRotationDegrees(100) == 90 &&
+              WindowsVirtualDisplayProvider::normalizeRotationDegrees(200) == 180,
+          QStringLiteral("旋转角度规范化"));
+
+    WindowsVirtualDisplayProvider provider;
+    provider.setDesiredRotation(270);
+    check(provider.desiredRotation() == 270, QStringLiteral("setDesiredRotation/desiredRotation 往返"));
+    provider.setDesiredRotation(45);
+    check(provider.desiredRotation() == 0, QStringLiteral("非 90 倍数向下规范化"));
+    const QString status = provider.statusSummary();
+    check(!status.isEmpty(), QStringLiteral("statusSummary 返回可读状态"), status);
+    const MonitorInfo vm = provider.virtualMonitor();
+    check(vm.deviceName.isEmpty() || vm.deviceName.startsWith(QStringLiteral("\\\\.\\DISPLAY")),
+          QStringLiteral("virtualMonitor 安全返回"));
+    (void)provider.isEnabled();
+}
+
+void testCastDiscoveryParsing() {
+    std::printf("\n== 副屏发现：JSON/SSDP/UPnP 解析与构造 ==\n");
+    const QString nonce = QStringLiteral("00112233445566778899aabbccddeeff");
+    const QByteArray probe = CastDiscovery::buildTvProbe(nonce);
+    QJsonParseError jerr{};
+    const QJsonDocument probeDoc = QJsonDocument::fromJson(probe, &jerr);
+    const QJsonObject probeObj = probeDoc.object();
+    check(jerr.error == QJsonParseError::NoError && probeDoc.isObject() &&
+              probeObj.value(QStringLiteral("lsc")).toString() == QLatin1String("tv-probe") &&
+              probeObj.value(QStringLiteral("v")).toInt() == 1 &&
+              probeObj.value(QStringLiteral("nonce")).toString() == nonce,
+          QStringLiteral("tv-probe JSON 字段"));
+
+    const QByteArray cast = CastDiscovery::buildTvCast(
+        nonce, QStringLiteral("192.168.1.20"), 47821, QStringLiteral("客厅PC"),
+        QStringLiteral("0123456789abcdef0123456789abcdef"));
+    const QJsonDocument castDoc = QJsonDocument::fromJson(cast, &jerr);
+    const QJsonObject castObj = castDoc.object();
+    check(jerr.error == QJsonParseError::NoError &&
+              castObj.value(QStringLiteral("lsc")).toString() == QLatin1String("tv-cast") &&
+              castObj.value(QStringLiteral("v")).toInt() == 1 &&
+              castObj.value(QStringLiteral("nonce")).toString() == nonce &&
+              castObj.value(QStringLiteral("host")).toString() == QLatin1String("192.168.1.20") &&
+              castObj.value(QStringLiteral("port")).toInt() == 47821 &&
+              castObj.value(QStringLiteral("name")).toString() == QStringLiteral("客厅PC") &&
+              castObj.value(QStringLiteral("id")).toString() ==
+                  QLatin1String("0123456789abcdef0123456789abcdef"),
+          QStringLiteral("tv-cast JSON 字段"));
+
+    const QByteArray tvInfoJson = QByteArrayLiteral(
+        R"({"lsc":"tv-info","v":1,"nonce":"00112233445566778899aabbccddeeff","name":"客厅电视","model":"TCL-75","deviceId":"0123456789abcdef0123456789abcdef","appVersion":"1.2.0","receiverPort":47825})");
+    CastDiscovery::LanScreenTvInfo info;
+    check(CastDiscovery::parseLanScreenTvInfo(tvInfoJson, &info) && info.valid &&
+              info.nonce == nonce && info.name == QStringLiteral("客厅电视") &&
+              info.model == QStringLiteral("TCL-75") &&
+              info.deviceId == QLatin1String("0123456789abcdef0123456789abcdef") &&
+              info.appVersion == QLatin1String("1.2.0") && info.receiverPort == 47825,
+          QStringLiteral("tv-info 解析（含中文/端口）"));
+    check(!CastDiscovery::parseLanScreenTvInfo(
+              QByteArrayLiteral(R"({"lsc":"tv-info","v":2,"nonce":"a","deviceId":"0123456789abcdef0123456789abcdef"})"),
+              &info),
+          QStringLiteral("tv-info 版本不符拒绝"));
+    check(!CastDiscovery::parseLanScreenTvInfo(
+              QByteArrayLiteral(R"({"lsc":"tv-info","v":1,"nonce":"a","deviceId":"1234"})"), &info),
+          QStringLiteral("tv-info 非法 deviceId 拒绝"));
+    check(!CastDiscovery::parseLanScreenTvInfo(
+              QByteArrayLiteral(R"({"lsc":"tv-info","v":1,"nonce":"a","deviceId":"zz23456789abcdef0123456789abcdef"})"),
+              &info),
+          QStringLiteral("tv-info 非 hex deviceId 拒绝"));
+    check(!CastDiscovery::parseLanScreenTvInfo(QByteArrayLiteral("[]"), &info),
+          QStringLiteral("tv-info 非对象拒绝"));
+    check(!CastDiscovery::parseLanScreenTvInfo(QByteArray(20000, ' '), &info),
+          QStringLiteral("tv-info 超大报文拒绝"));
+
+    CastDiscovery::TvCastAck ack;
+    check(CastDiscovery::parseTvCastAck(
+              QByteArrayLiteral(R"({"lsc":"tv-cast-ack","v":1,"nonce":"abc","ok":true})"), &ack) &&
+              ack.valid && ack.ok && ack.nonce == QLatin1String("abc"),
+          QStringLiteral("tv-cast-ack ok=true 解析"));
+    check(CastDiscovery::parseTvCastAck(
+              QByteArrayLiteral(R"({"lsc":"tv-cast-ack","v":1,"nonce":"abc","ok":false,"error":"busy"})"),
+              &ack) &&
+              ack.valid && !ack.ok && ack.error == QLatin1String("busy"),
+          QStringLiteral("tv-cast-ack ok=false + error 解析"));
+    check(!CastDiscovery::parseTvCastAck(
+              QByteArrayLiteral(R"({"lsc":"tv-cast-ack","v":1,"nonce":"abc"})"), &ack),
+          QStringLiteral("tv-cast-ack 缺 ok 拒绝"));
+
+    const QByteArray msearch = CastDiscovery::buildSsdpMsearch();
+    check(msearch.startsWith("M-SEARCH * HTTP/1.1\r\n") &&
+              msearch.contains("HOST: 239.255.255.250:1900\r\n") &&
+              msearch.contains("MAN: \"ssdp:discover\"\r\n") &&
+              msearch.contains("MX: 1\r\n") &&
+              msearch.contains("ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n") &&
+              msearch.endsWith("\r\n\r\n"),
+          QStringLiteral("SSDP M-SEARCH 构造"));
+
+    const QByteArray ssdpReply = QByteArrayLiteral(
+        "HTTP/1.1 200 OK\r\n"
+        "CACHE-CONTROL: max-age=1800\r\n"
+        "Location: http://192.168.1.50:8200/device.xml\r\n"
+        "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n"
+        "USN: uuid:abc::urn:schemas-upnp-org:device:MediaRenderer:1\r\n"
+        "SERVER: Linux/5.0 UPnP/1.0\r\n"
+        "\r\n");
+    CastDiscovery::SsdpResponse ssdp;
+    check(CastDiscovery::parseSsdpResponse(ssdpReply, &ssdp) && ssdp.valid &&
+              ssdp.statusCode == 200 &&
+              ssdp.location == QLatin1String("http://192.168.1.50:8200/device.xml") &&
+              ssdp.st == QLatin1String("urn:schemas-upnp-org:device:MediaRenderer:1") &&
+              ssdp.usn.startsWith(QStringLiteral("uuid:abc")),
+          QStringLiteral("SSDP 响应解析（大小写不敏感头）"));
+    check(!CastDiscovery::parseSsdpResponse(
+              QByteArrayLiteral("HTTP/1.1 404 Not Found\r\nST: x\r\n\r\n"), &ssdp),
+          QStringLiteral("SSDP 非 200 拒绝"));
+    check(!CastDiscovery::parseSsdpResponse(
+              QByteArrayLiteral("HTTP/1.1 200 OK\r\nST: x\r\n\r\n"), &ssdp),
+          QStringLiteral("SSDP 缺 LOCATION 拒绝"));
+    check(!CastDiscovery::parseSsdpResponse(QByteArray(20000, 'x'), &ssdp),
+          QStringLiteral("SSDP 超大报文拒绝"));
+
+    const QByteArray upnpXml = QByteArrayLiteral(
+        "<?xml version=\"1.0\"?>\n"
+        "<root xmlns=\"urn:schemas-upnp-org:device-1-0\">\n"
+        " <specVersion><major>1</major><minor>0</minor></specVersion>\n"
+        " <device>\n"
+        "  <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>\n"
+        "  <friendlyName>Living Room TV</friendlyName>\n"
+        "  <modelName>TV-9000</modelName>\n"
+        "  <UDN>uuid:12345678-aaaa-bbbb-cccc-1234567890ab</UDN>\n"
+        "  <serviceList><service>\n"
+        "   <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>\n"
+        "   <serviceId>urn:upnp-org:serviceId:AVTransport</serviceId>\n"
+        "   <controlURL>/upnp/control/AVTransport1</controlURL>\n"
+        "  </service></serviceList>\n"
+        " </device>\n"
+        "</root>");
+    CastDiscovery::UpnpDeviceInfo upnp;
+    check(CastDiscovery::parseUpnpDescription(
+              upnpXml, QStringLiteral("http://192.168.1.50:8200/description.xml"), &upnp) &&
+              upnp.valid && upnp.friendlyName == QLatin1String("Living Room TV") &&
+              upnp.modelName == QLatin1String("TV-9000") &&
+              upnp.udn == QLatin1String("uuid:12345678-aaaa-bbbb-cccc-1234567890ab") &&
+              upnp.avTransportControlUrl ==
+                  QLatin1String("http://192.168.1.50:8200/upnp/control/AVTransport1") &&
+              upnp.avTransportServiceType ==
+                  QLatin1String("urn:schemas-upnp-org:service:AVTransport:1"),
+          QStringLiteral("UPnP 设备描述解析（命名空间无关 + 绝对化 controlURL）"));
+
+    const QByteArray upnpRel = QByteArrayLiteral(
+        "<root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device>"
+        "<friendlyName>Rel TV</friendlyName><modelName>M1</modelName>"
+        "<UDN>uuid:rel</UDN><serviceList><service>"
+        "<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>"
+        "<controlURL>ctl/AVTransport</controlURL>"
+        "</service></serviceList></device></root>");
+    CastDiscovery::UpnpDeviceInfo rel;
+    check(CastDiscovery::parseUpnpDescription(
+              upnpRel, QStringLiteral("http://192.168.1.50:8200/upnp/desc/device.xml"), &rel) &&
+              rel.avTransportControlUrl ==
+                  QLatin1String("http://192.168.1.50:8200/upnp/desc/ctl/AVTransport"),
+          QStringLiteral("相对 controlURL 按 LOCATION 路径解析"));
+    check(!CastDiscovery::parseUpnpDescription(
+              QByteArrayLiteral("<root><device><friendlyName>x"), QString(), &upnp),
+          QStringLiteral("非法 XML 安全失败"));
+    check(!CastDiscovery::parseUpnpDescription(
+              QByteArrayLiteral("<root><specVersion/></root>"), QString(), &upnp),
+          QStringLiteral("无 device 节点安全失败"));
+    check(!CastDiscovery::parseUpnpDescription(QByteArray(600 * 1024, 'x'), QString(), &upnp),
+          QStringLiteral("超大 XML 安全失败"));
+
+    const QString ip = CastDiscovery::localIpv4For(QStringLiteral("127.0.0.1"));
+    check(!ip.isEmpty() &&
+              QHostAddress(ip).protocol() == QAbstractSocket::IPv4Protocol,
+          QStringLiteral("localIpv4For 返回 IPv4"), ip);
+
+    // 异步扫描：150ms 后按 timeout 收尾，不阻塞事件循环
+    {
+        CastDiscovery discovery;
+        bool sawTrue = false;
+        bool sawFalse = false;
+        bool finished = false;
+        QObject::connect(&discovery, &CastDiscovery::scanningChanged, [&](bool s) {
+            if (s) sawTrue = true;
+            else sawFalse = true;
+        });
+        QObject::connect(&discovery, &CastDiscovery::scanFinished, [&]() { finished = true; });
+        discovery.scan(150);
+        check(discovery.isScanning(), QStringLiteral("scan() 启动后处于扫描中"));
+        const bool done = waitUntilCondition([&]() { return finished; }, 3000);
+        check(done && sawTrue && sawFalse && !discovery.isScanning(),
+              QStringLiteral("异步扫描按 timeout 收尾（scanningChanged/scanFinished）"));
+    }
+
+    // triggerLanScreenTv 非阻塞发送 + 异步收集 tv-cast-ack
+    {
+        QUdpSocket fakeTv;
+        const bool bound = fakeTv.bind(QHostAddress::LocalHost, 0);
+        check(bound, QStringLiteral("trigger 用例假 TV UDP 绑定"));
+        if (bound) {
+            CastDiscovery discovery;
+            bool sawAck = false;
+            QObject::connect(&discovery, &CastDiscovery::logMessage, [&](const QString& text) {
+                if (text.contains(QStringLiteral("确认投送"))) sawAck = true;
+            });
+            CastDevice tv;
+            tv.kind = CastKind::LanScreenTv;
+            tv.id = QString(32, QLatin1Char('a'));
+            tv.host = QStringLiteral("127.0.0.1");
+            tv.port = fakeTv.localPort();
+            QElapsedTimer callTimer;
+            callTimer.start();
+            QString err;
+            const bool sent = discovery.triggerLanScreenTv(
+                tv, QStringLiteral("192.168.1.2"), 47821, QStringLiteral("PC"),
+                QString(32, QLatin1Char('b')), &err);
+            const qint64 callMs = callTimer.elapsed();
+            check(sent && callMs < 150,
+                  QStringLiteral("triggerLanScreenTv 非阻塞返回发送成功（%1ms）").arg(callMs), err);
+
+            QByteArray req;
+            QHostAddress senderAddr;
+            quint16 senderPort = 0;
+            const bool got = waitUntilCondition(
+                [&]() {
+                    while (fakeTv.hasPendingDatagrams()) {
+                        QByteArray d;
+                        d.resize(int(fakeTv.pendingDatagramSize()));
+                        fakeTv.readDatagram(d.data(), d.size(), &senderAddr, &senderPort);
+                        req = d;
+                    }
+                    return !req.isEmpty();
+                },
+                1500);
+            const QJsonObject obj = QJsonDocument::fromJson(req).object();
+            const QString nonce = obj.value(QStringLiteral("nonce")).toString();
+            check(got && obj.value(QStringLiteral("lsc")).toString() == QLatin1String("tv-cast") &&
+                      obj.value(QStringLiteral("host")).toString() == QLatin1String("192.168.1.2") &&
+                      obj.value(QStringLiteral("port")).toInt() == 47821 &&
+                      obj.value(QStringLiteral("id")).toString() == QString(32, QLatin1Char('b')) &&
+                      !nonce.isEmpty(),
+                  QStringLiteral("假 TV 收到 tv-cast（nonce/host/port/id）"));
+            if (got && senderPort != 0) {
+                QJsonObject ack;
+                ack.insert(QStringLiteral("lsc"), QStringLiteral("tv-cast-ack"));
+                ack.insert(QStringLiteral("v"), 1);
+                ack.insert(QStringLiteral("nonce"), nonce);
+                ack.insert(QStringLiteral("ok"), true);
+                fakeTv.writeDatagram(QJsonDocument(ack).toJson(QJsonDocument::Compact), senderAddr,
+                                     senderPort);
+                const bool acked = waitUntilCondition([&]() { return sawAck; }, 1500);
+                check(acked, QStringLiteral("异步收到 tv-cast-ack 并记录日志"));
+            }
+        }
+    }
+}
+
+void testMpegTsMuxer() {
+    std::printf("\n== DLNA MPEG-TS 封装 ==\n");
+    check(MpegTsMuxer::crc32Mpeg2(QByteArrayLiteral("123456789")) == 0x0376E6E7u,
+          QStringLiteral("MPEG-2 CRC32 标准向量（123456789 → 0x0376E6E7）"),
+          QString::number(MpegTsMuxer::crc32Mpeg2(QByteArrayLiteral("123456789")), 16));
+    check(MpegTsMuxer::ptsUsTo90k(0) == 0 && MpegTsMuxer::ptsUsTo90k(1000000) == 90000 &&
+              MpegTsMuxer::ptsUsTo90k(500000) == 45000 &&
+              MpegTsMuxer::ptsUsTo90k(100) == 9 && MpegTsMuxer::ptsUsTo90k(-5) == 0,
+          QStringLiteral("ptsUs → 90kHz 换算"));
+
+    struct TsPkt {
+        quint16 pid = 0;
+        bool pusi = false;
+        quint8 afc = 0;
+        quint8 cc = 0;
+        int payloadOffset = 0;
+        int payloadLen = 0;
+    };
+    auto parsePackets = [](const QByteArray& ts) {
+        QVector<TsPkt> pkts;
+        for (int off = 0; off + 188 <= ts.size(); off += 188) {
+            TsPkt p;
+            const quint8 b1 = quint8(ts.at(off + 1));
+            const quint8 b2 = quint8(ts.at(off + 2));
+            const quint8 b3 = quint8(ts.at(off + 3));
+            p.pid = quint16(((b1 & 0x1F) << 8) | b2);
+            p.pusi = (b1 & 0x40) != 0;
+            p.afc = (b3 >> 4) & 0x3;
+            p.cc = b3 & 0x0F;
+            p.payloadOffset = 4;
+            if (p.afc & 0x2) {
+                const int afLen = int(quint8(ts.at(off + 4)));
+                p.payloadOffset = 5 + afLen;
+            }
+            p.payloadLen = (p.afc & 0x1) ? (188 - p.payloadOffset) : 0;
+            pkts.append(p);
+        }
+        return pkts;
+    };
+    auto decodePts = [](const QByteArray& data, int off) -> quint64 {
+        const quint8* p = reinterpret_cast<const quint8*>(data.constData() + off);
+        return (quint64((p[0] >> 1) & 0x07) << 30) | (quint64(p[1]) << 22) |
+               (quint64((p[2] >> 1) & 0x7F) << 15) | (quint64(p[3]) << 7) |
+               quint64((p[4] >> 1) & 0x7F);
+    };
+    auto decodePcrBase = [](const QByteArray& data, int off) -> quint64 {
+        const quint8* p = reinterpret_cast<const quint8*>(data.constData() + off);
+        return (quint64(p[0]) << 25) | (quint64(p[1]) << 17) | (quint64(p[2]) << 9) |
+               (quint64(p[3]) << 1) | (quint64((p[4] >> 7) & 0x01));
+    };
+
+    check(MpegTsMuxer::kPcrIntervalUs <= 100000,
+          QStringLiteral("PCR 间隔阈值 ≤100ms（规范上限）"),
+          QString::number(MpegTsMuxer::kPcrIntervalUs));
+
+    MpegTsMuxer mux;
+    const QByteArray au(4000, char(0x55));
+    const QByteArray out1 = mux.writeVideo(au, 0, true);
+    check(out1.size() > 0 && out1.size() % 188 == 0, QStringLiteral("视频输出 188 字节对齐"),
+          QString::number(out1.size()));
+    bool syncOk = true;
+    for (int off = 0; off + 188 <= out1.size(); off += 188) {
+        if (quint8(out1.at(off)) != 0x47) {
+            syncOk = false;
+            break;
+        }
+    }
+    check(syncOk, QStringLiteral("每个 TS 包以 0x47 同步字节开头"));
+
+    const QVector<TsPkt> pkts = parsePackets(out1);
+    check(pkts.size() == 25 && pkts.at(0).pid == MpegTsMuxer::kPatPid && pkts.at(0).pusi &&
+              pkts.at(1).pid == MpegTsMuxer::kPmtPid && pkts.at(1).pusi,
+          QStringLiteral("关键帧前置 PAT(PID 0) + PMT(PID 0x1000)"),
+          QString::number(pkts.size()));
+    // PAT/PMT 段 CRC 自校验
+    if (pkts.size() >= 2) {
+        const int patPayload = pkts.at(0).payloadOffset;
+        const QByteArray patSection = out1.mid(patPayload + 1, 16);  // pointer_field 后 16B 段
+        const quint32 crcRead = (quint32(quint8(patSection.at(12))) << 24) |
+                                (quint32(quint8(patSection.at(13))) << 16) |
+                                (quint32(quint8(patSection.at(14))) << 8) |
+                                quint32(quint8(patSection.at(15)));
+        check(MpegTsMuxer::crc32Mpeg2(patSection.left(12)) == crcRead,
+              QStringLiteral("PAT 段 CRC32 正确"));
+        const int pmtBase = 188 + pkts.at(1).payloadOffset;
+        const QByteArray pmtSection = out1.mid(pmtBase + 1, 26);
+        const quint32 pmtCrc = (quint32(quint8(pmtSection.at(22))) << 24) |
+                               (quint32(quint8(pmtSection.at(23))) << 16) |
+                               (quint32(quint8(pmtSection.at(24))) << 8) |
+                               quint32(quint8(pmtSection.at(25)));
+        check(MpegTsMuxer::crc32Mpeg2(pmtSection.left(22)) == pmtCrc,
+              QStringLiteral("PMT 段 CRC32 正确"));
+    }
+    // PCR-only 包：PID=视频 PID、AFC=2（adaptation only）、无 payload、CC 不递增
+    if (pkts.size() >= 4) {
+        const TsPkt& pcr = pkts.at(2);
+        const int pcrOff = 2 * 188;
+        check(pcr.pid == MpegTsMuxer::kVideoPid && !pcr.pusi && pcr.afc == 2 &&
+                  pcr.payloadLen == 0 && pcr.cc == 0 &&
+                  quint8(out1.at(pcrOff + 4)) == 183 &&
+                  (quint8(out1.at(pcrOff + 5)) & 0x10) != 0 &&
+                  decodePcrBase(out1, pcrOff + 6) == 0 &&
+                  (quint8(out1.at(pcrOff + 10)) & 0x7E) == 0x7E,
+              QStringLiteral("首个 PCR 包（视频 PID adaptation-only，PCR base=0）"));
+    } else {
+        check(false, QStringLiteral("首个 PCR 包存在"));
+    }
+    const int videoFirst = 3;  // PAT/PMT/PCR 后
+    check(pkts.size() > videoFirst && pkts.at(videoFirst).pid == MpegTsMuxer::kVideoPid &&
+              pkts.at(videoFirst).pusi,
+          QStringLiteral("视频 PID 0x100 首包 PUSI=1"));
+    bool contOk = true;
+    for (int i = videoFirst + 1; i < pkts.size(); ++i) {
+        if (pkts.at(i).pid != MpegTsMuxer::kVideoPid || pkts.at(i).pusi) contOk = false;
+    }
+    check(contOk, QStringLiteral("视频续包 PUSI=0 且 PID 正确"));
+    bool ccOk = true;
+    for (int i = videoFirst; i < pkts.size(); ++i) {
+        if (pkts.at(i).cc != quint8((i - videoFirst) % 16)) {
+            ccOk = false;
+            break;
+        }
+    }
+    check(ccOk, QStringLiteral("视频连续计数逐包 +1（mod16 回绕，PCR 包不占计数）"));
+    if (pkts.size() > videoFirst) {
+        const int po = videoFirst * 188 + pkts.at(videoFirst).payloadOffset;
+        const QByteArray& d = out1;
+        check(quint8(d.at(po)) == 0x00 && quint8(d.at(po + 1)) == 0x00 &&
+                  quint8(d.at(po + 2)) == 0x01 && quint8(d.at(po + 3)) == 0xE0,
+              QStringLiteral("视频 PES 起始码 00 00 01 E0"));
+        check(quint8(d.at(po + 4)) == 0 && quint8(d.at(po + 5)) == 0 &&
+                  quint8(d.at(po + 6)) == 0x80 && quint8(d.at(po + 7)) == 0x80 &&
+                  quint8(d.at(po + 8)) == 0x05 && decodePts(d, po + 9) == 0,
+              QStringLiteral("视频 PES PTS-only 头 + PTS=0"));
+    }
+    if (!pkts.isEmpty()) {
+        const TsPkt& last = pkts.last();
+        check(last.afc == 3 && last.payloadLen == 150 && quint8(out1.at(out1.size() - 188 + 4)) == 33,
+              QStringLiteral("末包 adaptation field stuffing 补齐到 188B（afLen=33）"));
+    }
+
+    // 40ms 非关键帧：既不到 400ms PSI 阈值也不到 80ms PCR 阈值 → 仅视频 PES
+    const QByteArray smallAu = QByteArray::fromHex("0000000141aabbccdd");
+    const QByteArray out2a = mux.writeVideo(smallAu, 40000, false);
+    const QVector<TsPkt> p2a = parsePackets(out2a);
+    check(p2a.size() == 1 && p2a.at(0).pid == MpegTsMuxer::kVideoPid && p2a.at(0).pusi &&
+              p2a.at(0).afc == 3 && p2a.at(0).payloadLen == 14 + smallAu.size() &&
+              decodePts(out2a, p2a.at(0).payloadOffset + 9) == 3600,
+          QStringLiteral("40ms 非关键帧不重插 PSI/PCR，PTS=3600"));
+
+    // 100ms：不应重插 PSI，但距上次 PCR(0) 达 100ms → 插入 PCR；PTS=9000
+    const QByteArray out2 = mux.writeVideo(smallAu, 100000, false);
+    const QVector<TsPkt> p2 = parsePackets(out2);
+    check(p2.size() == 2 && p2.at(0).pid == MpegTsMuxer::kVideoPid &&
+              p2.at(0).afc == 2 && !p2.at(0).pusi &&
+              decodePcrBase(out2, 6) == 9000 &&
+              p2.at(1).pid == MpegTsMuxer::kVideoPid && p2.at(1).pusi &&
+              decodePts(out2, 188 + p2.at(1).payloadOffset + 9) == 9000,
+          QStringLiteral("100ms 非关键帧不重插 PSI，但按 ≤100ms 插入 PCR（base=9000），PTS=9000"));
+
+    // 500ms：达到 400ms 定期阈值重插 PAT/PMT，且 PCR 到期
+    const QByteArray out3 = mux.writeVideo(smallAu, 500000, false);
+    const QVector<TsPkt> p3 = parsePackets(out3);
+    check(p3.size() == 4 && p3.at(0).pid == MpegTsMuxer::kPatPid &&
+              p3.at(1).pid == MpegTsMuxer::kPmtPid &&
+              p3.at(2).pid == MpegTsMuxer::kVideoPid && p3.at(2).afc == 2 &&
+              decodePcrBase(out3, 2 * 188 + 6) == 45000 &&
+              p3.at(3).pid == MpegTsMuxer::kVideoPid &&
+              decodePts(out3, 3 * 188 + p3.at(3).payloadOffset + 9) == 45000,
+          QStringLiteral("定期（≥400ms）插入 PAT/PMT + PCR，PTS=45000"));
+
+    // 关键帧：即使间隔很短也重插 PSI；10ms 内不重插 PCR
+    const QByteArray out4 = mux.writeVideo(smallAu, 510000, true);
+    const QVector<TsPkt> p4 = parsePackets(out4);
+    check(p4.size() == 3 && p4.at(0).pid == MpegTsMuxer::kPatPid &&
+              p4.at(1).pid == MpegTsMuxer::kPmtPid &&
+              p4.at(2).pid == MpegTsMuxer::kVideoPid &&
+              decodePts(out4, 2 * 188 + p4.at(2).payloadOffset + 9) == 45900,
+          QStringLiteral("关键帧前插入 PAT/PMT（10ms 内不重复 PCR），PTS=45900"));
+
+    // 音频：ADTS 帧 → PES 0xC0 + 正确长度 + PTS；距上次 PCR(500ms) 已 100ms → 前置 PCR
+    QByteArray adts(107, char(0x33));
+    adts[0] = char(0xFF);
+    adts[1] = char(0xF1);
+    const QByteArray outA = mux.writeAudio(adts, 600000);
+    const QVector<TsPkt> pa = parsePackets(outA);
+    check(pa.size() == 2 && pa.at(0).pid == MpegTsMuxer::kVideoPid && pa.at(0).afc == 2 &&
+              decodePcrBase(outA, 6) == 54000 &&
+              pa.at(1).pid == MpegTsMuxer::kAudioPid && pa.at(1).pusi && pa.at(1).cc == 0,
+          QStringLiteral("音频写入触发 PCR，音频 PID 0x101 PUSI=1 连续计数从 0 开始"));
+    if (pa.size() >= 2) {
+        const int po = 188 + pa.at(1).payloadOffset;
+        const int pesLen = (int(quint8(outA.at(po + 4))) << 8) | quint8(outA.at(po + 5));
+        check(quint8(outA.at(po)) == 0x00 && quint8(outA.at(po + 1)) == 0x00 &&
+                  quint8(outA.at(po + 2)) == 0x01 && quint8(outA.at(po + 3)) == 0xC0 &&
+                  pesLen == 8 + adts.size() && quint8(outA.at(po + 6)) == 0x80 &&
+                  quint8(outA.at(po + 7)) == 0x80 && quint8(outA.at(po + 8)) == 0x05 &&
+                  decodePts(outA, po + 9) == 54000,
+              QStringLiteral("音频 PES 0xC0 长度=8+载荷、PTS=54000"));
+    }
+    const QByteArray outA2 = mux.writeAudio(adts, 610000);
+    const QVector<TsPkt> pa2 = parsePackets(outA2);
+    check(pa2.size() == 1 && pa2.at(0).pid == MpegTsMuxer::kAudioPid && pa2.at(0).cc == 1,
+          QStringLiteral("音频连续计数递增（0→1，10ms 内不重复 PCR）"));
+
+    // reset()：连续计数、PSI 与 PCR 状态复位
+    mux.reset();
+    const QByteArray outR = mux.writeVideo(smallAu, 0, false);
+    const QVector<TsPkt> pr = parsePackets(outR);
+    check(pr.size() == 4 && pr.at(0).pid == MpegTsMuxer::kPatPid &&
+              pr.at(0).cc == 0 && pr.at(1).cc == 0 &&
+              pr.at(2).pid == MpegTsMuxer::kVideoPid && pr.at(2).afc == 2 && pr.at(2).cc == 0 &&
+              decodePcrBase(outR, 2 * 188 + 6) == 0 &&
+              pr.at(3).pid == MpegTsMuxer::kVideoPid && pr.at(3).cc == 0 &&
+              decodePts(outR, 3 * 188 + pr.at(3).payloadOffset + 9) == 0,
+          QStringLiteral("reset() 后 PSI/PCR 重发且连续计数/时间戳归零"));
+    check(mux.writeVideo(QByteArray(), 0, false).isEmpty() &&
+              mux.writeAudio(QByteArray(), 0).isEmpty(),
+          QStringLiteral("空输入安全返回空"));
+}
+
+void testAacAdtsHeaderAndEncoder() {
+    std::printf("\n== DLNA AAC/ADTS 编码 ==\n");
+    check(audio::AacAudioEncoder::buildAdtsHeader(100, 3, 2).toHex() == QByteArrayLiteral("fff14c800d7ffc"),
+          QStringLiteral("ADTS 头（AAC-LC/48k/双声道/无 CRC/frame_length=107）"),
+          QString::fromLatin1(audio::AacAudioEncoder::buildAdtsHeader(100, 3, 2).toHex()));
+    check(audio::AacAudioEncoder::buildAdtsHeader(0, 3, 1).toHex() ==
+              QByteArrayLiteral("fff14c4000fffc"),
+          QStringLiteral("ADTS 头（单声道/payload=0 → frame_length=7）"),
+          QString::fromLatin1(audio::AacAudioEncoder::buildAdtsHeader(0, 3, 1).toHex()));
+    check(audio::AacAudioEncoder::buildAdtsHeader(-1, 3, 2).isEmpty() &&
+              audio::AacAudioEncoder::buildAdtsHeader(8185, 3, 2).isEmpty() &&
+              audio::AacAudioEncoder::buildAdtsHeader(100, 13, 2).isEmpty() &&
+              audio::AacAudioEncoder::buildAdtsHeader(100, 3, 0).isEmpty() &&
+              audio::AacAudioEncoder::buildAdtsHeader(8184, 3, 2).size() == 7,
+          QStringLiteral("ADTS 头非法参数/13bit 溢出安全拒绝"));
+    check(audio::AacAudioEncoder::sampleRateIndexFor(48000) == 3 &&
+              audio::AacAudioEncoder::sampleRateIndexFor(44100) == 4 &&
+              audio::AacAudioEncoder::sampleRateIndexFor(12345) == -1,
+          QStringLiteral("采样率索引映射（48k→3，44.1k→4）"));
+    check(audio::AacAudioEncoder::samplesToUs(1024, 48000) == 21333 &&
+              audio::AacAudioEncoder::samplesToUs(48000, 48000) == 1000000,
+          QStringLiteral("样本数→微秒换算"));
+    check(audio::DlnaAudioStream::isSupported() == audio::AacAudioEncoder::isSupported(),
+          QStringLiteral("DlnaAudioStream 支持状态与 AAC 编码器一致"));
+
+#if LSC_WITH_FFMPEG
+    audio::AacAudioEncoder enc;
+    const bool supported = audio::AacAudioEncoder::isSupported();
+    check(supported, QStringLiteral("FFmpeg 提供原生 aac 编码器"));
+    if (supported) {
+        const bool opened = enc.open(160, 48000, 2);
+        check(opened, QStringLiteral("AAC 编码器打开（48k/立体声/FLTP）"), enc.lastError());
+        if (opened) {
+            const int fs = enc.frameSize();
+            check(fs == 1024, QStringLiteral("AAC 帧长 1024（实际 %1）").arg(fs));
+            QVector<QByteArray> frames;
+            QVector<qint64> pts;
+            std::vector<float> pcm(960 * 2, 0.0f);
+            for (int call = 0; call < 5; ++call) {
+                for (size_t i = 0; i < pcm.size(); ++i) {
+                    pcm[i] = float((int((i + call * 7) % 200) - 100) / 400.0);
+                }
+                if (!enc.encode(pcm.data(), 960, &frames, &pts)) {
+                    check(false, QStringLiteral("AAC encode 调用失败"), enc.lastError());
+                    break;
+                }
+            }
+            check(!frames.isEmpty(), QStringLiteral("960 帧分块输入拼帧编码产出 ADTS（%1 帧）").arg(frames.size()));
+            bool headersOk = true;
+            for (const QByteArray& f : frames) {
+                if (f.size() < 7 || quint8(f.at(0)) != 0xFF || quint8(f.at(1)) != 0xF1) {
+                    headersOk = false;
+                    break;
+                }
+                const int len = ((quint8(f.at(3)) & 0x3) << 11) |
+                                (quint8(f.at(4)) << 3) |
+                                ((quint8(f.at(5)) >> 5) & 0x7);
+                const int srIdx = (quint8(f.at(2)) >> 2) & 0xF;
+                const int profile = (quint8(f.at(2)) >> 6) & 0x3;
+                const int channels =
+                    ((quint8(f.at(2)) & 0x1) << 2) | ((quint8(f.at(3)) >> 6) & 0x3);
+                if (len != f.size() || srIdx != 3 || profile != 1 || channels != 2) {
+                    headersOk = false;
+                    break;
+                }
+            }
+            check(headersOk, QStringLiteral("每个 ADTS 帧头字段与长度一致（LC/48k/立体声）"));
+            check(pts.size() == frames.size() && !pts.isEmpty() && pts.first() == 0 &&
+                      pts.last() > pts.first(),
+                  QStringLiteral("累计 PTS 单调递增且首帧为 0"));
+            if (pts.size() >= 2) {
+                check(pts.at(1) - pts.at(0) == 21333,
+                      QStringLiteral("相邻输出帧 PTS 间隔 = 1024/48000 ≈ 21333us"),
+                      QString::number(pts.at(1) - pts.at(0)));
+            }
+            enc.close();
+            check(!enc.isOpen(), QStringLiteral("AAC 编码器关闭"));
+            check(!enc.encode(pcm.data(), 960, &frames),
+                  QStringLiteral("关闭后 encode 安全失败"));
+        }
+    }
+#else
+    check(!audio::AacAudioEncoder::isSupported(),
+          QStringLiteral("未启用 FFmpeg 时 AAC isSupported=false"));
+    {
+        audio::AacAudioEncoder enc;
+        QString err;
+        check(!enc.open(160, 48000, 2) && !enc.lastError().isEmpty(),
+              QStringLiteral("未启用 FFmpeg 时 open 安全失败"));
+        QVector<QByteArray> frames;
+        check(!enc.encode(nullptr, 960, &frames), QStringLiteral("未启用 FFmpeg 时 encode 不崩"));
+    }
+#endif
+}
+
+void testDlnaControlBuilders() {
+    std::printf("\n== DLNA AVTransport SOAP / DIDL 构造 ==\n");
+    const QString uri = QStringLiteral("http://192.168.1.20:47828/live.ts");
+    check(DlnaControl::liveUri(QStringLiteral("192.168.1.20"), 47828) == uri,
+          QStringLiteral("live.ts URI 拼接"));
+    const QByteArray didl = DlnaControl::buildDidlMetadata(
+        QStringLiteral("A & B <TV>"), QStringLiteral("http-get:*:video/mp2t:*"), uri);
+    check(didl.contains("<DIDL-Lite") && didl.contains("object.item.videoItem") &&
+              didl.contains("http-get:*:video/mp2t:*") && didl.contains("A &amp; B &lt;TV&gt;") &&
+              didl.contains(uri.toUtf8()) && didl.contains("</DIDL-Lite>"),
+          QStringLiteral("DIDL-Lite videoItem（protocolInfo + XML 转义）"));
+
+    const QByteArray setBody = DlnaControl::buildSetAvTransportUriBody(
+        uri, QString::fromUtf8(didl), QStringLiteral("urn:schemas-upnp-org:service:AVTransport:1"));
+    check(setBody.contains("<s:Envelope") &&
+              setBody.contains("<u:SetAVTransportURI xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">") &&
+              setBody.contains("<InstanceID>0</InstanceID>") &&
+              setBody.contains("<CurrentURI>http://192.168.1.20:47828/live.ts</CurrentURI>") &&
+              setBody.contains("&lt;DIDL-Lite") && setBody.contains("</s:Envelope>"),
+          QStringLiteral("SetAVTransportURI SOAP 体（CurrentURI + 转义 MetaData）"));
+
+    const QByteArray playBody = DlnaControl::buildPlayBody();
+    check(playBody.contains("<u:Play xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">") &&
+              playBody.contains("<InstanceID>0</InstanceID>") &&
+              playBody.contains("<Speed>1</Speed>"),
+          QStringLiteral("Play SOAP 体（Speed=1）"));
+    const QByteArray stopBody = DlnaControl::buildStopBody();
+    check(stopBody.contains("<u:Stop xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">") &&
+              stopBody.contains("<InstanceID>0</InstanceID>"),
+          QStringLiteral("Stop SOAP 体"));
+    check(DlnaControl::soapActionHeader(QString(), QStringLiteral("Play")) ==
+              QStringLiteral("\"urn:schemas-upnp-org:service:AVTransport:1#Play\""),
+          QStringLiteral("SOAPACTION 头 = \"serviceType#Action\""));
+    check(DlnaControl::soapActionHeader(QStringLiteral("urn:test:service:X:1"),
+                                        QStringLiteral("Stop")) ==
+              QStringLiteral("\"urn:test:service:X:1#Stop\""),
+          QStringLiteral("SOAPACTION 使用设备 serviceType"));
+
+    const QByteArray fault = QByteArrayLiteral(
+        "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+        "<s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring>"
+        "<detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\">"
+        "<errorCode>714</errorCode><errorText>Illegal MIME-Type</errorText>"
+        "</UPnPError></detail></s:Fault></s:Body></s:Envelope>");
+    QString faultErr;
+    check(DlnaControl::parseUpnpFault(fault, &faultErr) &&
+              faultErr.contains(QStringLiteral("714")) &&
+              faultErr.contains(QStringLiteral("Illegal MIME-Type")),
+          QStringLiteral("UPnPError fault 解析（714 Illegal MIME-Type）"), faultErr);
+    QString noFault;
+    check(!DlnaControl::parseUpnpFault(
+              QByteArrayLiteral("<s:Envelope><s:Body><u:PlayResponse/></s:Body></s:Envelope>"),
+              &noFault) &&
+              !DlnaControl::parseUpnpFault(QByteArray(), &noFault),
+          QStringLiteral("正常/空响应不误判为 fault"));
+
+    // cancelPending()：本机 mock 控制端点接受连接但永不响应，取消应在短时间退出嵌套循环
+    {
+        QTcpServer mock;
+        const bool listening = mock.listen(QHostAddress::LocalHost, 0);
+        check(listening, QStringLiteral("DLNA 取消用例 mock HTTP 服务监听"));
+        if (listening) {
+            QObject::connect(&mock, &QTcpServer::newConnection, &mock, [&mock]() {
+                while (mock.hasPendingConnections()) {
+                    QTcpSocket* s = mock.nextPendingConnection();
+                    if (s) s->setParent(&mock);
+                }
+            });
+            DlnaControl cancelCtl;
+            QTimer::singleShot(60, &cancelCtl, [&cancelCtl]() { cancelCtl.cancelPending(); });
+            QElapsedTimer timer;
+            timer.start();
+            QString cancelErr;
+            const bool ok = cancelCtl.setAvTransportUri(
+                QStringLiteral("http://127.0.0.1:%1/ctl").arg(mock.serverPort()),
+                DlnaControl::defaultServiceType(), QStringLiteral("http://127.0.0.1:47828/live.ts"),
+                QStringLiteral("<DIDL-Lite/>"), &cancelErr);
+            check(!ok && timer.elapsed() < 1000 && !cancelErr.isEmpty(),
+                  QStringLiteral("cancelPending() 中止在途 SOAP 请求（%1ms）").arg(timer.elapsed()),
+                  cancelErr);
+        }
+    }
+}
+
+void testHttpLiveServerLoopback() {
+    std::printf("\n== DLNA HTTP 实时流服务（本机回环） ==\n");
+    check(HttpLiveServer::kMaxQueueBytes >= 2 * 1024 * 1024 &&
+              HttpLiveServer::kMaxQueueBytes <= 4 * 1024 * 1024,
+          QStringLiteral("每客户端发送队列上限在 2–4 MiB"),
+          QString::number(HttpLiveServer::kMaxQueueBytes));
+    check(HttpLiveServer::kMaxRequestHeaderBytes == 8 * 1024,
+          QStringLiteral("请求头读取上限 8 KiB"));
+
+    HttpLiveServer server;
+    QString err;
+    const bool started = server.start(HttpLiveServer::kDefaultPort, &err);
+    check(started, QStringLiteral("DLNA HTTP 服务启动（47828–47830）"), err);
+    if (!started) return;
+    check(server.port() >= 47828 && server.port() <= 47830,
+          QStringLiteral("实际监听端口在 47828–47830"),
+          QString::number(server.port()));
+
+    QTcpSocket client;
+    client.connectToHost(QHostAddress::LocalHost, server.port());
+    const bool connected = waitUntilCondition(
+        [&]() { return client.state() == QAbstractSocket::ConnectedState; }, 2000);
+    check(connected, QStringLiteral("本机回环连接 DLNA HTTP 服务"));
+    if (connected) {
+        client.write("GET /live.ts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        QByteArray resp;
+        const bool gotHeader = waitUntilCondition(
+            [&]() {
+                resp.append(client.readAll());
+                return resp.contains("\r\n\r\n");
+            },
+            2000);
+        const int headerEnd = resp.indexOf("\r\n\r\n");
+        const QByteArray header = headerEnd >= 0 ? resp.left(headerEnd + 4) : resp;
+        check(gotHeader && header.startsWith("HTTP/1.1 200 OK\r\n") &&
+                  header.contains("Content-Type: video/mp2t\r\n") &&
+                  header.contains("Cache-Control: no-cache\r\n") &&
+                  header.contains("Connection: close\r\n"),
+              QStringLiteral("GET /live.ts 返回 200 + MPEG-TS 响应头"),
+              QString::fromUtf8(header.left(100)));
+        QByteArray body = headerEnd >= 0 ? resp.mid(headerEnd + 4) : QByteArray();
+        const QByteArray payload(188 * 4, char(0x47));
+        server.publish(payload);
+        const bool gotBody = waitUntilCondition(
+            [&]() {
+                body.append(client.readAll());
+                return body.size() >= payload.size();
+            },
+            2000);
+        check(gotBody && body.startsWith(payload),
+              QStringLiteral("publish() 的 TS 字节流式写出到客户端"),
+              QStringLiteral("%1/%2").arg(body.size()).arg(payload.size()));
+        client.disconnectFromHost();
+        const bool cleaned = waitUntilCondition(
+            [&]() { return server.clientCount() == 0; }, 1500);
+        check(cleaned, QStringLiteral("客户端断开后服务端清理"));
+    }
+
+    // 404：其它路径
+    {
+        QTcpSocket c2;
+        c2.connectToHost(QHostAddress::LocalHost, server.port());
+        const bool ok = waitUntilCondition(
+            [&]() { return c2.state() == QAbstractSocket::ConnectedState; }, 1500);
+        QByteArray r;
+        if (ok) {
+            c2.write("GET /nope HTTP/1.1\r\nHost: x\r\n\r\n");
+            waitUntilCondition(
+                [&]() {
+                    r.append(c2.readAll());
+                    return r.contains("\r\n\r\n");
+                },
+                1500);
+            check(r.startsWith("HTTP/1.1 404"), QStringLiteral("其它路径返回 404"),
+                  QString::fromUtf8(r.left(40)));
+            c2.disconnectFromHost();
+        } else {
+            check(false, QStringLiteral("404 用例连接服务"));
+        }
+    }
+
+    // HEAD：只返回响应头
+    {
+        QTcpSocket c3;
+        c3.connectToHost(QHostAddress::LocalHost, server.port());
+        const bool ok = waitUntilCondition(
+            [&]() { return c3.state() == QAbstractSocket::ConnectedState; }, 1500);
+        QByteArray r;
+        if (ok) {
+            c3.write("HEAD /live.ts HTTP/1.1\r\nHost: x\r\n\r\n");
+            waitUntilCondition(
+                [&]() {
+                    r.append(c3.readAll());
+                    return r.contains("\r\n\r\n");
+                },
+                1500);
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 30);
+            r.append(c3.readAll());
+            check(r.startsWith("HTTP/1.1 200 OK\r\n") &&
+                      r.contains("Content-Type: video/mp2t\r\n") &&
+                      r.indexOf("\r\n\r\n") == r.size() - 4,
+                  QStringLiteral("HEAD /live.ts 只返回响应头"),
+                  QString::fromUtf8(r.left(80)));
+            c3.disconnectFromHost();
+        } else {
+            check(false, QStringLiteral("HEAD 用例连接服务"));
+        }
+    }
+
+    // 请求头超过上限：400 并断开
+    {
+        QTcpSocket c4;
+        c4.connectToHost(QHostAddress::LocalHost, server.port());
+        const bool ok = waitUntilCondition(
+            [&]() { return c4.state() == QAbstractSocket::ConnectedState; }, 1500);
+        QByteArray r;
+        if (ok) {
+            c4.write(QByteArray(9000, 'A'));
+            waitUntilCondition(
+                [&]() {
+                    r.append(c4.readAll());
+                    return r.contains("\r\n\r\n");
+                },
+                1500);
+            check(r.startsWith("HTTP/1.1 400"), QStringLiteral("超长请求头被拒绝（400）"),
+                  QString::fromUtf8(r.left(40)));
+            c4.disconnectFromHost();
+        } else {
+            check(false, QStringLiteral("请求头上限用例连接服务"));
+        }
+    }
+
+    // 请求头结束符位于 8KiB 之后：即使一次写满也必须拒绝（不能因先见到头而绕过上限）
+    {
+        QTcpSocket c5;
+        c5.connectToHost(QHostAddress::LocalHost, server.port());
+        const bool ok = waitUntilCondition(
+            [&]() { return c5.state() == QAbstractSocket::ConnectedState; }, 1500);
+        QByteArray r;
+        if (ok) {
+            QByteArray req(8200, 'A');
+            req += "\r\n\r\n";
+            c5.write(req);
+            waitUntilCondition(
+                [&]() {
+                    r.append(c5.readAll());
+                    return r.contains("\r\n\r\n");
+                },
+                1500);
+            check(r.startsWith("HTTP/1.1 400"),
+                  QStringLiteral("头结束符超 8KiB 的请求被拒绝（400）"),
+                  QString::fromUtf8(r.left(40)));
+            c5.disconnectFromHost();
+        } else {
+            check(false, QStringLiteral("头超限用例连接服务"));
+        }
+    }
+    server.stop();
+    check(!server.isListening(), QStringLiteral("stop() 后停止监听"));
+}
+
+void testSecondaryDisplayApiGuards() {
+    std::printf("\n== 副屏 / DLNA API 守卫（未初始化编排器） ==\n");
+    SessionOrchestrator orch(nullptr, nullptr);
+    QString err;
+    check(!orch.ensureSecondaryDisplay(QSize(1920, 1080), 90, &err) && !err.isEmpty(),
+          QStringLiteral("未初始化时 ensureSecondaryDisplay 失败并给出原因"), err);
+    check(orch.releaseSecondaryDisplay(&err),
+          QStringLiteral("未初始化时 releaseSecondaryDisplay 幂等成功"));
+    CastDevice tv;
+    tv.kind = CastKind::LanScreenTv;
+    tv.id = QString(32, QLatin1Char('a'));
+    tv.host = QStringLiteral("127.0.0.1");
+    tv.port = CastDiscovery::kCastReceiverPort;
+    err.clear();
+    check(!orch.startLanScreenCast(tv, &err) && !err.isEmpty(),
+          QStringLiteral("未初始化时 startLanScreenCast 失败并给出原因"), err);
+    CastDevice dlna;
+    dlna.kind = CastKind::DlnaRenderer;
+    dlna.controlUrl = QStringLiteral("http://127.0.0.1:1234/ctl");
+    StreamConfig cfg;
+    err.clear();
+    check(!orch.startDlnaCast(dlna, cfg, &err) && !err.isEmpty(),
+          QStringLiteral("未初始化时 startDlnaCast 失败并给出原因"), err);
+    check(!orch.isDlnaCasting(), QStringLiteral("未初始化时 isDlnaCasting=false"));
+    orch.stopDlnaCast();
+    check(!orch.secondaryDisplayStatus().isEmpty(),
+          QStringLiteral("secondaryDisplayStatus 返回可读状态"),
+          orch.secondaryDisplayStatus());
+}
+
 // ---------------------------------------------------------------- main
 int main(int argc, char* argv[]) {
     setvbuf(stdout, nullptr, _IONBF, 0);  // 便于崩溃时保留输出
@@ -3720,6 +4610,13 @@ int main(int argc, char* argv[]) {
     testVirtualDisplay();
     testVirtualDisplayPositioning();
     testVirtualDisplayResilience();
+    testVirtualDisplayRotationMapping();
+    testCastDiscoveryParsing();
+    testMpegTsMuxer();
+    testAacAdtsHeaderAndEncoder();
+    testDlnaControlBuilders();
+    testHttpLiveServerLoopback();
+    testSecondaryDisplayApiGuards();
 #if LSC_WITH_FFMPEG
     testEncoderPresets();
 #endif

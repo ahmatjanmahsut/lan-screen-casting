@@ -1,10 +1,13 @@
 #pragma once
-// 主窗口（W1–W5）：左侧 240dp 导航（设备/布局/画质/诊断/设置）+ 右侧 QStackedWidget。
+// 主窗口（W1–W5）：左侧 240dp 导航（设备/副屏/画质/诊断/设置）+ 右侧 QStackedWidget。
 // 无边框窗口壳（C19），顶部 C20 工具栏，C21 卡片式列表替代裸表格。
+// 「副屏」页（UU 风格）：虚拟副屏（OS 级虚拟显示器）+ 投送到电视（TV App / DLNA）。
 
 #include "core/Types.h"
+#include "net/CastDiscovery.h"
 #include "ui/WindowChrome.h"
 
+#include <QSize>
 #include <QString>
 #include <QVector>
 
@@ -53,7 +56,7 @@ private:
     QWidget* buildPage(const QString& title, const QString& subtitle, QWidget* body,
                        QWidget* actions = nullptr);
     QWidget* buildDevicesPage();
-    QWidget* buildLayoutPage();
+    QWidget* buildSecondaryPage();
     QWidget* buildQualityPage();
     QWidget* buildDiagnosticsPage();
     QWidget* buildSettingsPage();
@@ -62,18 +65,23 @@ private:
 
     // 刷新
     void refreshDevices();
-    void refreshTargets();
+    void refreshSecondary();   // 副屏状态文本（secondaryDisplayStatus）
+    void refreshCastList();    // 投送设备列表（CastDiscovery devices）
     void refreshDiagnostics();
     void refreshSettingsState();
-    void refreshQualityFromSelection();
+    void refreshQuality();
     void refreshDisplayMode();
     void updateDeviceActions();
     void updateCaptureBackend();
+    void updateSecondaryActions();  // 副屏页按钮可用性（防抖 + 选中态）
 
     // 动作
-    void addMirrorTarget();
-    void rotateSelectedTarget();
-    void deleteSelectedTarget();
+    void applySecondaryDisplay();
+    void releaseSecondaryDisplay();
+    void openSystemDisplaySettings();
+    void scanCastDevices();
+    void castToSelected();
+    void stopDlnaCast();
     void applyQuality();
     void applyDisplayMode(int index);
     void clearAllPairings();
@@ -89,7 +97,10 @@ private:
     void setUpdateStatus(const QString& text);
 
     QString selectedDeviceId() const;
-    QString selectedTargetId() const;
+    QString selectedCastId() const;
+    CastDevice selectedCastDevice() const;
+    QSize selectedVddSize() const;
+    quint16 selectedVddRotation() const;
 
     SessionOrchestrator* m_orchestrator = nullptr;
     DeviceRegistry* m_registry = nullptr;
@@ -114,18 +125,27 @@ private:
     QLabel* m_modeHint = nullptr;               // 模式说明 + 切换进度/异常提示
     bool m_switchingMode = false;               // 切换进行中（禁用按钮防抖）
 
-    QListWidget* m_targetList = nullptr;
-    CardListDelegate* m_targetDelegate = nullptr;
-    QStackedWidget* m_targetStack = nullptr;
-    EmptyState* m_targetEmpty = nullptr;
-    QPushButton* m_rotateBtn = nullptr;
-    QPushButton* m_deleteTargetBtn = nullptr;
+    // ---- 副屏页 ----
+    QLabel* m_secondaryStatusLabel = nullptr;   // 虚拟副屏状态（orchestrator->secondaryDisplayStatus）
+    SegmentedControl* m_vddResolutionSeg = nullptr;  // 虚拟副屏分辨率
+    SegmentedControl* m_vddRotationSeg = nullptr;    // 虚拟副屏旋转
+    QPushButton* m_applyVddBtn = nullptr;       // 启用 / 应用副屏设置
+    QPushButton* m_releaseVddBtn = nullptr;     // 停用副屏
+    QStackedWidget* m_castStack = nullptr;
+    QListWidget* m_castList = nullptr;          // 投送设备列表
+    CardListDelegate* m_castDelegate = nullptr;
+    EmptyState* m_castEmpty = nullptr;
+    QLabel* m_castHint = nullptr;               // 扫描/投送提示行
+    QPushButton* m_scanCastBtn = nullptr;       // 扫描设备
+    QPushButton* m_castBtn = nullptr;           // 投送到选中设备
+    QPushButton* m_stopDlnaBtn = nullptr;       // 停止 DLNA 投送
+    bool m_secondaryBusy = false;               // 副屏/投送操作进行中（防抖）
+    QString m_dlnaCastingDeviceId;              // 正在 DLNA 投送的设备 id（列表状态标记）
 
     SegmentedControl* m_codecSeg = nullptr;
     SegmentedControl* m_resolutionSeg = nullptr;
     SegmentedControl* m_fpsSeg = nullptr;
     Stepper* m_bitrateStepper = nullptr;
-    SegmentedControl* m_scopeSeg = nullptr;
     QLabel* m_qualityHint = nullptr;
 
     QPlainTextEdit* m_diagnostics = nullptr;

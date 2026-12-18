@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(LanScreenWindowsClient VERSION 1.4.0 LANGUAGES CXX)
+project(LanScreenWindowsClient VERSION 1.5.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # LanScreen Windows 客户端（Qt 6 + CMake + vcpkg）
@@ -61,12 +61,20 @@ set(LSC_CORE_SOURCES
     src/audio/WasapiLoopbackCapture.cpp
     src/audio/OpusAudioEncoder.cpp
     src/audio/AudioEngine.cpp
+    src/audio/AacAudioEncoder.cpp
+    src/audio/DlnaAudioStream.cpp
 
     src/net/ControlServer.cpp
     src/net/DiscoveryResponder.cpp
     src/net/FeedbackReceiver.cpp
     src/net/StreamSender.cpp
     src/net/AudioStreamSender.cpp
+    src/net/CastDiscovery.cpp
+
+    src/dlna/MpegTsMuxer.cpp
+    src/dlna/HttpLiveServer.cpp
+    src/dlna/DlnaControl.cpp
+    src/dlna/DlnaCastSession.cpp
 
     src/ui/Theme.cpp
     src/ui/Icons.cpp
@@ -104,6 +112,7 @@ target_link_libraries(lsc_core PUBLIC
     crypt32
     ole32
     dwmapi
+    ws2_32
 )
 
 if(MSVC)

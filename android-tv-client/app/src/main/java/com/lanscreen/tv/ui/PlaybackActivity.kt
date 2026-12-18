@@ -1,6 +1,7 @@
 package com.lanscreen.tv.ui
 
 import android.app.AlertDialog
+import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,8 +18,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.lanscreen.tv.R
-import com.lanscreen.tv.control.ControlClient
-import com.lanscreen.tv.input.InputDispatcher
 import com.lanscreen.tv.media.AudioPlayer
 import com.lanscreen.tv.media.FeedbackSender
 import com.lanscreen.tv.media.JitterBuffer
@@ -69,7 +68,11 @@ class PlaybackActivity : AppCompatActivity() {
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val handler = Handler(Looper.getMainLooper())
-    private val decodeExecutor = Executors.newSingleThreadExecutor { r ->
+    /**
+     * 解码执行器必须可替换：onNewIntent 切换目标 PC 时旧执行器 shutdown 后要重建
+     * （shutdown 后拒绝新任务，复用会导致新会话的帧全部被拒）。
+     */
+    private var decodeExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "lsc-playback-decode").apply { isDaemon = true }
     }
 
@@ -83,11 +86,18 @@ class PlaybackActivity : AppCompatActivity() {
     private lateinit var statBitrate: TextView
     private lateinit var rxStatus: TextView
     private lateinit var osdPrompt: View
+    /** 原鼠标控制模式指示器（布局仍带该 id）；副屏模式已关闭输入回传，恒隐藏 */
     private lateinit var controlIndicator: TextView
 
     private lateinit var pinStore: ServerPinStore
     private lateinit var settings: SettingsStore
-    private lateinit var session: SessionController
+    /**
+     * 当前会话控制器。可空（onNewIntent teardown 到重建之间为 null；onCreate 前为 null）。
+     * 所有访问点已判空/判代际 —— 旧 SessionController 的 IO 回调不再可能把旧 tag/旧参数
+     * 写进新一轮的 receiver/feedback/session（复核修复：原来 lateinit 不可空，重定向并发
+     * 时旧回调会读到新 session 字段造成跨会话串写）。
+     */
+    @Volatile private var session: SessionController? = null
     private var receiver: StreamReceiver? = null
     private var feedback: FeedbackSender? = null
     private var decoder: VideoDecoder? = null
@@ -95,7 +105,19 @@ class PlaybackActivity : AppCompatActivity() {
     /** 最近一次下发给服务端的 audio 请求值（onResume 检测设置页开关变化用） */
     private var lastRequestedAudio: Boolean? = null
     private val jitter = JitterBuffer()
-    private lateinit var inputDispatcher: InputDispatcher
+
+    /**
+     * 会话代际：每次建立/销毁会话管线时递增。旧 controller 的回调闭包捕获自己启动时
+     * 的代际值，执行前比对 —— 不一致即本会话已被重定向作废，直接退出（防旧 onSessionReady
+     * 把旧 tag/旧反馈端口 applySession 到新 receiver）。
+     */
+    @Volatile private var sessionGeneration: Int = 0
+
+    /** 当前会话的 observeSession() collector Job 列表（teardown 时逐个 cancel，防泄漏） */
+    private val observeJobs = mutableListOf<kotlinx.coroutines.Job>()
+
+    // 副屏模式（用户已拍板）：TV 只显示画面+音频，遥控器/鼠标/手柄事件一律不回传 PC。
+    // InputDispatcher 类保留（既有测试引用），播放页不再构造/绑定/进入控制模式。
 
     // 会话参数缓存（surface 重建 / resume 后需要重新 configure）
     @Volatile private var lastCsd: ByteArray? = null
@@ -118,6 +140,8 @@ class PlaybackActivity : AppCompatActivity() {
     private var awaitingTrust = false
     private var pinDialogShown = false
     private var osdShownThisSession = false
+    /** 当前 PIN 输入对话框（onNewIntent 切换目标 PC 时必须关闭，避免弹给错误的 PC） */
+    private var pinDialog: AlertDialog? = null
 
     // 顶部 lsc.rx 状态条采样（独立于 C14 统计条，避免互相踩采样窗口）
     private var rxLastPackets = 0L
@@ -151,6 +175,9 @@ class PlaybackActivity : AppCompatActivity() {
         setContentView(FormResolver.layoutId(this, "page_playback"))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        // 副屏接收常驻监听（PC 主动投送）：播放页期间保持监听（幂等；FGS 失败自动兜底）
+        com.lanscreen.tv.receiver.CastReceiverLauncher.ensureStarted(applicationContext)
+
         // 调试日志上报端点 = 当前连接的 PC（日志传给这台电脑的接收服务器）
         val deviceHost = intent.getStringExtra(EXTRA_DEVICE_HOST) ?: ""
         com.lanscreen.tv.diagnostics.AppLog.setUploadHost(deviceHost)
@@ -173,42 +200,9 @@ class PlaybackActivity : AppCompatActivity() {
         val store = KeystoreAeadStore.getInstance(applicationContext)
         pinStore = ServerPinStore(store)
         settings = SettingsStore(this)
-        val device = DeviceInfo(
-            id = intent.getStringExtra(EXTRA_DEVICE_ID) ?: "",
-            name = intent.getStringExtra(EXTRA_DEVICE_NAME) ?: "PC",
-            host = intent.getStringExtra(EXTRA_DEVICE_HOST) ?: "",
-            controlPort = intent.getIntExtra(EXTRA_DEVICE_PORT, Protocol.PORT_CONTROL),
-            trusted = true,
-            needConsent = intent.getBooleanExtra(EXTRA_NEED_CONSENT, false),
-        )
-        session = SessionController(applicationContext, pinStore)
-        intent.getStringExtra(EXTRA_DEVICE_FP)?.let { hex ->
-            try { session.setExpectedFingerprint(Crypto.fromHex(hex)) } catch (_: Exception) {}
-        }
 
-        // ★ 先启动媒体接收并取得实际端口，再连接：HELLO 通告的 media_port 必须与真实绑定一致。
-        val r = StreamReceiver(Protocol.PORT_VIDEO, Protocol.PORT_AUDIO)
-        var boundPort = r.start()
-        if (boundPort < 0) {
-            com.lanscreen.tv.diagnostics.AppLog.event("media", "媒体端口绑定失败（回退 $Protocol.PORT_VIDEO）")
-            showOverlay(getString(R.string.playback_media_bind_fail), false)
-            boundPort = Protocol.PORT_VIDEO
-        } else {
-            com.lanscreen.tv.diagnostics.AppLog.event("media", "媒体接收端口绑定 OK videoPort=$boundPort")
-        }
-        receiver = r
-        session.updateVideoPort(boundPort)
-
-        val fb = FeedbackSender("", Protocol.PORT_FEEDBACK)
-        fb.onTcpKeyframeFallback = { reason -> session.requestKeyframeTcp(reason) }
-        fb.start()
-        feedback = fb
-        r.listener = mediaListener()
-
-        // 顶部 lsc.rx 状态条：立即显示 0，之后每秒刷新
-        handler.post(rxTicker)
-
-        inputDispatcher = InputDispatcher()
+        // 会话与媒体管线（onCreate / onNewIntent 共用同一入口；onCreate 时 intent 即当前目标）
+        startSessionWithCurrentIntent()
 
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
@@ -219,20 +213,6 @@ class PlaybackActivity : AppCompatActivity() {
                 releaseDecoder()
             }
         })
-
-        btnRetry.setOnClickListener {
-            if (awaitingTrust) {
-                awaitingTrust = false
-                btnRetry.visibility = View.GONE
-                session.confirmTrust()
-            } else {
-                session.reconnectNow()
-            }
-        }
-
-        observeSession()
-        session.registerNetworkCallback()
-        session.connect(device)
 
         // C15 OSD：首次进入显示 5s（§6.15）
         showOsdOnce()
@@ -272,7 +252,8 @@ class PlaybackActivity : AppCompatActivity() {
     }
 
     /**
-     * 输入分发器在首次会话建立后 bind(ControlClient)；在此之前事件静默丢弃。
+     * 副屏模式：输入分发器已移除 —— 播放页不再构造 InputDispatcher、不 bind(ControlClient)、
+     * 不 enterControl()，任何按键都不产生 INPUT_EVENT 上行。
      */
 
     // ================= 媒体管线 =================
@@ -322,7 +303,7 @@ class PlaybackActivity : AppCompatActivity() {
                 val requested = currentConfig()
                 val effective = when {
                     fromPacket != Codec.AUTO -> fromPacket
-                    session.negotiatedCodec != Codec.AUTO -> session.negotiatedCodec
+                    session?.negotiatedCodec != Codec.AUTO -> session?.negotiatedCodec ?: Codec.AUTO
                     else -> requested.codec
                 }
                 lastConfig = requested.copy(codec = effective)
@@ -339,7 +320,7 @@ class PlaybackActivity : AppCompatActivity() {
                 com.lanscreen.tv.diagnostics.AppLog.event("decoder",
                     "H.265 流但 TV 无硬解 HEVC → 上报 0x1008 并显示不支持提示")
                 // 经 SessionController 的 IO 调度发送（socket 写不能在 UDP 接收线程直连）
-                session.sendErrorToServer(Protocol.ERR_UNSUPPORTED_CODEC, "TV 无硬解 HEVC，无法解码 H.265 流")
+                session?.sendErrorToServer(Protocol.ERR_UNSUPPORTED_CODEC, "TV 无硬解 HEVC，无法解码 H.265 流")
                 handler.post {
                     showOverlay(getString(R.string.playback_unsupported_codec), showRetry = false)
                 }
@@ -466,8 +447,10 @@ class PlaybackActivity : AppCompatActivity() {
         // 设置项"解码优先级"生效：非自动时覆盖预设 codec
         val pref = settings.codecPref()
         if (pref != Codec.AUTO) cfg = cfg.copy(codec = pref)
-        // 设置项"音频"生效：仅在本端音频 socket 绑定成功时请求（端口冲突则回落 0，由 ACK 回填）
-        val audioRequested = settings.audioEnabled() && (receiver?.audioAvailable == true)
+        // 副屏模式强制音频（用户拍板）：不再读 settings.audioEnabled()，只要本端音频
+        // socket 绑定成功（audioAvailable）就请求 audio=true；服务端能力/ACK 逻辑不变。
+        // 端口冲突回落 audio=false 由 ACK 回填，TV 端按 ACK 实际值启停播放器。
+        val audioRequested = (receiver?.audioAvailable == true)
         return cfg.copy(audio = audioRequested)
     }
 
@@ -479,9 +462,10 @@ class PlaybackActivity : AppCompatActivity() {
      */
     private fun effectiveConfigForBootstrap(): StreamConfig {
         val base = lastConfig
+        val negotiated = session?.negotiatedCodec ?: Codec.AUTO
         val effective = when {
             lastVideoCodec != Codec.AUTO -> lastVideoCodec
-            session.negotiatedCodec != Codec.AUTO -> session.negotiatedCodec
+            negotiated != Codec.AUTO -> negotiated
             else -> {
                 val pref = settings.codecPref()
                 when {
@@ -496,9 +480,26 @@ class PlaybackActivity : AppCompatActivity() {
 
     // ================= 会话事件 =================
 
+    /**
+     * 订阅当前会话的状态流（onCreate / onNewIntent 各调一次）。
+     * 复核修复要点：
+     * - 4 个 collector Job 全部记录进 observeJobs，teardownSessionForRetarget 时逐个
+     *   cancel（否则每次重定向泄漏 4 个永不结束的协程及旧 StateFlow）；
+     * - collector 与 onSessionReady 闭包把 session/receiver/feedback 捕获为局部 final
+     *   引用，并按启动时的代际值做身份校验 —— 旧 controller 的 IO 回调（可能在重定向
+     *   并发后才触发）不可能把旧 tag/旧反馈端口 applySession 到新 receiver、或向新
+     *   feedback setSession/retarget。
+     */
     private fun observeSession() {
-        uiScope.launch {
-            session.state.collect { state ->
+        val s = session ?: return
+        val r = receiver
+        val fb = feedback
+        val gen = sessionGeneration   // 本次会话的代际快照（闭包内比对用）
+        observeJobs.clear()
+
+        observeJobs += uiScope.launch {
+            s.state.collect { state ->
+                if (gen != sessionGeneration) return@collect   // 会话已重定向：旧流静默停止
                 com.lanscreen.tv.diagnostics.AppLog.event("ui", "会话状态=${state}")
                 when (state) {
                     SessionState.CONNECTING -> showOverlay(
@@ -507,7 +508,7 @@ class PlaybackActivity : AppCompatActivity() {
                         // C13 FP-FULL（§6.13）
                         showOverlay(
                             getString(R.string.pairing_trust_prompt) + "\n" +
-                                FingerprintCompat.full(session.stateText.value),
+                                FingerprintCompat.full(s.stateText.value),
                             false)
                         awaitingTrust = true
                         btnRetry.text = getString(R.string.pairing_trust_confirm)
@@ -517,9 +518,9 @@ class PlaybackActivity : AppCompatActivity() {
                         // C12（§6.12）：3+3 展示
                         showOverlay(
                             getString(R.string.pairing_code_hint) + "\n" +
-                                FingerprintFormat.pairingCodeDisplay(session.stateText.value),
+                                FingerprintFormat.pairingCodeDisplay(s.stateText.value),
                             false)
-                        maybePromptPin()
+                        maybePromptPin(s)
                     }
                     SessionState.AUTH -> showOverlay(getString(R.string.playback_wait_first_frame), false)
                     SessionState.STREAMING -> {
@@ -536,52 +537,59 @@ class PlaybackActivity : AppCompatActivity() {
                         jitter.onDegraded(true)
                     }
                     SessionState.RECONNECTING -> showOverlay(
-                        getString(R.string.playback_reconnecting, (session.reconnectIn.value / 1000).toInt()), true)
+                        getString(R.string.playback_reconnecting, (s.reconnectIn.value / 1000).toInt()), true)
                     SessionState.CLOSED -> showOverlay(getString(R.string.playback_disconnected), false)
                     else -> {}
                 }
             }
         }
-        uiScope.launch {
-            session.reconnectIn.collect { ms ->
-                if (session.state.value == SessionState.RECONNECTING) {
+        observeJobs += uiScope.launch {
+            s.reconnectIn.collect { ms ->
+                if (gen != sessionGeneration) return@collect
+                if (s.state.value == SessionState.RECONNECTING) {
                     overlayText.text = getString(R.string.playback_reconnecting, (ms / 1000).toInt() + 1)
                 }
             }
         }
-        uiScope.launch {
-            session.pairingPolicy.collect { policy ->
-                if (policy == Protocol.POLICY_PIN) maybePromptPin()
+        observeJobs += uiScope.launch {
+            s.pairingPolicy.collect { policy ->
+                if (gen != sessionGeneration) return@collect
+                if (policy == Protocol.POLICY_PIN) maybePromptPin(s)
             }
         }
         // 服务端确认的实际音频状态（STREAM_CONFIG_ACK.audio）→ 启停 AudioPlayer
-        uiScope.launch {
-            session.audioActive.collect { active -> applyAudioActive(active) }
+        observeJobs += uiScope.launch {
+            s.audioActive.collect { active ->
+                if (gen != sessionGeneration) return@collect
+                applyAudioActive(active)
+            }
         }
-        // AUTH_OK 后启动媒体接收（session tag + 反馈端口 + 密钥）
-        session.onSessionReady = { tag, feedbackPort ->
-            val r = receiver
-            val keys = session.sessionKeys()
+        // AUTH_OK 后启动媒体接收（session tag + 反馈端口 + 密钥）。
+        // 回调在 SessionController 的 IO 线程执行：必须捕获局部引用 + 代际校验，
+        // 否则重定向并发时旧回调会把旧 tag/旧反馈参数写进新一轮 receiver/feedback。
+        s.onSessionReady = sessionReady@{ tag, feedbackPort ->
+            if (gen != sessionGeneration) {
+                com.lanscreen.tv.diagnostics.AppLog.event("media",
+                    "onSessionReady 忽略：会话已重定向（gen=$gen 当前=$sessionGeneration）")
+                return@sessionReady
+            }
+            val keys = s.sessionKeys()
             com.lanscreen.tv.diagnostics.AppLog.event("media",
                 "onSessionReady tag=$tag feedbackPort=$feedbackPort keys=${if (keys != null) "OK" else "null"}")
             if (r != null && keys != null) {
                 r.applySession(tag, keys)
-                feedback?.setSession(tag, keys.ctrlKeyC2S)
-                feedback?.retarget(session.currentHost(), feedbackPort)
+                fb?.setSession(tag, keys.ctrlKeyC2S)
+                fb?.retarget(s.currentHost(), feedbackPort)
                 // 新会话：清关键帧请求限流窗口（否则首帧 IDR 请求会被上一会话的 1s 窗口挡掉）
-                feedback?.resetKeyframeThrottle()
+                fb?.resetKeyframeThrottle()
                 // 注入会话后立即主动请求一次 IDR（黑屏根治）：
                 // 首帧可能在 socket/密钥就绪前发出，缺片或漏收后只能等下一个 GOP；
                 // 等 KEYFRAME_REQ 立即发，100ms/200ms 无 IDR 自动回退 TCP（覆盖该竞态）。
                 requestInitialKeyframe()
-                // 绑定输入并进入控制模式（此前从未调用 bind/enterControl → 输入链路实际不存在）
-                session.controlClient()?.let { c ->
-                    handler.post {
-                        inputDispatcher = InputDispatcher(c)
-                        inputDispatcher.enterControl()
-                    }
-                }
+                // 副屏模式：不再绑定输入回传（原 inputDispatcher.bind/enterControl 已移除；
+                // TV 端按键只驱动本地 UI，无任何 INPUT_EVENT 上行）
                 handler.post {
+                    if (gen != sessionGeneration) return@post   // 重定向后不再启动新统计
                     statsStarted = true
                     lastFrameCount = decoder?.frameCount() ?: 0L
                     lastFpsSampleMs = System.currentTimeMillis()
@@ -606,7 +614,7 @@ class PlaybackActivity : AppCompatActivity() {
                 // 发初始画质
                 val cfgNow = currentConfig()
                 lastRequestedAudio = cfgNow.audio
-                session.setQuality(cfgNow)
+                s.setQuality(cfgNow)
             }
         }
     }
@@ -630,15 +638,19 @@ class PlaybackActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 复核修复：绑定失败（如临时端口占用）后停在原页时也能自动重试 ——
+        // onResume 每次回前台都会触发（onCreate 只进一次）
+        com.lanscreen.tv.receiver.CastReceiverLauncher.ensureStarted(applicationContext)
+        val s = session ?: return
         // 设置页切换音频开关后返回：重发 STREAM_CONFIG，由服务端按实际能力 ACK audio 再启停播放器
-        val st = session.state.value
+        val st = s.state.value
         if (st == SessionState.STREAMING || st == SessionState.DEGRADED) {
             val cfg = currentConfig()
             if (cfg.audio != lastRequestedAudio) {
                 lastRequestedAudio = cfg.audio
                 com.lanscreen.tv.diagnostics.AppLog.event(
                     "audio", "播放页恢复：音频开关变化 → 重发 STREAM_CONFIG audio=${cfg.audio}")
-                session.setQuality(cfg)
+                s.setQuality(cfg)
             }
         }
     }
@@ -654,7 +666,11 @@ class PlaybackActivity : AppCompatActivity() {
         feedback?.requestKeyframe(KEYFRAME_REASON_STARTUP)
     }
 
-    private fun maybePromptPin() {
+    /**
+     * PIN 输入对话框。捕获传入的会话引用（而非读 Activity 字段）：teardown 重定向后
+     * 旧 collector 触发的延迟弹窗绝不会提交 PIN 给新 session。
+     */
+    private fun maybePromptPin(session: SessionController) {
         if (pinDialogShown || session.state.value != SessionState.PAIRING) return
         if (session.pairingPolicy.value != Protocol.POLICY_PIN) return
         pinDialogShown = true
@@ -664,10 +680,12 @@ class PlaybackActivity : AppCompatActivity() {
             filters = arrayOf(android.text.InputFilter.LengthFilter(6))
         }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 24, 48, 0); addView(input) }
-        AlertDialog.Builder(this)
+        pinDialog = AlertDialog.Builder(this)
             .setTitle(getString(R.string.pairing_pin_title))
             .setView(box)
-            .setPositiveButton(getString(R.string.action_ok)) { _, _ -> session.submitPin(input.text.toString()) }
+            .setPositiveButton(getString(R.string.action_ok)) { _, _ ->
+                session.submitPin(input.text.toString())   // 局部捕获：只提交给发起弹窗的那个会话
+            }
             .setNegativeButton(getString(R.string.action_cancel)) { _, _ -> finish() }
             .setCancelable(false)
             .show()
@@ -707,7 +725,7 @@ class PlaybackActivity : AppCompatActivity() {
                 lastRxLogMs = now
                 com.lanscreen.tv.diagnostics.AppLog.event("stats",
                     "rx快照 pps=$pps fps=$fps 累计包=$packets 累计帧=$frames " +
-                        "解码器=${decoder?.isConfigured() ?: false} csd=${lastCsd != null} 状态=${session.state.value}")
+                        "解码器=${decoder?.isConfigured() ?: false} csd=${lastCsd != null} 状态=${session?.state?.value}")
             }
         }
         rxLastPackets = packets
@@ -719,7 +737,8 @@ class PlaybackActivity : AppCompatActivity() {
     private fun updateStats() {
         val r = receiver ?: return
         val d = decoder ?: return
-        if (session.state.value != SessionState.STREAMING && session.state.value != SessionState.DEGRADED) return
+        val s = session ?: return
+        if (s.state.value != SessionState.STREAMING && s.state.value != SessionState.DEGRADED) return
         val stats = r.currentStats()
         val cfg = currentConfig()
 
@@ -733,7 +752,7 @@ class PlaybackActivity : AppCompatActivity() {
         lastFrameCount = fc
         lastFpsSampleMs = now
 
-        rttMs = session.rttMs.value
+        rttMs = s.rttMs.value
         val decodeAvg = d.lastDecodeMsAvg()
         val bufferMs = (jitter.depth() * (1000.0 / cfg.fps.coerceAtLeast(1))).toInt()
 
@@ -742,7 +761,7 @@ class PlaybackActivity : AppCompatActivity() {
         statFps.text = getString(R.string.stats_fps, currentFps)
         statBitrate.text = getString(R.string.stats_bitrate, "%.1f".format(cfg.bitrateKbps / 1000.0))
 
-        session.reportStats(
+        s.reportStats(
             intervalMs = STATS_INTERVAL_MS.toInt(),
             recv = stats.recvPackets, lost = stats.lostPackets, recovered = stats.recoveredPackets,
             decodeAvg = decodeAvg, decodeMax = d.lastDecodeMsMax(),
@@ -750,15 +769,180 @@ class PlaybackActivity : AppCompatActivity() {
         )
     }
 
-    // ================= 遥控器 / 鼠标 =================
+    // ================= 投送目标切换（singleTop onNewIntent） =================
 
+    /**
+     * singleTop 复用（副屏投送必需）：播放页已在栈顶时，新一轮 tv-cast 会以
+     * onNewIntent 送达（不会走 onCreate）。此时必须换目标重连，否则 TV 已回 ok:true
+     * ACK 但画面仍停在旧 PC —— PC 端会误以为投送成功。
+     *
+     * 语义：携带了目标参数（host 非空）→ 销毁旧会话并用新参数重建（切换目标 PC）；
+     * 无参数（MainActivity 导航）→ 忽略。
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val host = intent.getStringExtra(EXTRA_DEVICE_HOST)
+        if (host.isNullOrBlank()) {
+            com.lanscreen.tv.diagnostics.AppLog.event("ui", "onNewIntent：无目标参数（导航进入），忽略")
+            return
+        }
+        val oldHost = session?.currentHost() ?: ""
+        com.lanscreen.tv.diagnostics.AppLog.event("ui",
+            "onNewIntent：切换投送目标 ${if (oldHost.isBlank()) "(未连接)" else oldHost} → $host " +
+                "port=${intent.getIntExtra(EXTRA_DEVICE_PORT, 0)} id=${intent.getStringExtra(EXTRA_DEVICE_ID)}")
+        // 销毁旧会话与媒体管线 → 用新 Intent 参数重建（等价于"断开后立即重新投送"）
+        teardownSessionForRetarget()
+        startSessionWithCurrentIntent()
+    }
+
+    /**
+     * onNewIntent 重定向用的旧会话/管线销毁（与 onDestroy 对应但不停 Activity）：
+     * 取消旧 collector、关 PIN 对话框、停回调、断会话、停音频/媒体/反馈、
+     * 释放解码器与执行器、重置 UI 状态。
+     * 全部可重入（会话可能已断开/解码器可能为 null）。
+     */
+    private fun teardownSessionForRetarget() {
+        try { pinDialog?.dismiss() } catch (_: Throwable) {}
+        pinDialog = null
+        handler.removeCallbacks(statsHandler)
+        handler.removeCallbacks(statsAutoHide)
+        handler.removeCallbacks(rxTicker)
+        // 复核修复：取消旧会话的 observeSession collector（否则每次重定向泄漏
+        // 4 个永不结束的协程，且旧 collector 闭包仍持有旧 controller/View 引用）
+        for (job in observeJobs) { try { job.cancel() } catch (_: Throwable) {} }
+        observeJobs.clear()
+        // 代际递增：旧 controller 的 IO 线程 onSessionReady 回调比对后自行退出
+        sessionGeneration++
+        // 先清引用再断开：断开过程中旧回调读到的 session 已是 null/新值且代际不符
+        val old = session
+        session = null
+        old?.unregisterNetworkCallback()
+        old?.disconnect()
+        old?.close()
+        audioPlayer?.stop()
+        audioPlayer = null
+        receiver?.stop()
+        receiver = null
+        feedback?.stop()
+        feedback = null
+        releaseDecoder()
+        decodeExecutor.shutdown()
+        // 旧执行器已 shutdown（拒绝新任务）→ 为新会话重建
+        decodeExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "lsc-playback-decode").apply { isDaemon = true }
+        }
+        // 重置会话/UI 状态（与字段初始化值一致；osdShownThisSession 保留，避免重复弹 OSD）
+        lastCsd = null
+        lastConfig = StreamConfig()
+        lastVideoCodec = Codec.AUTO
+        lastRequestedAudio = null
+        rttMs = 0
+        lastFrameCount = 0L
+        lastFpsSampleMs = 0L
+        currentFps = 0
+        statsStarted = false
+        firstFrameShown = false
+        awaitingTrust = false
+        pinDialogShown = false
+        rxLastPackets = 0L
+        rxLastFrames = 0L
+        rxLastSampleMs = 0L
+        lastRxLogMs = 0L
+        overlay.visibility = View.VISIBLE
+        btnRetry.visibility = View.GONE
+        controlIndicator.visibility = View.GONE
+        // 复核修复：隐藏统计条并取消其淡出动画、清空文案 —— 否则旧会话的统计数字会
+        // 残留在新会话的连接/配对界面上且不再刷新
+        statsBar.animate().cancel()
+        statsBar.clearAnimation()
+        statsBar.visibility = View.GONE
+        statLatency.text = ""
+        statFps.text = ""
+        statBitrate.text = ""
+        statsVisible = false
+    }
+
+    /**
+     * 用当前 Intent 的目标参数建立会话与媒体管线（onCreate 与 onNewIntent 共用主体）：
+     * StreamReceiver/FeedbackSender/SessionController 构造、observeSession、connect。
+     */
+    private fun startSessionWithCurrentIntent() {
+        // 调试日志上报端点 = 新目标 PC（日志传给这台电脑的接收服务器）
+        val deviceHost = intent.getStringExtra(EXTRA_DEVICE_HOST) ?: ""
+        com.lanscreen.tv.diagnostics.AppLog.setUploadHost(deviceHost)
+        val device = DeviceInfo(
+            id = intent.getStringExtra(EXTRA_DEVICE_ID) ?: "",
+            name = intent.getStringExtra(EXTRA_DEVICE_NAME) ?: "PC",
+            host = intent.getStringExtra(EXTRA_DEVICE_HOST) ?: "",
+            controlPort = intent.getIntExtra(EXTRA_DEVICE_PORT, Protocol.PORT_CONTROL),
+            trusted = true,
+            needConsent = intent.getBooleanExtra(EXTRA_NEED_CONSENT, false),
+        )
+        val s = SessionController(applicationContext, pinStore)
+        session = s
+        sessionGeneration++
+        intent.getStringExtra(EXTRA_DEVICE_FP)?.let { hex ->
+            try { s.setExpectedFingerprint(Crypto.fromHex(hex)) } catch (_: Exception) {}
+        }
+
+        // ★ 先启动媒体接收并取得实际端口，再连接：HELLO 通告的 media_port 必须与真实绑定一致。
+        val r = StreamReceiver(Protocol.PORT_VIDEO, Protocol.PORT_AUDIO)
+        var boundPort = r.start()
+        if (boundPort < 0) {
+            com.lanscreen.tv.diagnostics.AppLog.event("media", "媒体端口绑定失败（回退 $Protocol.PORT_VIDEO）")
+            showOverlay(getString(R.string.playback_media_bind_fail), false)
+            boundPort = Protocol.PORT_VIDEO
+        } else {
+            com.lanscreen.tv.diagnostics.AppLog.event("media", "媒体接收端口绑定 OK videoPort=$boundPort")
+        }
+        receiver = r
+        s.updateVideoPort(boundPort)
+
+        val fb = FeedbackSender("", Protocol.PORT_FEEDBACK)
+        fb.onTcpKeyframeFallback = { reason -> s.requestKeyframeTcp(reason) }
+        fb.start()
+        feedback = fb
+        r.listener = mediaListener()
+
+        // 顶部 lsc.rx 状态条：立即显示 0，之后每秒刷新
+        handler.post(rxTicker)
+
+        btnRetry.setOnClickListener {
+            // 捕获本代际会话引用：teardown 后点击旧回调不会操作新 session
+            if (awaitingTrust) {
+                awaitingTrust = false
+                btnRetry.visibility = View.GONE
+                s.confirmTrust()
+            } else {
+                s.reconnectNow()
+            }
+        }
+
+        observeSession()
+        s.registerNetworkCallback()
+        s.connect(device)
+
+        // 切换目标时 OSD 只在本 Activity 生命周期首次显示（osdShownThisSession 不重置）；
+        // 首次 onCreate 的 OSD 由 onCreate 末尾的 showOsdOnce() 触发。
+    }
+
+    // ================= 遥控器（仅本地 UI，不回传 PC） =================
+
+    /**
+     * 副屏模式按键语义（用户拍板：关闭输入回传）：
+     * - BACK：断开会话并退出播放页；
+     * - OK/ENTER：切换统计条显隐；
+     * - MENU：切换本地统计（settings.showStats）；MENU 自身不消费，让系统菜单行为保留。
+     * 任何按键都不产生 INPUT_EVENT 上行（原 InputDispatcher 链路已移除）。
+     */
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         event ?: return super.onKeyDown(keyCode, event)
         // C15：任意按键隐藏 OSD（§6.15）
         if (osdPrompt.visibility == View.VISIBLE) hideOsd()
         when (keyCode) {
             KeyEvent.KEYCODE_BACK -> {
-                session.disconnect()
+                session?.disconnect()
                 finish()
                 return true
             }
@@ -768,42 +952,40 @@ class PlaybackActivity : AppCompatActivity() {
                 return true
             }
             KeyEvent.KEYCODE_MENU -> {
-                val next = !inputDispatcher.mouseModeActive
-                inputDispatcher.setMouseMode(next)
-                controlIndicator.visibility = if (next) View.VISIBLE else View.GONE
+                // 本地统计开关（不再进入"鼠标控制模式"——该模式本质是向 PC 回传鼠标事件）
+                val next = !settings.showStats()
+                settings.setShowStats(next)
+                if (next && firstFrameShown) setStatsVisible(true) else if (!next) setStatsVisible(false)
+                com.lanscreen.tv.diagnostics.AppLog.event("ui", "MENU 切换本地统计 showStats=$next")
                 return true
             }
         }
-        return if (inputDispatcher.onKey(event, isDown = true)) true else super.onKeyDown(keyCode, event)
+        // 其余按键不消费也不回传（副屏只显示）
+        return super.onKeyDown(keyCode, event)
     }
 
-    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        event ?: return super.onKeyUp(keyCode, event)
-        return if (inputDispatcher.onKey(event, isDown = false)) true else super.onKeyUp(keyCode, event)
-    }
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean =
+        super.onKeyUp(keyCode, event)
 
-    override fun onGenericMotionEvent(event: MotionEvent?): Boolean {
-        event ?: return super.onGenericMotionEvent(event)
-        if (event.source and android.view.InputDevice.SOURCE_JOYSTICK != 0) {
-            val x = event.getAxisValue(MotionEvent.AXIS_X).coerceIn(-1f, 1f)
-            val y = event.getAxisValue(MotionEvent.AXIS_Y).coerceIn(-1f, 1f)
-            if (x != 0f || y != 0f) {
-                inputDispatcher.onGenericMotion(x, y)
-                return true
-            }
-        }
-        return super.onGenericMotionEvent(event)
-    }
+    /**
+     * 手柄/摇杆：副屏模式不回传任何运动事件（原 onGenericMotion → INPUT_EVENT 已移除）。
+     * 直接走系统默认处理。
+     */
+    override fun onGenericMotionEvent(event: MotionEvent?): Boolean =
+        super.onGenericMotionEvent(event)
 
     override fun onDestroy() {
         com.lanscreen.tv.diagnostics.AppLog.event("ui", "PlaybackActivity onDestroy")
         handler.removeCallbacks(statsHandler)
         handler.removeCallbacks(statsAutoHide)
         handler.removeCallbacks(rxTicker)
-        session.unregisterNetworkCallback()
-        session.disconnect()
-        session.close()
-        inputDispatcher.releaseControl()
+        for (job in observeJobs) { try { job.cancel() } catch (_: Throwable) {} }
+        observeJobs.clear()
+        sessionGeneration++
+        session?.unregisterNetworkCallback()
+        session?.disconnect()
+        session?.close()
+        session = null
         audioPlayer?.stop()
         audioPlayer = null
         receiver?.stop()

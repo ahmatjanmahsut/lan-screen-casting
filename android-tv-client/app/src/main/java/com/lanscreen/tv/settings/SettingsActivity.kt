@@ -67,13 +67,19 @@ class SettingsActivity : AppCompatActivity(),
         val swAuto = findViewById<Switch>(R.id.sw_auto_connect)
         val swStats = findViewById<Switch>(R.id.sw_show_stats)
 
-        swAudio.isChecked = settings.audioEnabled()
+        // 副屏模式强制音频（用户拍板）：开关固定勾选且禁用，用户不能再"关闭音频"；
+        // 布局已设 enabled=false / checked=true，这里代码层再钉一次（防御布局变体遗漏），
+        // 并挂空 listener 防外部（无障碍/TV 焦点服务）程序化改动生效。
+        swAudio.isChecked = true
+        swAudio.isEnabled = false
+        swAudio.setOnCheckedChangeListener { _, _ -> swAudio.isChecked = true }
+        swAudio.setOnClickListener {
+            // 不可用时通常收不到 click；仍挂上兜底提示，避免用户误以为开关坏了
+            Toast.makeText(this, R.string.settings_audio_locked_desc, Toast.LENGTH_SHORT).show()
+        }
         swAuto.isChecked = settings.autoConnect()
         swStats.isChecked = settings.showStats()
 
-        swAudio.setOnCheckedChangeListener { _, checked ->
-            settings.setAudioEnabled(checked)
-        }
         swAuto.setOnCheckedChangeListener { _, checked ->
             settings.setAutoConnect(checked)
         }

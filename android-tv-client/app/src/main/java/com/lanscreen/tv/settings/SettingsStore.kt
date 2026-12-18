@@ -38,7 +38,7 @@ class SettingsStore(context: Context) {
         }).apply()
     }
 
-    /** 音频默认开启（投屏即出声）；用户可在设置页关闭 */
+    /** 音频（副屏模式恒开）：设置页开关已禁用；此 API 保留供历史数据读取/诊断，不再驱动播放 */
     fun audioEnabled(): Boolean = prefs.getBoolean(K_AUDIO, true)
     fun setAudioEnabled(v: Boolean) = prefs.edit().putBoolean(K_AUDIO, v).apply()
 

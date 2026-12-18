@@ -7,8 +7,8 @@
 
 | 端 | 版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.4.0` | [`LanScreen-Setup-1.4.0.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.4.0) |
-| Android TV 客户端 | `1.1.6`（versionCode 23） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.1.6) |
+| Windows 服务端 | `1.5.0` | [`LanScreen-Setup-1.5.0.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.0) |
+| Android TV 客户端 | `1.2.0`（versionCode 24） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.2.0) |
 
 两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
 （不用跨平台共享的 `releases/latest`），更新包可覆盖安装。两端独立发布，但涉及跨端协议/解码修复时需配对升级，
@@ -30,7 +30,7 @@
 
 - 系统默认输出设备 WASAPI 环回采集 → 48 kHz 立体声 → FFmpeg 原生 Opus（20 ms/包，约 128 kbps）
 - 与视频同格式媒体包走 UDP 47823（`payloadType=3`、独立 `audioKey/audioSalt`、AES-256-GCM、无重传），每 20 ms 一包，静音时补静音保持时间线连续
-- TV 端 MediaCodec `audio/opus` 解码 + AudioTrack 流式播放；能力位 `CAP_AUDIO_OPUS` + `STREAM_CONFIG.audio` 协商，TV 设置页"音频"开关默认开启，会话中可切换
+- TV 端 MediaCodec `audio/opus` 解码 + AudioTrack 流式播放；能力位 `CAP_AUDIO_OPUS` + `STREAM_CONFIG.audio` 协商，副屏模式强制请求音频（TV 设置页音频开关锁定开启）
 
 **多屏**
 
@@ -39,6 +39,10 @@
 - 「复制 / 扩展」双显示模式：复制镜像主屏；扩展通过安装包内置的 IddCx 虚拟显示驱动（VDD）+ nefcon 创建真正的第二显示器，窗口可拖到 TV
 - 自动布局（右侧间隔 32 DIP，超 7680 换行），`layout.json` 持久化
 - 旋转 0/90/180/270 的鼠标坐标逆变换，投屏后键鼠定位不会偏
+- **「副屏」页（原「布局」页）**：UU 风格无线副屏——OS 级虚拟副屏启用/停用、分辨率（720p/1080p/1440p）与旋转、打开系统显示设置调位置；PC 主动扫描并投送：
+  - LanScreen TV App：PC 经 UDP 47825 发现并触发电视端前台接收服务，电视回连既有控制协议，副屏模式强制音频、关闭遥控器/鼠标/剪贴板输入回传（保留 NACK/关键帧/码率统计）
+  - DLNA MediaRenderer：SSDP 发现 + AVTransport 控制 + 本机 HTTP（TCP 47828–47830）MPEG-TS 实时流（H.264 + AAC）
+  - AirPlay / 多屏互动设备：局域网发现并列表展示（本期仅发现，暂不支持投送）
 
 **连接与安全**
 

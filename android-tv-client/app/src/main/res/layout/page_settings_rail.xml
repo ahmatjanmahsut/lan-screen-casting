@@ -134,7 +134,10 @@
                     <TextView style="@style/SettingRowTitle" android:text="@string/settings_audio" />
                     <Switch
                         android:id="@+id/sw_audio"
-                        style="@style/SettingSwitch" />
+                        style="@style/SettingSwitch"
+                        android:checked="true"
+                        android:enabled="false"
+                        android:contentDescription="@string/settings_audio_locked_desc" />
                 </LinearLayout>
             </LinearLayout>
 
