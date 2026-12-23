@@ -43,6 +43,8 @@ public:
     QByteArray writeVideo(const QByteArray& annexB, qint64 ptsUs, bool keyframe);
     /** 写音频 ADTS 帧。返回本次产生的 TS 字节（可能含前置 PAT/PMT） */
     QByteArray writeAudio(const QByteArray& adtsFrame, qint64 ptsUs);
+    /** PMT 是否声明音频 ES（音频未启动时必须关闭，避免渲染器等待永不来的流） */
+    void setAudioEnabled(bool enabled);
     /** 清空连续计数与 PSI 状态（新会话/重连时调用） */
     void reset();
 
@@ -62,12 +64,13 @@ private:
     /** PCR-only TS 包（PID=视频 PID，adaptation-only，不递增连续计数） */
     static void appendPcrPacket(quint64 pcrBase90, quint8 cc, QByteArray& out);
     static QByteArray buildPatSection();
-    static QByteArray buildPmtSection();
+    static QByteArray buildPmtSection(bool audioEnabled);
     static void appendCrc(QByteArray& section);
     void appendPsi(QByteArray& out);
     void maybeAppendPcr(qint64 ptsUs, QByteArray& out);
 
     QMutex m_mutex;
+    bool m_audioEnabled = true;
     quint8 m_ccPat = 0;
     quint8 m_ccPmt = 0;
     quint8 m_ccVideo = 0;

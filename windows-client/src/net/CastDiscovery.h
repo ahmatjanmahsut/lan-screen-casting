@@ -150,7 +150,7 @@ private:
     void fetchDescription(const QString& locationUrl, const QString& fallbackHost);
     void handleMdnsPacket(const QByteArray& data, const QHostAddress& from);
     void rebuildMdnsDevices();
-    bool upsertDevice(const CastDevice& device);
+    bool upsertDevice(const CastDevice& device, bool emitOnChange = true);
     void cleanupTriggerSocket();
     QNetworkAccessManager* networkManager();
 
@@ -168,7 +168,6 @@ private:
     QVector<QNetworkReply*> m_pendingReplies;
     QSet<QString> m_fetchedLocations;
     QSet<QString> m_pendingLocations;
-    QHash<QString, QString> m_locationSender;
     QString m_scanNonce;
     bool m_mdnsBoundStandard = false;
     quint16 m_mdnsQueryId = 0;

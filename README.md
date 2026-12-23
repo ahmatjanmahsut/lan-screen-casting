@@ -7,8 +7,8 @@
 
 | 端 | 版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.5.0` | [`LanScreen-Setup-1.5.0.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.0) |
-| Android TV 客户端 | `1.2.0`（versionCode 24） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.2.0) |
+| Windows 服务端 | `1.5.1` | [`LanScreen-Setup-1.5.1.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.1) |
+| Android TV 客户端 | `1.2.1`（versionCode 25） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.2.1) |
 
 两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
 （不用跨平台共享的 `releases/latest`），更新包可覆盖安装。两端独立发布，但涉及跨端协议/解码修复时需配对升级，

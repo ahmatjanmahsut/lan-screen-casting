@@ -5,6 +5,7 @@
 #include "encode/AnnexB.h"
 #include "encode/EncoderManager.h"
 #include "encode/EncoderWorker.h"
+#include "security/Crypto.h"
 
 #include <QDebug>
 #include <QLoggingCategory>
@@ -16,6 +17,15 @@
 Q_LOGGING_CATEGORY(lcDlnaSession, "lsc.dlna.session")
 
 namespace lsc {
+namespace {
+
+qint64 steadyNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+}  // namespace
 
 DlnaCastSession::DlnaCastSession(CaptureEngine* capture, EncoderManager* encoderManager,
                                  QObject* parent)
@@ -43,10 +53,37 @@ QString DlnaCastSession::captureKey() const {
 }
 
 qint64 DlnaCastSession::elapsedPtsUs() const {
-    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - m_ptsEpoch)
-                        .count();
-    return us > 0 ? qint64(us) : 0;
+    const qint64 base = m_ptsEpochUs.load();
+    if (base <= 0) return 0;
+    const qint64 us = steadyNowUs() - base;
+    return us > 0 ? us : 0;
+}
+
+qint64 DlnaCastSession::videoPtsFor(qint64 srcPtsUs) {
+    // 采集侧 ptsUs 是单调微秒但纪元随采集源重启而变：首帧/回退时重锚到会话时钟，
+    // 其余按增量推进（与编码耗时无关，避免静止/批量输出时 PTS 被压成同一时刻）。
+    qint64 sessionPts = 0;
+    if (srcPtsUs > 0) {
+        if (m_videoPtsHasAnchor && srcPtsUs >= m_videoPtsLastSrc) {
+            sessionPts = m_videoPtsLastSession + (srcPtsUs - m_videoPtsLastSrc);
+        } else {
+            sessionPts = elapsedPtsUs();
+        }
+        m_videoPtsLastSrc = srcPtsUs;
+        m_videoPtsHasAnchor = true;
+    } else {
+        sessionPts = elapsedPtsUs();  // 编码器未提供采集时间戳：退回墙钟
+        m_videoPtsHasAnchor = false;
+    }
+    m_videoPtsLastSession = sessionPts;
+    return sessionPts;
+}
+
+qint64 DlnaCastSession::audioPtsFor(qint64 srcPtsUs) {
+    // srcPtsUs 是音频编码器的内容时间轴（已含 priming 补偿，首帧可为负，每帧 +21333µs）。
+    // 会话 PTS = 音频启动时刻 + 内容时间：同批次多帧保持真实间距，不再被墙钟压成同一时刻。
+    const qint64 pts = m_audioEpochUs.load() + srcPtsUs;
+    return pts > 0 ? pts : 0;
 }
 
 quint16 DlnaCastSession::httpPort() const { return m_http ? m_http->port() : 0; }
@@ -117,13 +154,22 @@ bool DlnaCastSession::start(const StartParams& params, QString* error) {
     m_captureInUseElsewhere = params.captureInUseElsewhere;
     m_captureStarted = false;
     m_controlStarted = false;
-    m_audioStarted = false;
+    m_audioStarted.store(false);
     m_stopping.store(false);
-    m_lastConfig.clear();
-    m_ptsEpoch = std::chrono::steady_clock::now();
+    m_encoderOpenFailed.store(false);
+    {
+        QMutexLocker lock(&m_statusMutex);
+        m_encoderError.clear();
+    }
+    m_videoPtsHasAnchor = false;
+    m_videoPtsLastSrc = 0;
+    m_videoPtsLastSession = 0;
+    m_audioEpochUs.store(0);
+    m_ptsEpochUs.store(steadyNowUs());
     {
         QMutexLocker lock(&m_muxMutex);
         m_muxer.reset();
+        m_lastConfig.clear();
     }
     setStatus(QStringLiteral("正在启动 DLNA 投送…"));
 
@@ -136,6 +182,15 @@ bool DlnaCastSession::start(const StartParams& params, QString* error) {
         return false;
     };
     auto abortIfCancelled = [&]() -> bool {
+        if (m_encoderOpenFailed.load()) {
+            QString msg;
+            {
+                QMutexLocker lock(&m_statusMutex);
+                msg = m_encoderError;
+            }
+            abortStart(msg.isEmpty() ? QStringLiteral("DLNA 编码器打开失败") : msg);
+            return true;
+        }
         if (!cancelled()) return false;
         abortStart(QStringLiteral("DLNA 投送已取消"));
         return true;
@@ -165,7 +220,7 @@ bool DlnaCastSession::start(const StartParams& params, QString* error) {
     encCfg.gopMs = gopMs;
     encCfg.rc = params.config.rc;
     encCfg.quality = params.config.quality;
-    encCfg.keyframeIntervalMs = 1000;
+    encCfg.keyframeIntervalMs = gopMs;  // 时间驱动 IDR 与 gopMs 一致（原硬编码 1s 覆盖了 2s 配置）
     m_encoder = new EncoderWorker(encCfg, EncoderBackend::Auto, m_encoderManager, this);
     connect(m_encoder, &EncoderWorker::encoded, this,
             [this](const EncodedPacket& packet) { onEncoded(packet); }, Qt::DirectConnection);
@@ -177,35 +232,62 @@ bool DlnaCastSession::start(const StartParams& params, QString* error) {
             Qt::QueuedConnection);
     connect(m_encoder, &EncoderWorker::openFailed, this,
             [this](quint16 code, const QString& text) {
-                emit logMessage(QStringLiteral("DLNA 编码器打开失败 0x%1：%2")
-                                    .arg(code, 4, 16, QLatin1Char('0'))
-                                    .arg(text));
+                const QString msg = QStringLiteral("DLNA 编码器打开失败 0x%1：%2")
+                                        .arg(code, 4, 16, QLatin1Char('0'))
+                                        .arg(text);
+                {
+                    QMutexLocker lock(&m_statusMutex);
+                    m_encoderError = msg;
+                }
+                m_encoderOpenFailed.store(true);
+                emit logMessage(msg);
+                if (m_starting.load()) {
+                    // start() 还在进行（可能在 AVTransport 嵌套事件循环里）：标记失败并
+                    // 中止在途请求，由 start() 返回路径统一收尾并回传错误。
+                    m_cancelRequested.store(true);
+                    QMetaObject::invokeMethod(
+                        this, [this]() { if (m_control) m_control->cancelPending(); },
+                        Qt::QueuedConnection);
+                } else {
+                    // 运行期编码器失败：通知编排器结束会话，避免「状态投送中但永久黑屏」。
+                    emit failed(msg);
+                    if (m_active.load()) stop();
+                }
             },
             Qt::QueuedConnection);
     m_encoder->start();
     if (abortIfCancelled()) return false;
-    // 编码器就绪后才对采集线程开放路由（避免 m_encoder 指针与 onCapturedFrame 竞争）；
-    // 之后的 AVTransport SetURI/Play 期间采集帧即可进入编码器/HTTP 流。
-    m_active.store(true);
 
     m_audio = std::make_unique<audio::DlnaAudioStream>();
     m_audio->setOutput(
         [this](const QByteArray& adts, qint64 ptsUs) { onAudioFrame(adts, ptsUs); });
     QString audioErr;
-    if (audio::DlnaAudioStream::isSupported() && m_audio->start(&audioErr)) {
-        m_audioStarted = true;
+    if (!params.config.audio) {
+        emit logMessage(QStringLiteral("DLNA 音频已关闭（config.audio=false），仅推送视频"));
+    } else if (audio::DlnaAudioStream::isSupported() && m_audio->start(&audioErr)) {
+        m_audioEpochUs.store(elapsedPtsUs());
+        m_audioStarted.store(true);
         emit logMessage(QStringLiteral("DLNA 系统音频已启动（AAC/ADTS）"));
     } else {
         if (audioErr.isEmpty()) audioErr = QStringLiteral("AAC 编码器不可用");
         emit logMessage(QStringLiteral("DLNA 音频不可用，仅推送视频：%1").arg(audioErr));
     }
+    // PMT 按实际音频状态声明音频 ES（音频不可用时渲染器不会等一条永不来的流）
+    m_muxer.setAudioEnabled(m_audioStarted.load());
     if (abortIfCancelled()) return false;
+
+    // 编码器/音频就绪后才对采集线程开放路由（避免 m_encoder 指针与 onCapturedFrame 竞争）；
+    // 之后的 AVTransport SetURI/Play 期间采集帧即可进入编码器/HTTP 流。
+    m_active.store(true);
 
     if (!m_http) {
         return abortStart(QStringLiteral("DLNA HTTP 服务不可用"));
     }
     m_control = std::make_unique<DlnaControl>();
-    const QString uri = DlnaControl::liveUri(params.pcHost, m_http->port());
+    // 每会话随机 access token：/live.ts 仅认带正确 token 的拉流请求
+    const QString liveToken = QString::fromLatin1(crypto::randomBytes(16).toHex());
+    m_http->setAccessToken(liveToken);
+    const QString uri = DlnaControl::liveUri(params.pcHost, m_http->port(), liveToken);
     const QString title =
         params.title.trimmed().isEmpty() ? QStringLiteral("LanScreen") : params.title;
     const QByteArray didl =
@@ -221,6 +303,8 @@ bool DlnaCastSession::start(const StartParams& params, QString* error) {
         return abortStart(QStringLiteral("DLNA SetAVTransportURI 失败：%1")
                               .arg(ctlErr.isEmpty() ? QStringLiteral("请求失败") : ctlErr));
     }
+    // SetURI 成功后渲染器已持有 CurrentURI：即使 Play 失败也要在收尾时发 Stop。
+    m_controlStarted = true;
     const bool playOk = m_control && m_control->play(m_controlUrl, m_serviceType,
                                                       QStringLiteral("1"), &ctlErr);
     if (abortIfCancelled()) return false;
@@ -228,7 +312,6 @@ bool DlnaCastSession::start(const StartParams& params, QString* error) {
         return abortStart(QStringLiteral("DLNA Play 失败：%1")
                               .arg(ctlErr.isEmpty() ? QStringLiteral("请求失败") : ctlErr));
     }
-    m_controlStarted = true;
 
     QString deviceName = params.device.friendlyName;
     if (deviceName.isEmpty()) deviceName = params.device.modelName;
@@ -240,7 +323,7 @@ bool DlnaCastSession::start(const StartParams& params, QString* error) {
             .arg(outH)
             .arg(fps)
             .arg(bitrateKbps)
-            .arg(m_audioStarted ? QStringLiteral("开") : QStringLiteral("关"));
+            .arg(m_audioStarted.load() ? QStringLiteral("开") : QStringLiteral("关"));
     setStatus(statusText);
     emit logMessage(statusText);
     if (abortIfCancelled()) return false;
@@ -254,15 +337,11 @@ void DlnaCastSession::stop() {
         // 中止在途请求，由 start() 返回路径调用 stopInternal() 统一清理。
         m_cancelRequested.store(true);
         m_active.store(false);
-        if (m_control) {
-            if (QThread::currentThread() == thread()) {
-                m_control->cancelPending();
-            } else {
-                QMetaObject::invokeMethod(
-                    this, [this]() { if (m_control) m_control->cancelPending(); },
-                    Qt::QueuedConnection);
-            }
-        }
+        // 不在此线程直接解引用 m_control（stopInternal 可能重置它）：统一排队到
+        // 对象线程执行，嵌套事件循环期间会立即被处理。
+        QMetaObject::invokeMethod(
+            this, [this]() { if (m_control) m_control->cancelPending(); },
+            Qt::QueuedConnection);
         setStatus(QStringLiteral("DLNA 投送已取消"));
         return;
     }
@@ -295,16 +374,21 @@ void DlnaCastSession::stopInternal() {
         m_audio->stop();
         m_audio.reset();
     }
-    m_audioStarted = false;
+    m_audioStarted.store(false);
 
-    // 3) 停编码器（先 disconnect 再 join；持 m_frameMutex 防止采集线程并发 enqueue）
+    // 3) 停编码器（先取出指针再在锁外 join：持 m_frameMutex 等 wait(3000) 会与采集
+    //    线程的 m_groupsMutex→m_frameMutex 形成锁序反转，阻塞 UI 与其它编排路径）
     {
-        QMutexLocker lock(&m_frameMutex);
-        if (m_encoder) {
-            disconnect(m_encoder, nullptr, this, nullptr);
-            m_encoder->stopWorker();
-            m_encoder->deleteLater();
-            m_encoder = nullptr;
+        EncoderWorker* encoder = nullptr;
+        {
+            QMutexLocker lock(&m_frameMutex);
+            encoder = m_encoder;
+            m_encoder = nullptr;  // onCapturedFrame 见 nullptr 立即返回，不再入队
+        }
+        if (encoder) {
+            disconnect(encoder, nullptr, this, nullptr);
+            encoder->stopWorker();
+            encoder->deleteLater();
         }
     }
 
@@ -325,8 +409,10 @@ void DlnaCastSession::stopInternal() {
     {
         QMutexLocker lock(&m_muxMutex);
         m_muxer.reset();
+        m_lastConfig.clear();
     }
-    m_lastConfig.clear();
+    m_videoPtsHasAnchor = false;
+    m_audioEpochUs.store(0);
     m_captureInUseElsewhere = nullptr;
     setStatus(QStringLiteral("DLNA 投送已停止"));
     m_cancelRequested.store(false);
@@ -372,18 +458,17 @@ void DlnaCastSession::onEncoded(const EncodedPacket& packet) {
             au = combined;
         }
     }
-    // 视频/音频 PTS 与 PCR 统一用会话公共 steady_clock 纪元（微秒），
-    // 避免 MF/FFmpeg 视频帧计数时钟与 AAC 样本计数时钟纪元无关。
-    const QByteArray ts = m_muxer.writeVideo(au, elapsedPtsUs(), packet.keyframe);
+    // 视频用采集帧时间戳（编码器随帧携带的 ptsUs）映射到会话纪元；缺失时退回墙钟。
+    const QByteArray ts = m_muxer.writeVideo(au, videoPtsFor(packet.ptsUs), packet.keyframe);
     if (!ts.isEmpty()) m_http->publish(ts);
 }
 
 void DlnaCastSession::onAudioFrame(const QByteArray& adtsFrame, qint64 ptsUs) {
-    Q_UNUSED(ptsUs)
     if (!m_active.load() || adtsFrame.isEmpty()) return;
     QMutexLocker lock(&m_muxMutex);
     if (!m_active.load() || !m_http) return;
-    const QByteArray ts = m_muxer.writeAudio(adtsFrame, elapsedPtsUs());
+    // 音频用编码器样本计数 PTS 映射到会话纪元：同一泵 tick 吐出的多帧保持 21333µs 间距。
+    const QByteArray ts = m_muxer.writeAudio(adtsFrame, audioPtsFor(ptsUs));
     if (!ts.isEmpty()) m_http->publish(ts);
 }
 

@@ -32,7 +32,9 @@ public:
     ~DlnaControl() override;
 
     static QString defaultServiceType();
-    static QString liveUri(const QString& host, quint16 port);
+    /** 实时流 URI；token 非空时附 ?token=...（HttpLiveServer 按会话 token 鉴权） */
+    static QString liveUri(const QString& host, quint16 port,
+                           const QString& token = QString());
 
     // ---- 静态可测：DIDL / SOAP 构造 ----
     static QByteArray buildDidlMetadata(

@@ -72,8 +72,11 @@ class JitterBuffer {
         return null
     }
 
+    @Synchronized
     fun depth(): Int = targetDepth
 
+    @Synchronized
     fun size(): Int = queue.size
+    @Synchronized
     fun clear() = queue.clear()
 }

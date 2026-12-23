@@ -4,7 +4,7 @@
 
 !define APPNAME "LanScreen Windows Client"
 !define COMPANYNAME "LanScreen"
-!define APPVERSION "1.5.0"
+!define APPVERSION "1.5.1"
 !define APPGUID "{{8F2A9E4D-6C31-4B7A-9D58-1A2B3C4D5E6F}}"
 !define EXENAME "lanscreen.exe"
 
@@ -64,6 +64,28 @@ Section "CoreFiles" SEC_CORE
   WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPGUID}" \
                   "Publisher" "${COMPANYNAME}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
+
+  ; Windows Defender 防火墙入站规则（ports.md §4）：TCP 47821-47830（控制面回退/DLNA HTTP）、
+  ; UDP 47820-47827（发现/视频/音频/反馈/副屏接收 47825）、UDP 5353（mDNS 组播）。先删后加保证幂等。
+  DetailPrint "配置 Windows 防火墙入站规则..."
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LanScreen TCP 47821-47830"'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LanScreen TCP 47821-47830" dir=in action=allow protocol=TCP localport=47821-47830 program="$INSTDIR\${EXENAME}" profile=any enable=yes'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "警告：添加 TCP 防火墙规则失败（退出码 $0）"
+  ${EndIf}
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LanScreen UDP 47820-47827"'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LanScreen UDP 47820-47827" dir=in action=allow protocol=UDP localport=47820-47827 program="$INSTDIR\${EXENAME}" profile=any enable=yes'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "警告：添加 UDP 防火墙规则失败（退出码 $0）"
+  ${EndIf}
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LanScreen mDNS UDP 5353"'
+  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="LanScreen mDNS UDP 5353" dir=in action=allow protocol=UDP localport=5353 program="$INSTDIR\${EXENAME}" profile=any enable=yes'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "警告：添加 mDNS 防火墙规则失败（退出码 $0）"
+  ${EndIf}
 SectionEnd
 
 Section "DesktopShortcut" SEC_DESKTOP
@@ -242,6 +264,10 @@ Section "Uninstall"
   ${EndIf}
 
   DeleteRegValue HKLM "SOFTWARE\LanScreen" "VddDeviceCreated"
+  ; 删除安装时创建的防火墙规则
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LanScreen TCP 47821-47830"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LanScreen UDP 47820-47827"'
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="LanScreen mDNS UDP 5353"'
   DeleteRegKey HKLM "SOFTWARE\MikeTheTech\VirtualDisplayDriver"
   ; 这是本安装包创建的 VDD 设置目录（与上游默认路径一致），只含 option.txt。
   RMDir /r "C:\VirtualDisplayDriver"

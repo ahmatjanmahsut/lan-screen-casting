@@ -17,6 +17,7 @@
 
 class QTcpServer;
 class QTcpSocket;
+class QTimer;
 
 namespace lsc {
 
@@ -29,6 +30,8 @@ public:
     static constexpr int kMaxQueueBytes = 3 * 1024 * 1024;     // 每客户端发送队列上限 3 MiB
     static constexpr int kMaxRequestHeaderBytes = 8 * 1024;    // 请求头读取上限
     static constexpr int kMaxSocketBufferBytes = 1024 * 1024;  // Qt 写缓冲阈值
+    static constexpr int kMaxClients = 16;                     // 并发连接上限
+    static constexpr int kHeaderTimeoutMs = 5000;              // 请求头读取超时
 
     explicit HttpLiveServer(QObject* parent = nullptr);
     ~HttpLiveServer() override;
@@ -38,6 +41,8 @@ public:
     void stop();
     bool isListening() const;
     quint16 port() const { return m_port; }
+    /** 每会话访问令牌：非空时仅接受 /live.ts?token=<token>（对象线程调用，start 前设置） */
+    void setAccessToken(const QString& token);
     /** 线程安全：把 TS 字节追加到所有正在推送的客户端队列 */
     void publish(const QByteArray& tsBytes);
     int clientCount() const;
@@ -50,12 +55,12 @@ signals:
 private:
     struct Client {
         QTcpSocket* socket = nullptr;
+        QTimer* headerTimer = nullptr;
         QByteArray request;
         QByteArray queue;       // 受 m_mutex 保护
         bool headerDone = false;
         bool streaming = false; // 受 m_mutex 保护
         bool headOnly = false;
-        bool closeAfterWrite = false;
     };
 
     void onNewConnection();
@@ -67,6 +72,7 @@ private:
     void scheduleFlush();
 
     QTcpServer* m_server = nullptr;
+    QString m_accessToken;
     mutable QMutex m_mutex;
     QVector<Client*> m_clients;            // 受 m_mutex 保护
     QHash<QTcpSocket*, Client*> m_bySocket;  // 仅对象线程访问

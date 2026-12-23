@@ -9,6 +9,7 @@
 #if LSC_WITH_FFMPEG
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/defs.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
@@ -40,7 +41,7 @@ int AacAudioEncoder::sampleRateIndexFor(int sampleRate) {
 }
 
 qint64 AacAudioEncoder::samplesToUs(qint64 samples, int sampleRate) {
-    if (samples <= 0 || sampleRate <= 0) return 0;
+    if (sampleRate <= 0) return 0;
     return samples * 1000000LL / sampleRate;
 }
 
@@ -115,6 +116,15 @@ bool AacAudioEncoder::open(int bitrateKbps, int sampleRate, int channels) {
         m_error = QStringLiteral("AAC 编码器输出格式异常 fmt=%1 frame=%2")
                       .arg(int(ctx->sample_fmt))
                       .arg(ctx->frame_size);
+        avcodec_free_context(&ctx);
+        return false;
+    }
+    if (ctx->sample_rate != sampleRate || ctx->ch_layout.nb_channels != channels ||
+        (ctx->profile != AV_PROFILE_UNKNOWN && ctx->profile != AV_PROFILE_AAC_LOW)) {
+        m_error = QStringLiteral("AAC 编码器协商参数不符 sr=%1 ch=%2 profile=%3")
+                      .arg(ctx->sample_rate)
+                      .arg(ctx->ch_layout.nb_channels)
+                      .arg(ctx->profile);
         avcodec_free_context(&ctx);
         return false;
     }
@@ -237,14 +247,18 @@ bool AacAudioEncoder::encode(const float* interleavedStereo, int frames,
                     QStringLiteral("avcodec_receive_packet 失败: %1").arg(QString::fromUtf8(buf));
                 return false;
             }
+            // FFmpeg 会把输出包 pts 调成含 priming 的内容时间轴（首包 = -initial_padding），
+            // 直接采用即可补偿编码器延迟；counter 无论是否成功拼头都推进，避免错位。
+            const qint64 baseSamples =
+                (m_packet->pts != AV_NOPTS_VALUE) ? qint64(m_packet->pts) : m_outputSamples;
+            const qint64 pts = samplesToUs(baseSamples, m_sampleRate);
+            m_outputSamples = baseSamples + m_frameSize;
+            m_lastPtsUs = pts;
             const QByteArray header = buildAdtsHeader(m_packet->size, m_sampleRateIndex, m_channels);
             if (!header.isEmpty()) {
                 QByteArray adts = header;
                 adts.append(reinterpret_cast<const char*>(m_packet->data), m_packet->size);
                 adtsFrames->append(adts);
-                const qint64 pts = samplesToUs(m_outputSamples, m_sampleRate);
-                m_outputSamples += m_frameSize;
-                m_lastPtsUs = pts;
                 if (ptsUsOut) ptsUsOut->append(pts);
             }
             av_packet_unref(m_packet);

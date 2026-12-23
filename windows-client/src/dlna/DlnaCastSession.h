@@ -62,6 +62,8 @@ public:
 
 signals:
     void logMessage(const QString& text);
+    /** 运行期不可恢复失败（编码器打开失败等）：由 SessionOrchestrator 负责收尾并通知 UI */
+    void failed(const QString& reason);
 
 private:
     void stopInternal();
@@ -70,6 +72,9 @@ private:
     void setStatus(const QString& text);
     /** 会话公共时钟（微秒）：视频/音频 PTS 与 PCR 共用同一纪元 */
     qint64 elapsedPtsUs() const;
+    /** 把编码器/采集侧时间戳映射到会话纪元（锚点 + 增量，避免同批帧 PTS 塌缩） */
+    qint64 videoPtsFor(qint64 srcPtsUs);
+    qint64 audioPtsFor(qint64 srcPtsUs);
 
     CaptureEngine* m_capture = nullptr;
     EncoderManager* m_encoderManager = nullptr;
@@ -88,15 +93,23 @@ private:
     std::atomic<bool> m_stopping{false};
     std::atomic<bool> m_starting{false};
     std::atomic<bool> m_cancelRequested{false};
+    std::atomic<bool> m_encoderOpenFailed{false};
+    std::atomic<qint64> m_ptsEpochUs{0};
+    std::atomic<bool> m_audioStarted{false};
     bool m_captureStarted = false;
     bool m_controlStarted = false;
-    bool m_audioStarted = false;
     QString m_captureKey;
     QString m_controlUrl;
     QString m_serviceType;
     QString m_status;
+    QString m_encoderError;   // 受 m_statusMutex 保护
     QByteArray m_lastConfig;
-    std::chrono::steady_clock::time_point m_ptsEpoch{};
+    // 视频 PTS 锚点（onEncoded 仅编码线程访问）
+    bool m_videoPtsHasAnchor = false;
+    qint64 m_videoPtsLastSrc = 0;
+    qint64 m_videoPtsLastSession = 0;
+    // 音频内容时间轴起点对应的会话时刻（微秒，启动音频时记录）
+    std::atomic<qint64> m_audioEpochUs{0};
     std::function<bool(const QString&)> m_captureInUseElsewhere;
 };
 

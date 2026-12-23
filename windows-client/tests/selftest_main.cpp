@@ -4156,8 +4156,7 @@ void testMpegTsMuxer() {
           QStringLiteral("定期（≥400ms）插入 PAT/PMT + PCR，PTS=45000"));
 
     // 关键帧：即使间隔很短也重插 PSI；10ms 内不重插 PCR
-    const QByteArray out4 = mux.writeVideo(smallAu, 510000, true);
-    const QVector<TsPkt> p4 = parsePackets(out4);
+    const QByteArray out4 = mux.writeVideo(smallAu, 510000, true);    const QVector<TsPkt> p4 = parsePackets(out4);
     check(p4.size() == 3 && p4.at(0).pid == MpegTsMuxer::kPatPid &&
               p4.at(1).pid == MpegTsMuxer::kPmtPid &&
               p4.at(2).pid == MpegTsMuxer::kVideoPid &&
@@ -4203,6 +4202,28 @@ void testMpegTsMuxer() {
     check(mux.writeVideo(QByteArray(), 0, false).isEmpty() &&
               mux.writeAudio(QByteArray(), 0).isEmpty(),
           QStringLiteral("空输入安全返回空"));
+
+    // 音频未启动：PMT 不声明音频 ES，writeAudio 被忽略
+    {
+        MpegTsMuxer noAudio;
+        noAudio.setAudioEnabled(false);
+        const QByteArray out = noAudio.writeVideo(smallAu, 0, true);
+        const QVector<TsPkt> p = parsePackets(out);
+        bool hasAudioPid = false;
+        for (const TsPkt& t : p) {
+            if (t.pid == MpegTsMuxer::kAudioPid) hasAudioPid = true;
+        }
+        // PMT section_length：带音频 23B（0x17），无音频 18B（0x12）
+        const int pmtPayload = p.size() >= 2 ? p.at(1).payloadOffset : -1;
+        const bool pmtLenOk =
+            pmtPayload >= 0 && out.size() > 188 + pmtPayload + 3 &&
+            quint8(out.at(188 + pmtPayload + 2)) == 0xB0 &&
+            quint8(out.at(188 + pmtPayload + 3)) == 0x12;
+        check(p.size() >= 3 && p.at(1).pid == MpegTsMuxer::kPmtPid && !hasAudioPid && pmtLenOk,
+              QStringLiteral("无音频 mux：PMT 不声明音频 ES 且不产生音频包"));
+        check(noAudio.writeAudio(adts, 1000).isEmpty(),
+              QStringLiteral("无音频 mux：writeAudio 被忽略"));
+    }
 }
 
 void testAacAdtsHeaderAndEncoder() {
@@ -4272,9 +4293,13 @@ void testAacAdtsHeaderAndEncoder() {
                 }
             }
             check(headersOk, QStringLiteral("每个 ADTS 帧头字段与长度一致（LC/48k/立体声）"));
-            check(pts.size() == frames.size() && !pts.isEmpty() && pts.first() == 0 &&
-                      pts.last() > pts.first(),
-                  QStringLiteral("累计 PTS 单调递增且首帧为 0"));
+            bool ptsMonotonic = pts.size() == frames.size() && !pts.isEmpty();
+            for (int i = 1; ptsMonotonic && i < pts.size(); ++i) {
+                if (pts.at(i) - pts.at(i - 1) != 21333) ptsMonotonic = false;
+            }
+            check(ptsMonotonic && pts.first() <= 0 && pts.last() > pts.first(),
+                  QStringLiteral("累计 PTS 单调递增（首帧含 priming 偏移 ≤0，相邻间隔 21333us）"),
+                  pts.isEmpty() ? QString() : QString::number(pts.first()));
             if (pts.size() >= 2) {
                 check(pts.at(1) - pts.at(0) == 21333,
                       QStringLiteral("相邻输出帧 PTS 间隔 = 1024/48000 ≈ 21333us"),
@@ -4305,6 +4330,14 @@ void testDlnaControlBuilders() {
     const QString uri = QStringLiteral("http://192.168.1.20:47828/live.ts");
     check(DlnaControl::liveUri(QStringLiteral("192.168.1.20"), 47828) == uri,
           QStringLiteral("live.ts URI 拼接"));
+    check(DlnaControl::liveUri(QStringLiteral("192.168.1.20"), 47828,
+                               QStringLiteral("abcd1234")) ==
+              uri + QStringLiteral("?token=abcd1234"),
+          QStringLiteral("live.ts URI 附带会话 token"));
+    check(DlnaControl::soapActionHeader(QStringLiteral("urn:x\r\nInjected: 1"),
+                                        QStringLiteral("Play")) ==
+              QStringLiteral("\"urn:xInjected: 1#Play\""),
+          QStringLiteral("SOAPACTION 头剥离 CR/LF（防头注入）"));
     const QByteArray didl = DlnaControl::buildDidlMetadata(
         QStringLiteral("A & B <TV>"), QStringLiteral("http-get:*:video/mp2t:*"), uri);
     check(didl.contains("<DIDL-Lite") && didl.contains("object.item.videoItem") &&
@@ -4543,6 +4576,45 @@ void testHttpLiveServerLoopback() {
     }
     server.stop();
     check(!server.isListening(), QStringLiteral("stop() 后停止监听"));
+
+    // 会话 token：无/错 token 返回 403，正确 token 返回 200
+    {
+        HttpLiveServer secured;
+        secured.setAccessToken(QStringLiteral("deadbeef00112233445566778899aabb"));
+        QString e2;
+        const bool okStart = secured.start(HttpLiveServer::kDefaultPort, &e2);
+        check(okStart, QStringLiteral("带 token 的 HTTP 服务启动"), e2);
+        if (okStart) {
+            auto request = [&](const QByteArray& target) {
+                QTcpSocket c;
+                c.connectToHost(QHostAddress::LocalHost, secured.port());
+                waitUntilCondition(
+                    [&]() { return c.state() == QAbstractSocket::ConnectedState; }, 1500);
+                QByteArray r;
+                c.write("GET " + target + " HTTP/1.1\r\nHost: x\r\n\r\n");
+                waitUntilCondition(
+                    [&]() {
+                        r.append(c.readAll());
+                        return r.contains("\r\n\r\n");
+                    },
+                    1500);
+                c.abort();
+                return r;
+            };
+            const QByteArray noToken = request("/live.ts");
+            check(noToken.startsWith("HTTP/1.1 403"),
+                  QStringLiteral("无 token 拉流返回 403"), QString::fromUtf8(noToken.left(40)));
+            const QByteArray badToken = request("/live.ts?token=wrong");
+            check(badToken.startsWith("HTTP/1.1 403"),
+                  QStringLiteral("错误 token 拉流返回 403"),
+                  QString::fromUtf8(badToken.left(40)));
+            const QByteArray good =
+                request("/live.ts?token=deadbeef00112233445566778899aabb");
+            check(good.startsWith("HTTP/1.1 200 OK"),
+                  QStringLiteral("正确 token 拉流返回 200"), QString::fromUtf8(good.left(40)));
+            secured.stop();
+        }
+    }
 }
 
 void testSecondaryDisplayApiGuards() {

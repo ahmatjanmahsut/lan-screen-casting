@@ -28,7 +28,15 @@ qint64 steadyNowMs() {
 int configuredBitrateKbps() {
     bool ok = false;
     const int v = qEnvironmentVariableIntValue("LSC_AUDIO_KBPS", &ok);
-    if (ok && v >= 128 && v <= 192) return v;
+    // 与 Opus 路径（AudioEngine）一致：接受 24–256 区间；AAC 编码器内部再钳制到 128–192。
+    if (ok && v >= 24 && v <= 256) {
+        const int clamped = std::clamp(v, 128, 192);
+        if (clamped != v) {
+            qCWarning(lcDlnaAudio) << "LSC_AUDIO_KBPS" << v << "超出 AAC 支持范围，已钳制到"
+                                   << clamped;
+        }
+        return clamped;
+    }
     return 160;
 }
 
@@ -216,6 +224,9 @@ void DlnaAudioStream::pumpLoop() {
             }
             qCWarning(lcDlnaAudio).noquote() << "DLNA 音频编码失败，停止音频：" << err;
             m_running.store(false);
+            m_captureActive.store(false);
+            // 同步回收 WASAPI 采集线程与 COM 套间（否则采集线程会一直存活到会话结束）
+            if (m_capture) m_capture->stop();
             break;
         }
 

@@ -22,8 +22,53 @@ QByteArray liveResponseHeader() {
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: video/mp2t\r\n"
         "Cache-Control: no-cache\r\n"
+        "Accept-Ranges: none\r\n"
         "Connection: close\r\n"
         "\r\n");
+}
+
+QByteArray forbiddenResponse() {
+    return QByteArrayLiteral(
+        "HTTP/1.1 403 Forbidden\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n"
+        "\r\n");
+}
+
+QByteArray requestTimeoutResponse() {
+    return QByteArrayLiteral(
+        "HTTP/1.1 408 Request Timeout\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n"
+        "\r\n");
+}
+
+QByteArray serviceUnavailableResponse() {
+    return QByteArrayLiteral(
+        "HTTP/1.1 503 Service Unavailable\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n"
+        "\r\n");
+}
+
+bool queryTokenMatches(const QByteArray& rawTarget, const QString& expected) {
+    if (expected.isEmpty()) return true;
+    const int qpos = rawTarget.indexOf('?');
+    if (qpos < 0) return false;
+    const QByteArray query = rawTarget.mid(qpos + 1);
+    const QList<QByteArray> pairs = query.split('&');
+    for (const QByteArray& kv : pairs) {
+        const int eq = kv.indexOf('=');
+        if (eq <= 0) continue;
+        if (kv.left(eq) != "token") continue;
+        const QString got = QString::fromUtf8(QByteArray::fromPercentEncoding(kv.mid(eq + 1)));
+        // 定长 token 比较（同会话内 token 为 32 位 hex）
+        if (got.size() != expected.size()) return false;
+        unsigned char diff = 0;
+        for (int i = 0; i < got.size(); ++i) diff |= (got.at(i) != expected.at(i)) ? 1 : 0;
+        return diff == 0;
+    }
+    return false;
 }
 
 QByteArray notFoundResponse() {
@@ -104,6 +149,11 @@ void HttpLiveServer::stop() {
     m_bySocket.clear();
     for (Client* c : clients) {
         if (!c) continue;
+        if (c->headerTimer) {
+            c->headerTimer->stop();
+            c->headerTimer->deleteLater();
+            c->headerTimer = nullptr;
+        }
         if (c->socket) {
             c->socket->disconnect(this);
             c->socket->abort();
@@ -113,6 +163,8 @@ void HttpLiveServer::stop() {
     }
     m_flushScheduled.store(false);
 }
+
+void HttpLiveServer::setAccessToken(const QString& token) { m_accessToken = token; }
 
 bool HttpLiveServer::isListening() const { return m_server && m_server->isListening(); }
 
@@ -126,8 +178,24 @@ void HttpLiveServer::onNewConnection() {
     while (m_server->hasPendingConnections()) {
         QTcpSocket* socket = m_server->nextPendingConnection();
         if (!socket) continue;
+        if (m_bySocket.size() >= kMaxClients) {
+            socket->write(serviceUnavailableResponse());
+            socket->disconnectFromHost();
+            socket->deleteLater();
+            continue;
+        }
         auto* client = new Client();
         client->socket = socket;
+        auto* headerTimer = new QTimer(this);
+        headerTimer->setSingleShot(true);
+        client->headerTimer = headerTimer;
+        connect(headerTimer, &QTimer::timeout, this, [this, client]() {
+            if (!m_bySocket.contains(client->socket)) return;
+            if (client->headerDone) return;
+            if (client->socket) client->socket->write(requestTimeoutResponse());
+            removeClient(client);
+        });
+        headerTimer->start(kHeaderTimeoutMs);
         {
             QMutexLocker lock(&m_mutex);
             m_clients.append(client);
@@ -142,13 +210,13 @@ void HttpLiveServer::onNewConnection() {
 
 void HttpLiveServer::sendSimpleResponse(Client* client, const QByteArray& response) {
     if (!client || !client->socket) return;
+    if (client->headerTimer) client->headerTimer->stop();
     {
         QMutexLocker lock(&m_mutex);
         client->headerDone = true;
         client->streaming = false;
         client->queue.clear();
     }
-    client->closeAfterWrite = true;
     client->socket->write(response);
     client->socket->disconnectFromHost();
 }
@@ -196,7 +264,8 @@ void HttpLiveServer::onReadyRead(Client* client) {
         return;
     }
     const QByteArray method = parts.at(0).toUpper();
-    QByteArray target = parts.at(1);
+    const QByteArray rawTarget = parts.at(1);
+    QByteArray target = rawTarget;
     const int queryPos = target.indexOf('?');
     if (queryPos >= 0) target = target.left(queryPos);
 
@@ -208,7 +277,12 @@ void HttpLiveServer::onReadyRead(Client* client) {
         sendSimpleResponse(client, notFoundResponse());
         return;
     }
+    if (!queryTokenMatches(rawTarget, m_accessToken)) {
+        sendSimpleResponse(client, forbiddenResponse());
+        return;
+    }
 
+    if (client->headerTimer) client->headerTimer->stop();
     const bool head = (method == "HEAD");
     client->headOnly = head;
     const QByteArray response = liveResponseHeader();
@@ -219,7 +293,6 @@ void HttpLiveServer::onReadyRead(Client* client) {
     }
     if (head) {
         client->headerDone = true;
-        client->closeAfterWrite = true;
         socket->disconnectFromHost();
         return;
     }
@@ -244,6 +317,11 @@ void HttpLiveServer::onDisconnected(Client* client) {
 void HttpLiveServer::removeClient(Client* client) {
     if (!client) return;
     QTcpSocket* socket = client->socket;
+    if (client->headerTimer) {
+        client->headerTimer->stop();
+        client->headerTimer->deleteLater();
+        client->headerTimer = nullptr;
+    }
     {
         QMutexLocker lock(&m_mutex);
         m_clients.removeAll(client);

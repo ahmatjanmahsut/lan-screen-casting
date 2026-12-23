@@ -104,7 +104,18 @@ class PlaybackActivity : AppCompatActivity() {
     @Volatile private var audioPlayer: AudioPlayer? = null
     /** 最近一次下发给服务端的 audio 请求值（onResume 检测设置页开关变化用） */
     private var lastRequestedAudio: Boolean? = null
-    private val jitter = JitterBuffer()
+    /** 每会话独立抖动缓冲：旧会话残留帧不会串进新会话 */
+    private var jitter = JitterBuffer()
+
+    /** 当前投送目标（onNewIntent 判重：PC 250ms 补发同一 tv-cast 不重建会话） */
+    private var targetHost: String = ""
+    private var targetPort: Int = 0
+    private var targetId: String = ""
+
+    /** OSD 5s 自动隐藏（可取消） */
+    private val osdAutoHide = Runnable {
+        if (::osdPrompt.isInitialized && osdPrompt.visibility == View.VISIBLE) hideOsd()
+    }
 
     /**
      * 会话代际：每次建立/销毁会话管线时递增。旧 controller 的回调闭包捕获自己启动时
@@ -225,9 +236,8 @@ class PlaybackActivity : AppCompatActivity() {
         osdPrompt.visibility = View.VISIBLE
         osdPrompt.alpha = 0f
         osdPrompt.animate().alpha(1f).setDuration(250).start() // motion_standard（§1.4）
-        handler.postDelayed({
-            if (osdPrompt.visibility == View.VISIBLE) hideOsd()
-        }, 5000)
+        handler.removeCallbacks(osdAutoHide)
+        handler.postDelayed(osdAutoHide, 5000)
     }
 
     private fun hideOsd() {
@@ -258,8 +268,12 @@ class PlaybackActivity : AppCompatActivity() {
 
     // ================= 媒体管线 =================
 
-    private fun mediaListener() = object : StreamReceiver.Listener {
+    private fun mediaListener(): StreamReceiver.Listener {
+        val gen = sessionGeneration
+        val myJitter = jitter
+        return object : StreamReceiver.Listener {
         override fun onVideoFrame(frameId: Int, data: ByteArray, keyframe: Boolean, sendTsUs: Long) {
+            if (gen != sessionGeneration) return   // 旧会话回调：禁止写新会话状态/注入新执行器
             // C1(c) 复核修复：数据面守卫 —— H.265 流 + 本机无硬解 HEVC 时，HEVC 帧一律不进
             // 解码链路（否则上一会话遗留的 AVC 解码器仍会被灌入 HEVC NAL，触发异常/重建风暴）。
             // lastVideoCodec 只由配置帧（权威来源）更新，见 onVideoConfig。
@@ -275,22 +289,25 @@ class PlaybackActivity : AppCompatActivity() {
                 com.lanscreen.tv.diagnostics.AppLog.event("decoder",
                     "关键帧到达但无 CONFIG → 无 csd 配置解码器 codec=${cfg.codec}（带内参数集解码兜底）")
                 decodeExecutor.execute {
+                    if (gen != sessionGeneration) return@execute
                     val d = decoder ?: return@execute
                     if (!d.isConfigured() &&
                         d.configure(cfg.codec, cfg.width, cfg.height, null, cfg.fps)) {
                         lastCsd = ByteArray(0)   // 标记已兜底配置（空 csd），避免每帧重复
-                        drainJitter()
+                        drainJitter(myJitter)
                     }
                 }
             }
             // UDP 接收线程不做解码/阻塞；交给单线程执行器（submit 本身只入队，不阻塞）
             decodeExecutor.execute {
-                jitter.push(JitterBuffer.VideoFrame(frameId, data, keyframe, sendTsUs, System.nanoTime() / 1000))
-                drainJitter()
+                if (gen != sessionGeneration) return@execute
+                myJitter.push(JitterBuffer.VideoFrame(frameId, data, keyframe, sendTsUs, System.nanoTime() / 1000))
+                drainJitter(myJitter)
             }
         }
 
         override fun onVideoConfig(configData: ByteArray, payloadType: Int) {
+            if (gen != sessionGeneration) return
             lastCsd = configData
             // 配置包自带的 payloadType 是唯一权威来源（无时序竞态）：
             // 客户端设置里的"优先 H.265"只是请求，服务端可能实际发 H.264。
@@ -330,6 +347,7 @@ class PlaybackActivity : AppCompatActivity() {
             }
 
             decodeExecutor.execute {
+                if (gen != sessionGeneration) return@execute
                 val d = decoder ?: return@execute
                 val cfg = lastConfig
                 // PC 现在会在每个 IDR 前补发 CONFIG（防首包丢失）。参数没变时绝不能
@@ -358,26 +376,31 @@ class PlaybackActivity : AppCompatActivity() {
         }
 
         override fun onAudioFrame(frameId: Int, data: ByteArray) {
+            if (gen != sessionGeneration) return
             // 收到即播：已解密/去重的 Opus 包交给 AudioPlayer（由 STREAM_CONFIG_ACK.audio 启停）
             audioPlayer?.push(frameId, data)
         }
 
         override fun onVideoFrameLost(frameId: Int, fragCount: Int, missingFrags: IntArray) {
+            if (gen != sessionGeneration) return
             // UDP NACK 优先；超长帧自动转 KEYFRAME_REQ；UDP 连发 3 次仍无 IDR 由 FeedbackSender 回调 TCP 回退
             feedback?.sendNack(frameId, fragCount, missingFrags)
         }
 
         override fun onGapNackNeeded(frameId: Int, fragCount: Int, missingFrags: IntArray) {
+            if (gen != sessionGeneration) return
             // 包级空洞（收到包即发现缺口）：单发 + tracker 退避，赶在帧超时前补齐
             feedback?.sendGapNack(frameId, fragCount, missingFrags)
         }
 
         override fun onKeyframeMissing(frameId: Int, missingCount: Int) {
+            if (gen != sessionGeneration) return
             // 关键帧缺片（黑屏根治）：StreamReceiver 已按帧限流（同帧 2 次/100ms），这里立即发 KEYFRAME_REQ
             feedback?.requestKeyframe(StreamReceiver.KEYFRAME_REASON_PACKET_LOSS)
         }
 
         override fun onStats(stats: StreamReceiver.Stats) {}
+        }
     }
 
     private fun ensureDecoder() {
@@ -430,11 +453,11 @@ class PlaybackActivity : AppCompatActivity() {
         jitter.clear()
     }
 
-    /** 从抖动缓冲出帧 → 解码 */
-    private fun drainJitter() {
+    /** 从抖动缓冲出帧 → 解码（显式传入目标缓冲，旧会话回调不会读到新会话缓冲） */
+    private fun drainJitter(target: JitterBuffer = jitter) {
         val d = decoder ?: return
         while (true) {
-            val frame = jitter.poll() ?: break
+            val frame = target.poll() ?: break
             if (!d.submit(frame.data)) break
         }
     }
@@ -781,16 +804,27 @@ class PlaybackActivity : AppCompatActivity() {
      */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
         val host = intent.getStringExtra(EXTRA_DEVICE_HOST)
         if (host.isNullOrBlank()) {
+            // 不 setIntent：无目标 intent（导航进入）不能覆盖正在进行的会话参数
             com.lanscreen.tv.diagnostics.AppLog.event("ui", "onNewIntent：无目标参数（导航进入），忽略")
             return
         }
+        val port = intent.getIntExtra(EXTRA_DEVICE_PORT, 0)
+        val id = intent.getStringExtra(EXTRA_DEVICE_ID) ?: ""
+        // PC 对同一 tv-cast 会在 250ms 后补发一次（防 ACK 丢包）：同一目标重复到达时
+        // 不能拆掉刚建好的会话，直接忽略。
+        if (host == targetHost && (port == 0 || port == targetPort) &&
+            (id.isEmpty() || id == targetId)) {
+            com.lanscreen.tv.diagnostics.AppLog.event("ui",
+                "onNewIntent：同一目标重复 tv-cast（$host），忽略")
+            return
+        }
+        setIntent(intent)
         val oldHost = session?.currentHost() ?: ""
         com.lanscreen.tv.diagnostics.AppLog.event("ui",
             "onNewIntent：切换投送目标 ${if (oldHost.isBlank()) "(未连接)" else oldHost} → $host " +
-                "port=${intent.getIntExtra(EXTRA_DEVICE_PORT, 0)} id=${intent.getStringExtra(EXTRA_DEVICE_ID)}")
+                "port=$port id=$id")
         // 销毁旧会话与媒体管线 → 用新 Intent 参数重建（等价于"断开后立即重新投送"）
         teardownSessionForRetarget()
         startSessionWithCurrentIntent()
@@ -808,6 +842,7 @@ class PlaybackActivity : AppCompatActivity() {
         handler.removeCallbacks(statsHandler)
         handler.removeCallbacks(statsAutoHide)
         handler.removeCallbacks(rxTicker)
+        handler.removeCallbacks(osdAutoHide)
         // 复核修复：取消旧会话的 observeSession collector（否则每次重定向泄漏
         // 4 个永不结束的协程，且旧 collector 闭包仍持有旧 controller/View 引用）
         for (job in observeJobs) { try { job.cancel() } catch (_: Throwable) {} }
@@ -871,11 +906,23 @@ class PlaybackActivity : AppCompatActivity() {
         // 调试日志上报端点 = 新目标 PC（日志传给这台电脑的接收服务器）
         val deviceHost = intent.getStringExtra(EXTRA_DEVICE_HOST) ?: ""
         com.lanscreen.tv.diagnostics.AppLog.setUploadHost(deviceHost)
+        if (deviceHost.isBlank()) {
+            // 无目标参数（例如从导航误入播放页）：不建立会话，避免 connect("",47821)
+            // 触发无限重连循环；只显示断开提示。
+            Log.w(TAG, "startSessionWithCurrentIntent：无目标 host，跳过会话建立")
+            com.lanscreen.tv.diagnostics.AppLog.event("ui", "无目标 host：跳过会话建立")
+            showOverlay(getString(R.string.playback_disconnected), false)
+            return
+        }
+        targetHost = deviceHost
+        targetPort = intent.getIntExtra(EXTRA_DEVICE_PORT, Protocol.PORT_CONTROL)
+        targetId = intent.getStringExtra(EXTRA_DEVICE_ID) ?: ""
+        jitter = JitterBuffer()   // 新会话独立抖动缓冲
         val device = DeviceInfo(
-            id = intent.getStringExtra(EXTRA_DEVICE_ID) ?: "",
+            id = targetId,
             name = intent.getStringExtra(EXTRA_DEVICE_NAME) ?: "PC",
-            host = intent.getStringExtra(EXTRA_DEVICE_HOST) ?: "",
-            controlPort = intent.getIntExtra(EXTRA_DEVICE_PORT, Protocol.PORT_CONTROL),
+            host = deviceHost,
+            controlPort = targetPort,
             trusted = true,
             needConsent = intent.getBooleanExtra(EXTRA_NEED_CONSENT, false),
         )
@@ -976,9 +1023,13 @@ class PlaybackActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         com.lanscreen.tv.diagnostics.AppLog.event("ui", "PlaybackActivity onDestroy")
+        try { pinDialog?.dismiss() } catch (_: Throwable) {}
+        pinDialog = null
         handler.removeCallbacks(statsHandler)
         handler.removeCallbacks(statsAutoHide)
         handler.removeCallbacks(rxTicker)
+        handler.removeCallbacks(osdAutoHide)
+        if (::osdPrompt.isInitialized) osdPrompt.animate().cancel()
         for (job in observeJobs) { try { job.cancel() } catch (_: Throwable) {} }
         observeJobs.clear()
         sessionGeneration++

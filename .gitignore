@@ -42,6 +42,10 @@ android-tv-client/jdk17-new/
 .DS_Store
 Thumbs.db
 
+# ---- 本地工具与会话文件（非仓库内容） ----
+.zcode/
+plugins/
+
 # ---- IDE ----
 .idea/
 *.iml

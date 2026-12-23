@@ -90,6 +90,8 @@ public:
     CastDiscovery* castDiscovery() const { return m_castDiscovery.get(); }
     /** 副屏状态：未安装驱动 / 未启用 / 已启用+分辨率+旋转+位置 */
     QString secondaryDisplayStatus() const;
+    /** 虚拟副屏当前实际桌面尺寸（未启用返回空 QSize） */
+    QSize secondaryDisplayDesktopSize() const;
     /** 记住期望尺寸/旋转并调用 provider create() + 旋转；成功 emit secondaryDisplayChanged() */
     bool ensureSecondaryDisplay(const QSize& size, quint16 rotationDegrees,
                                 QString* error = nullptr);

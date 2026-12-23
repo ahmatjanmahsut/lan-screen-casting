@@ -510,6 +510,12 @@ QString SessionOrchestrator::secondaryDisplayStatus() const {
     return m_virtualDisplay->statusSummary();
 }
 
+QSize SessionOrchestrator::secondaryDisplayDesktopSize() const {
+    if (!m_virtualDisplay) return QSize();
+    const MonitorInfo vdd = m_virtualDisplay->virtualMonitor();
+    return vdd.deviceName.isEmpty() ? QSize() : vdd.geometry.size();
+}
+
 bool SessionOrchestrator::ensureSecondaryDisplay(const QSize& size, quint16 rotationDegrees,
                                                  QString* error) {
     auto fail = [error](const QString& text) {
@@ -550,7 +556,8 @@ bool SessionOrchestrator::releaseSecondaryDisplay(QString* error) {
     }
     {
         QMutexLocker lock(&m_groupsMutex);
-        if (m_dlnaSession && m_dlnaSession->isActive()) {
+        if (m_dlnaSession &&
+            (m_dlnaSession->isActive() || m_dlnaSession->isStarting())) {
             return fail(QStringLiteral("正在向 DLNA 设备投送，请先停止 DLNA 投送再释放副屏"));
         }
     }
@@ -593,8 +600,15 @@ bool SessionOrchestrator::startLanScreenCast(const CastDevice& receiver, QString
                                                   : m_virtualDisplay->desiredRotation();
         if (!ensureSecondaryDisplay(want, rot, error)) return false;
     }
-    setDeviceMode(receiver.id, DisplayMode::Extend);
     const QString localIp = CastDiscovery::localIpv4For(receiver.host);
+    {
+        const QHostAddress addr(localIp);
+        if (localIp.isEmpty() || addr.isLoopback() ||
+            addr.protocol() != QAbstractSocket::IPv4Protocol) {
+            return fail(QStringLiteral("无法确定本机局域网 IP 地址（%1）").arg(localIp));
+        }
+    }
+    setDeviceMode(receiver.id, DisplayMode::Extend);
     QString pcName = m_alias;
     if (pcName.isEmpty()) pcName = QHostInfo::localHostName();
     if (pcName.isEmpty()) pcName = QStringLiteral("LanScreen-PC");
@@ -626,18 +640,39 @@ bool SessionOrchestrator::startDlnaCast(const CastDevice& device, const StreamCo
         if (m_dlnaSession) return fail(QStringLiteral("已有 DLNA 投送进行中"));
     }
     if (!m_virtualDisplay->isEnabled()) {
-        const QSize want(std::max(16, int(config.width)), std::max(16, int(config.height)));
+        QSize want(std::max(16, int(config.width)), std::max(16, int(config.height)));
         const quint16 rot = m_virtualDisplay->desiredRotation();
+        // config.width/height 是旋转后的输出尺寸，而 create() 约定「未旋转模式尺寸」：
+        // 旋转 90/270 时先转回，避免内部再 transpose 一次形成双重转置。
+        if (WindowsVirtualDisplayProvider::rotationSwapsAxes(rot)) want.transpose();
         if (!ensureSecondaryDisplay(want, rot, error)) return false;
     }
     const MonitorInfo vdd = m_virtualDisplay->virtualMonitor();
     if (vdd.deviceName.isEmpty()) {
         return fail(QStringLiteral("虚拟副屏未就绪（无法枚举到虚拟显示器）"));
     }
+    const QString pcHost = CastDiscovery::localIpv4For(device.host);
+    {
+        const QHostAddress addr(pcHost);
+        if (pcHost.isEmpty() || addr.isLoopback() ||
+            addr.protocol() != QAbstractSocket::IPv4Protocol) {
+            return fail(QStringLiteral("无法确定本机局域网 IP 地址（%1），DLNA 设备无法拉流")
+                            .arg(pcHost));
+        }
+    }
 
     auto* session = new DlnaCastSession(m_capture.get(), m_encoderManager.get(), this);
     connect(session, &DlnaCastSession::logMessage, this,
             [this](const QString& text) { emit logMessage(text); });
+    connect(session, &DlnaCastSession::failed, this, [this, session](const QString& reason) {
+        qCWarning(lcOrchestrator).noquote() << QStringLiteral("DLNA 会话失败：%1").arg(reason);
+        bool current = false;
+        {
+            QMutexLocker lock(&m_groupsMutex);
+            current = (m_dlnaSession == session);
+        }
+        if (current) stopDlnaCast();
+    });
     {
         // 先挂到路由表：start() 期间（含 AVTransport 嵌套事件循环）采集帧即可进入编码器
         QMutexLocker lock(&m_groupsMutex);
@@ -656,7 +691,7 @@ bool SessionOrchestrator::startDlnaCast(const CastDevice& device, const StreamCo
     params.device.controlUrl = device.controlUrl;
     params.device.serviceType = device.serviceType;
     params.title = device.name.isEmpty() ? QStringLiteral("LanScreen") : device.name;
-    params.pcHost = CastDiscovery::localIpv4For(device.host);
+    params.pcHost = pcHost;
     params.captureInUseElsewhere = [this](const QString& key) {
         QMutexLocker lock(&m_groupsMutex);
         return m_groupsByCaptureKey.contains(key);
@@ -669,6 +704,19 @@ bool SessionOrchestrator::startDlnaCast(const CastDevice& device, const StreamCo
         }
         session->deleteLater();
         if (error) *error = startError.isEmpty() ? QStringLiteral("DLNA 投送启动失败") : startError;
+        return false;
+    }
+    // start() 期间（AVTransport 嵌套事件循环）用户可能已点停止：stopDlnaCast 会摘掉
+    // m_dlnaSession 并把销毁责任留给这里；若不检查，session 无人持有也无人删除，
+    // HTTP/音频/采集会一直泄漏且 UI 显示已停止。
+    bool stillCurrent = false;
+    {
+        QMutexLocker lock(&m_groupsMutex);
+        stillCurrent = (m_dlnaSession == session);
+    }
+    if (!stillCurrent) {
+        session->deleteLater();
+        if (error) *error = QStringLiteral("DLNA 投送已取消");
         return false;
     }
     const QString status = session->status();
@@ -688,26 +736,29 @@ void SessionOrchestrator::stopDlnaCast() {
     {
         QMutexLocker lock(&m_groupsMutex);
         session = m_dlnaSession;
-        m_dlnaSession = nullptr;
         wasStarting = session && session->isStarting();
     }
     if (!session) return;
+    // 在 stop() 完成前保留 m_dlnaSession：期间如果有 StreamGroup 走 destroyGroup，
+    // 共享采集源保护（按 captureKey 查 DLNA 占用）仍然能看到 DLNA，不会提前拆源。
     session->stop();
     const QString finalStatus = session->status();
-    // start() 正在嵌套事件循环中时不能 deleteLater（否则可能在 start 栈帧存活时析构），
-    // 由 startDlnaCast() 的失败返回路径在 start() 返回后负责删除。
-    if (!wasStarting) session->deleteLater();
     {
         QMutexLocker lock(&m_groupsMutex);
+        if (m_dlnaSession == session) m_dlnaSession = nullptr;
         m_dlnaStatus = finalStatus;
     }
+    // start() 正在嵌套事件循环中时不能 deleteLater（否则可能在 start 栈帧存活时析构），
+    // 由 startDlnaCast() 在 start() 返回后负责销毁（失败/已取消路径）。
+    if (!wasStarting) session->deleteLater();
     qCInfo(lcOrchestrator).noquote() << QStringLiteral("lsc.dlna: %1").arg(finalStatus);
     emit dlnaCastStateChanged(false, finalStatus);
 }
 
 bool SessionOrchestrator::isDlnaCasting() const {
     QMutexLocker lock(&m_groupsMutex);
-    return m_dlnaSession != nullptr && m_dlnaSession->isActive();
+    // 含 starting 态：启动期间（AVTransport 嵌套事件循环）UI 的停止按钮必须可用。
+    return m_dlnaSession != nullptr;
 }
 
 QString SessionOrchestrator::dlnaCastStatus() const {

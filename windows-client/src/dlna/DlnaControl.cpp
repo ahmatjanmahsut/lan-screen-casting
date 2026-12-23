@@ -18,7 +18,10 @@ QString escapeXml(const QString& s) {
     QString out;
     out.reserve(s.size() + 16);
     for (const QChar c : s) {
-        switch (c.unicode()) {
+        const ushort u = c.unicode();
+        // XML 1.0 不允许的控制字符无法通过实体转义表达，直接丢弃避免产出非法 XML
+        if (u < 0x20 && u != 0x09 && u != 0x0A && u != 0x0D) continue;
+        switch (u) {
             case '&': out += QStringLiteral("&amp;"); break;
             case '<': out += QStringLiteral("&lt;"); break;
             case '>': out += QStringLiteral("&gt;"); break;
@@ -26,6 +29,17 @@ QString escapeXml(const QString& s) {
             case '\'': out += QStringLiteral("&apos;"); break;
             default: out += c; break;
         }
+    }
+    return out;
+}
+
+/** HTTP 头值不允许 CR/LF（防头注入） */
+QString sanitizeHeaderValue(const QString& s) {
+    QString out;
+    out.reserve(s.size());
+    for (const QChar c : s) {
+        if (c == QLatin1Char('\r') || c == QLatin1Char('\n')) continue;
+        out += c;
     }
     return out;
 }
@@ -58,8 +72,11 @@ QString DlnaControl::defaultServiceType() {
     return QStringLiteral("urn:schemas-upnp-org:service:AVTransport:1");
 }
 
-QString DlnaControl::liveUri(const QString& host, quint16 port) {
-    return QStringLiteral("http://%1:%2/live.ts").arg(host).arg(port);
+QString DlnaControl::liveUri(const QString& host, quint16 port, const QString& token) {
+    const QString base = QStringLiteral("http://%1:%2/live.ts").arg(host).arg(port);
+    if (token.isEmpty()) return base;
+    return base + QStringLiteral("?token=") +
+           QString::fromLatin1(QUrl::toPercentEncoding(token));
 }
 
 QByteArray DlnaControl::buildDidlMetadata(const QString& title, const QString& protocolInfo,
@@ -108,7 +125,7 @@ QByteArray DlnaControl::buildStopBody(const QString& serviceType, const QString&
 
 QString DlnaControl::soapActionHeader(const QString& serviceType, const QString& action) {
     const QString st = serviceType.isEmpty() ? defaultServiceType() : serviceType;
-    return QStringLiteral("\"%1#%2\"").arg(st, action);
+    return QStringLiteral("\"%1#%2\"").arg(sanitizeHeaderValue(st), sanitizeHeaderValue(action));
 }
 
 bool DlnaControl::parseUpnpFault(const QByteArray& body, QString* error) {
@@ -118,19 +135,23 @@ bool DlnaControl::parseUpnpFault(const QByteArray& body, QString* error) {
     QString errorText;
     QString faultString;
     bool hasFault = false;
+    bool inFault = false;
     while (!xml.atEnd()) {
         xml.readNext();
         if (xml.isStartElement()) {
             const QString name = localNameOf(xml);
             if (name == QLatin1String("Fault")) {
                 hasFault = true;
-            } else if (name == QLatin1String("errorCode")) {
+                inFault = true;
+            } else if (inFault && name == QLatin1String("errorCode")) {
                 errorCode = xml.readElementText().trimmed();
-            } else if (name == QLatin1String("errorText")) {
+            } else if (inFault && name == QLatin1String("errorText")) {
                 errorText = xml.readElementText().trimmed();
-            } else if (name == QLatin1String("faultstring")) {
+            } else if (inFault && name == QLatin1String("faultstring")) {
                 faultString = xml.readElementText().trimmed();
             }
+        } else if (xml.isEndElement()) {
+            if (localNameOf(xml) == QLatin1String("Fault")) inFault = false;
         }
     }
     if (xml.hasError()) {
@@ -138,16 +159,15 @@ bool DlnaControl::parseUpnpFault(const QByteArray& body, QString* error) {
         if (error) *error = QStringLiteral("SOAP Fault（响应 XML 解析失败）");
         return true;
     }
-    if (!errorCode.isEmpty() || !errorText.isEmpty()) {
-        if (error) {
-            *error = QStringLiteral("UPnPError %1%2%3")
-                         .arg(errorCode.isEmpty() ? QStringLiteral("?") : errorCode,
-                              errorText.isEmpty() ? QString() : QStringLiteral(": "), errorText);
-        }
-        return true;
-    }
     if (hasFault) {
-        if (error) {
+        if (!errorCode.isEmpty() || !errorText.isEmpty()) {
+            if (error) {
+                *error = QStringLiteral("UPnPError %1%2%3")
+                             .arg(errorCode.isEmpty() ? QStringLiteral("?") : errorCode,
+                                  errorText.isEmpty() ? QString() : QStringLiteral(": "),
+                                  errorText);
+            }
+        } else if (error) {
             *error = faultString.isEmpty() ? QStringLiteral("SOAP Fault")
                                            : QStringLiteral("SOAP Fault: %1").arg(faultString);
         }
@@ -190,12 +210,21 @@ bool DlnaControl::postSoap(const QString& controlUrl, const QString& serviceType
     QTimer timer;
     timer.setSingleShot(true);
     bool timedOut = false;
+    bool oversize = false;
+    constexpr qint64 kMaxSoapResponseBytes = 64 * 1024;
     m_activeReply = reply;
     m_activeLoop = &loop;
     connect(&timer, &QTimer::timeout, &loop, [&]() {
         timedOut = true;
         if (m_activeReply == reply) reply->abort();
         loop.quit();
+    });
+    connect(reply, &QNetworkReply::readyRead, &loop, [&]() {
+        if (reply->bytesAvailable() > kMaxSoapResponseBytes) {
+            oversize = true;
+            reply->abort();
+            loop.quit();
+        }
     });
     connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
     timer.start(kRequestTimeoutMs);
@@ -209,9 +238,14 @@ bool DlnaControl::postSoap(const QString& controlUrl, const QString& serviceType
     const QNetworkReply::NetworkError netErr = reply->error();
     const QString errStr = reply->errorString();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QByteArray respBody = reply->readAll();
+    const QByteArray respBody = oversize ? QByteArray() : reply->readAll();
     reply->deleteLater();
 
+    if (oversize) {
+        return fail(QStringLiteral("DLNA 响应过大（>%1 字节）：%2#%3")
+                        .arg(kMaxSoapResponseBytes)
+                        .arg(service, action));
+    }
     if (timedOut || netErr == QNetworkReply::OperationCanceledError) {
         return fail(QStringLiteral("DLNA 请求超时或已取消（%1ms）：%2#%3")
                         .arg(kRequestTimeoutMs)

@@ -259,7 +259,7 @@ QString CastDiscovery::localIpv4For(const QString& peerHost) {
                 int len = sizeof(local);
                 if (getsockname(s, reinterpret_cast<sockaddr*>(&local), &len) == 0) {
                     const quint32 ip = ntohl(local.sin_addr.s_addr);
-                    if (ip != 0 && ip != 0x7F000001u) {
+                    if (ip != 0 && (ip >> 24) != 127) {
                         ::closesocket(s);
                         return QHostAddress(ip).toString();
                     }
@@ -487,7 +487,6 @@ void CastDiscovery::cleanupScan() {
     }
     m_pendingLocations.clear();
     m_fetchedLocations.clear();
-    m_locationSender.clear();
     auto dropSocket = [](QUdpSocket*& s) {
         if (!s) return;
         s->disconnect();
@@ -742,9 +741,16 @@ void CastDiscovery::onSsdpReadyRead() {
 }
 
 void CastDiscovery::fetchDescription(const QString& locationUrl, const QString& fallbackHost) {
+    const QUrl loc(locationUrl);
+    const QHostAddress locAddr(loc.host());
+    if (!loc.isValid() || loc.scheme() != QLatin1String("http") ||
+        locAddr.protocol() != QAbstractSocket::IPv4Protocol || locAddr.isLoopback()) {
+        // 只允许 GET 局域网 IPv4 的 http 描述地址（防 SSRF / 本机探测）
+        emit logMessage(QStringLiteral("忽略可疑 DLNA 描述地址：%1").arg(locationUrl));
+        return;
+    }
     const quint64 gen = m_scanGeneration;
     m_pendingLocations.insert(locationUrl);
-    m_locationSender.insert(locationUrl, fallbackHost);
     QNetworkRequest req{QUrl(locationUrl)};
     req.setTransferTimeout(1800);
     QNetworkReply* reply = networkManager()->get(req);
@@ -821,6 +827,9 @@ void CastDiscovery::onMdnsReadyRead() {
 
 void CastDiscovery::handleMdnsPacket(const QByteArray& data, const QHostAddress& from) {
     if (data.size() < 12) return;
+    const quint16 id = readU16BE(data, 0);
+    // mDNS 组播应答 ID=0；单播应答应回显本查询 ID；其它流量（其它进程查询/应答）忽略
+    if (id != 0 && id != m_mdnsQueryId) return;
     const quint16 flags = readU16BE(data, 2);
     if (!(flags & 0x8000)) return;  // 只处理响应
     const quint16 qd = readU16BE(data, 4);
@@ -929,6 +938,7 @@ void CastDiscovery::handleMdnsPacket(const QByteArray& data, const QHostAddress&
 }
 
 void CastDiscovery::rebuildMdnsDevices() {
+    bool changed = false;
     for (auto it = m_mdnsInstances.constBegin(); it != m_mdnsInstances.constEnd(); ++it) {
         const MdnsInstance& st = it.value();
         if (!isKnownMdnsService(st.service)) continue;
@@ -954,14 +964,16 @@ void CastDiscovery::rebuildMdnsDevices() {
         if (!model.isEmpty()) d.detail += QStringLiteral(" · %1").arg(model);
         d.castable = false;
         d.unsupportedReason = QStringLiteral("本期仅支持 LanScreen TV App 与 DLNA 实时流投送");
-        if (upsertDevice(d)) {
+        if (upsertDevice(d, false)) {
+            changed = true;
             emit logMessage(QStringLiteral("发现 %1 设备：%2（%3）")
                                 .arg(typeLabel, d.name, d.host));
         }
     }
+    if (changed) emit devicesChanged();
 }
 
-bool CastDiscovery::upsertDevice(const CastDevice& device) {
+bool CastDiscovery::upsertDevice(const CastDevice& device, bool emitOnChange) {
     auto same = [](const CastDevice& a, const CastDevice& b) {
         return a.kind == b.kind && a.id.compare(b.id, Qt::CaseInsensitive) == 0 &&
                a.name == b.name && a.model == b.model && a.host == b.host &&
@@ -974,12 +986,12 @@ bool CastDiscovery::upsertDevice(const CastDevice& device) {
             existing.id.compare(device.id, Qt::CaseInsensitive) == 0) {
             if (same(existing, device)) return false;
             existing = device;
-            emit devicesChanged();
+            if (emitOnChange) emit devicesChanged();
             return true;
         }
     }
     m_devices.append(device);
-    emit devicesChanged();
+    if (emitOnChange) emit devicesChanged();
     return true;
 }
 
@@ -1030,6 +1042,7 @@ bool CastDiscovery::triggerLanScreenTv(const CastDevice& receiver, const QString
             quint16 fromPort = 0;
             sock->readDatagram(datagram.data(), datagram.size(), &from, &fromPort);
             if (datagram.size() > kMaxJsonBytes) continue;
+            if (stripIpv4Mapped(from.toString()) != receiverHost) continue;
             TvCastAck ack;
             if (!parseTvCastAck(datagram, &ack)) continue;
             if (ack.nonce.compare(nonce, Qt::CaseInsensitive) != 0) continue;

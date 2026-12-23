@@ -64,6 +64,11 @@ class CastReceiverService : Service() {
         var fallbackListener: CastUdpListener? = null
             internal set
 
+        /** 兜底监听所用的 CoroutineScope（随兜底监听一起 cancel，避免泄漏） */
+        @Volatile
+        var fallbackScope: CoroutineScope? = null
+            internal set
+
         /**
          * tv-cast → 拉起播放页的唯一实现（Service 与 Application 兜底共用）：
          * 主线程 NEW_TASK|SINGLE_TOP，带 EXTRA_*；全部异常收敛不崩溃。
@@ -94,19 +99,26 @@ class CastReceiverService : Service() {
          */
         private fun takeOverFromFallback() {
             val f = fallbackListener ?: return
-            fallbackListener = null
             try {
                 f.stop()
                 com.lanscreen.tv.diagnostics.AppLog.event(
                     "receiver", "Service 监听已就绪 → 关闭兜底监听")
             } catch (t: Throwable) {
                 Log.w(TAG, "关闭兜底监听失败: ${t.message}")
+            } finally {
+                fallbackListener = null
+                fallbackScope?.cancel()
+                fallbackScope = null
             }
         }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var listener: CastUdpListener? = null
+    private val retryHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val retryStart = Runnable {
+        if (listener == null) startListening()
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -140,8 +152,12 @@ class CastReceiverService : Service() {
                 "receiver", "副屏接收 UDP 端口绑定失败 port=${CastProtocol.RECEIVER_PORT}")
             // 通知文案与实际状态对齐（复核 III-3）：此时没有监听，不能再显示"接收就绪"
             notifyListeningState(false)
+            // 文案承诺"自动重试"：绑定失败后每 5s 重试一次（直到成功或 Service 销毁）
+            retryHandler.removeCallbacks(retryStart)
+            retryHandler.postDelayed(retryStart, 5000)
             return
         }
+        retryHandler.removeCallbacks(retryStart)
         listener = l
         listenerRunning = true
         Log.i(TAG, "副屏接收监听已启动 port=${CastProtocol.RECEIVER_PORT}")
@@ -154,11 +170,16 @@ class CastReceiverService : Service() {
 
     override fun onDestroy() {
         Log.i(TAG, "onDestroy: 停止副屏接收监听")
+        retryHandler.removeCallbacks(retryStart)
+        // Service 销毁不代表进程退出（TV 上 Activity 常驻）：先起兜底监听补位，再关
+        // Service 监听，避免 47825 出现短暂无人监听的窗口（两者都设 SO_REUSEADDR）。
+        if (fallbackListener == null) {
+            com.lanscreen.tv.receiver.CastReceiverLauncher.startFallbackInternal(applicationContext)
+        }
         listener?.stop()
         listener = null
-        // Service 销毁不代表进程退出（TV 上 Activity 常驻）：立即用兜底监听补位，
-        // 否则端口监听出现空窗（用户回到前台前 PC 的 tv-cast 将无人应答）。
         if (fallbackListener == null) {
+            // 兜底启动失败（极少见）：关掉 Service 监听后再试一次
             com.lanscreen.tv.receiver.CastReceiverLauncher.startFallbackInternal(applicationContext)
             if (fallbackListener != null) {
                 com.lanscreen.tv.diagnostics.AppLog.event(
@@ -243,6 +264,11 @@ class CastUdpListener(
 
     @Volatile private var socket: DatagramSocket? = null
 
+    // 来源限流与 tv-cast 去重（S1/S2）
+    private val rateLock = Any()
+    private val lastPacketAt = HashMap<String, Long>()
+    private val castDedupe = HashMap<String, Long>()
+
     /** 多播锁：部分电视 ROM 需要，广播才能收到（无 WifiManager 时 best-effort 跳过） */
     private var multicastLock: WifiManager.MulticastLock? = null
 
@@ -299,6 +325,8 @@ class CastUdpListener(
                     break   // socket 已关闭 → 退出
                 } catch (t: Throwable) {
                     Log.w(TAG, "收包异常（继续）: ${t.javaClass.simpleName}: ${t.message}")
+                    // 防持续性异常导致无休眠空转刷日志
+                    try { Thread.sleep(10) } catch (_: InterruptedException) { break }
                 }
             }
             Log.i(TAG, "副屏接收收包循环退出")
@@ -319,6 +347,17 @@ class CastUdpListener(
 
     private fun handlePacket(buf: ByteArray, len: Int, fromHost: String, fromPort: Int) {
         if (len <= 0 || len > CastProtocol.MAX_PACKET_BYTES) return
+        val now = System.currentTimeMillis()
+        // per-source 限流（同一来源 20ms 内只处理 1 包，避免探测/触发风暴打满接收线程）
+        synchronized(rateLock) {
+            val last = lastPacketAt[fromHost] ?: 0L
+            if (now - last < 20L) return
+            lastPacketAt[fromHost] = now
+            if (lastPacketAt.size > 64) {
+                val cutoff = now - 60_000L
+                lastPacketAt.entries.removeAll { it.value < cutoff }
+            }
+        }
         // 只取实际长度（buf 是复用的）
         val data = ByteArray(len)
         System.arraycopy(buf, 0, data, 0, len)
@@ -329,7 +368,7 @@ class CastUdpListener(
 
         when (msg) {
             is CastProtocol.CastMessage.Probe -> {
-                Log.i(TAG, "tv-probe from=$fromHost:$fromPort nonce=${msg.nonce.take(16)}…")
+                Log.i(TAG, "tv-probe from=$fromHost:$fromPort nonceLen=${msg.nonce.length}")
                 com.lanscreen.tv.diagnostics.AppLog.event(
                     "receiver", "tv-probe from=$fromHost:$fromPort")
                 // Windows 端 parseLanScreenTvInfo 要求 deviceId 为 32 位 hex：身份获取失败时
@@ -350,15 +389,38 @@ class CastUdpListener(
                 sendReply(reply, fromHost, fromPort)
             }
             is CastProtocol.CastMessage.Cast -> {
+                // S1：tv-cast 的 host 必须与 UDP 来源地址一致，防止任意局域网设备诱导
+                // TV 主动连接任意内网 IP:端口。
+                if (msg.host != fromHost) {
+                    Log.w(TAG, "tv-cast 拒绝：host=${msg.host} 与来源 $fromHost 不一致")
+                    com.lanscreen.tv.diagnostics.AppLog.event(
+                        "receiver", "tv-cast 拒绝：host 与来源地址不一致 from=$fromHost")
+                    sendReply(CastProtocol.buildCastAck(msg.nonce, ok = false,
+                        error = "host 与来源地址不一致"), fromHost, fromPort)
+                    return
+                }
+                // S2/H14：同一 nonce 3s 内重复到达（PC 250ms 补发）只重发 ACK，不重建会话
+                val dedupeKey = fromHost + "|" + msg.nonce
+                val duplicate = synchronized(rateLock) {
+                    val prev = castDedupe[dedupeKey] ?: 0L
+                    val dup = now - prev < 3000L
+                    castDedupe[dedupeKey] = now
+                    if (castDedupe.size > 64) {
+                        val cutoff = now - 10_000L
+                        castDedupe.entries.removeAll { it.value < cutoff }
+                    }
+                    dup
+                }
                 Log.i(TAG, "tv-cast from=$fromHost:$fromPort host=${msg.host}:${msg.port} " +
-                    "id=${msg.id.take(8)}… name=${msg.name.take(24)}")
+                    "id=${msg.id.take(8)}… name=${msg.name.take(24)} duplicate=$duplicate")
                 com.lanscreen.tv.diagnostics.AppLog.event(
-                    "receiver", "tv-cast from=$fromHost:$fromPort host=${msg.host}:${msg.port}")
+                    "receiver", "tv-cast from=$fromHost:$fromPort host=${msg.host}:${msg.port}" +
+                        if (duplicate) " duplicate=1" else "")
                 // 字段合法性已由 CastProtocol.parse 完成（host/port/长度上限/hex id）；
                 // id 缺失时 PC 端会话仍可用（PlaybackActivity 会按 host 重新配对），不拦截。
                 val ack = CastProtocol.buildCastAck(msg.nonce, ok = true)
                 sendReply(ack, fromHost, fromPort)
-                if (ack != null) {
+                if (ack != null && !duplicate) {
                     // onCast 是必传参数（无默认 null）：Service 与兜底路径都会接线，
                     // 保证 ok:true ACK 之后一定拉起播放页，PC 不会误以为投送成功而无后续。
                     onCast(msg)
@@ -498,6 +560,7 @@ object CastReceiverLauncher {
             }
             if (ok) {
                 CastReceiverService.fallbackListener = l
+                CastReceiverService.fallbackScope = scope
                 CastReceiverService.listenerRunning = true
                 Log.i(TAG, "兜底监听已启动 port=${CastProtocol.RECEIVER_PORT}")
                 com.lanscreen.tv.diagnostics.AppLog.event(

@@ -53,7 +53,7 @@ QByteArray MpegTsMuxer::buildPatSection() {
     return sec;
 }
 
-QByteArray MpegTsMuxer::buildPmtSection() {
+QByteArray MpegTsMuxer::buildPmtSection(bool audioEnabled) {
     QByteArray body;
     body.append(char(0x00));
     body.append(char(0x01));  // program_number = 1
@@ -71,12 +71,14 @@ QByteArray MpegTsMuxer::buildPmtSection() {
     body.append(char(kVideoPid & 0xFF));
     body.append(char(0xF0));
     body.append(char(0x00));
-    // 音频 ES：stream_type 0x0F + PID + ES_info_length 0
-    body.append(char(kAudioStreamType));
-    body.append(char(0xE0 | ((kAudioPid >> 8) & 0x1F)));
-    body.append(char(kAudioPid & 0xFF));
-    body.append(char(0xF0));
-    body.append(char(0x00));
+    // 音频 ES：stream_type 0x0F + PID + ES_info_length 0（仅音频实际启动时声明）
+    if (audioEnabled) {
+        body.append(char(kAudioStreamType));
+        body.append(char(0xE0 | ((kAudioPid >> 8) & 0x1F)));
+        body.append(char(kAudioPid & 0xFF));
+        body.append(char(0xF0));
+        body.append(char(0x00));
+    }
 
     const int sectionLen = body.size() + 4;  // + CRC32
     QByteArray sec;
@@ -110,7 +112,12 @@ void MpegTsMuxer::appendPsiPacket(quint16 pid, const QByteArray& section, quint8
 
 void MpegTsMuxer::appendPsi(QByteArray& out) {
     appendPsiPacket(kPatPid, buildPatSection(), m_ccPat, out);
-    appendPsiPacket(kPmtPid, buildPmtSection(), m_ccPmt, out);
+    appendPsiPacket(kPmtPid, buildPmtSection(m_audioEnabled), m_ccPmt, out);
+}
+
+void MpegTsMuxer::setAudioEnabled(bool enabled) {
+    QMutexLocker lock(&m_mutex);
+    m_audioEnabled = enabled;
 }
 
 void MpegTsMuxer::appendPcrPacket(quint64 pcrBase90, quint8 cc, QByteArray& out) {
@@ -227,6 +234,7 @@ QByteArray MpegTsMuxer::writeAudio(const QByteArray& adtsFrame, qint64 ptsUs) {
     if (adtsFrame.isEmpty()) return {};
     if (8 + adtsFrame.size() > 0xFFFF) return {};
     QMutexLocker lock(&m_mutex);
+    if (!m_audioEnabled) return {};
     const qint64 tsUs = std::max<qint64>(0, ptsUs);
     QByteArray out;
     const bool needPsi = m_lastPsiPtsUs < 0 || (tsUs - m_lastPsiPtsUs) >= kPsiIntervalUs;

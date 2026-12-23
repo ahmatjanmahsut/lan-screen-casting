@@ -1,5 +1,7 @@
 package com.lanscreen.tv.receiver
 
+import java.util.Locale
+
 /**
  * 副屏接收发现协议（PC 主动投送；与 Windows 端 `副屏接收发现 v1` 约定逐字一致）。
  *
@@ -118,6 +120,7 @@ object CastProtocol {
         receiverPort: Int = RECEIVER_PORT,
     ): String? {
         if (nonce.length > MAX_NONCE_HEX || deviceName.length > MAX_NAME_LEN ||
+            model.length > MAX_NAME_LEN || appVersion.length > 32 ||
             deviceIdHex.length > MAX_ID_HEX
         ) return null
         return try {
@@ -294,7 +297,7 @@ internal object MiniJson {
                 '\t' -> sb.append("\\t")
                 '\b' -> sb.append("\\b")
                 '\u000C' -> sb.append("\\f")
-                else -> if (ch < ' ') sb.append("\\u").append(String.format("%04x", ch.code)) else sb.append(ch)
+                else -> if (ch < ' ') sb.append("\\u").append(String.format(Locale.ROOT, "%04x", ch.code)) else sb.append(ch)
             }
         }
         sb.append('"')

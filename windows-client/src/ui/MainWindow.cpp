@@ -11,6 +11,7 @@
 #include "capture/CaptureEngine.h"
 #include "core/DeviceRegistry.h"
 #include "core/SessionOrchestrator.h"
+#include "core/WindowsVirtualDisplayProvider.h"
 #include "net/ControlServer.h"
 #include "net/DiscoveryResponder.h"
 #include "protocol/Protocol.h"
@@ -586,8 +587,8 @@ QWidget* MainWindow::buildSecondaryPage() {
         resolutionLayout->setContentsMargins(0, 0, 0, 0);
         resolutionLayout->setSpacing(Theme::Metrics::InlineGap);
         resolutionLayout->addWidget(
-            makeLabel(QStringLiteral("分辨率"), QStringLiteral("Muted"), TypeToken::Caption, 400,
-                      resolutionRow));
+            makeLabel(QStringLiteral("输出档位"), QStringLiteral("Muted"), TypeToken::Caption,
+                      400, resolutionRow));
         resolutionLayout->addStretch(1);
         m_vddResolutionSeg = new SegmentedControl(
             {QStringLiteral("1920×1080"), QStringLiteral("1280×720"),
@@ -939,7 +940,7 @@ QWidget* MainWindow::buildSettingsPage() {
 #ifdef LSC_APP_VERSION
     const QString appVersion = QStringLiteral(LSC_APP_VERSION);
 #else
-    const QString appVersion = QStringLiteral("1.2.0");
+    const QString appVersion = QStringLiteral("1.5.1");
 #endif
     auto* versionValue =
         makeLabel(appVersion, QStringLiteral("Value"), TypeToken::Body, 600);
@@ -1350,9 +1351,24 @@ void MainWindow::applySecondaryDisplay() {
     m_secondaryBusy = false;
     if (ok) {
         refreshSecondary();
-        setStatusText(QStringLiteral("副屏设置已应用（%1 · %2°）")
-                          .arg(selectedVddSize().width())
-                          .arg(selectedVddRotation()));
+        // 状态文案写虚拟屏实际桌面尺寸（「只增不减」：所选档位小于当前桌面时不会缩小）
+        const QSize actual = m_orchestrator->secondaryDisplayDesktopSize();
+        const QSize want = selectedVddSize();
+        const int actualW = (actual.isValid() && !actual.isEmpty()) ? actual.width()
+                                                                     : want.width();
+        const int actualH = (actual.isValid() && !actual.isEmpty()) ? actual.height()
+                                                                     : want.height();
+        QString text = QStringLiteral("副屏设置已应用（桌面 %1×%2 · %3°")
+                           .arg(actualW)
+                           .arg(actualH)
+                           .arg(selectedVddRotation());
+        if (actual.isValid() && !actual.isEmpty() && actual != want) {
+            text += QStringLiteral("；所选输出档位 %1×%2 将按比例缩放")
+                        .arg(want.width())
+                        .arg(want.height());
+        }
+        text += QStringLiteral("）");
+        setStatusText(text);
     } else {
         setStatusText(QStringLiteral("副屏启用失败"));
         MessageDialog::present(this, QStringLiteral("副屏启用失败"),
@@ -1441,18 +1457,21 @@ void MainWindow::castToSelected() {
                               .arg(device.name.isEmpty() ? device.host : device.name));
         }
     } else if (device.kind == CastKind::DlnaRenderer) {
-        // DLNA 实时流：按虚拟副屏实际桌面分辨率输出；码率按主尺寸分档，音频走 AAC。
-        // 旋转 90/270 时虚拟屏桌面几何宽高与所选分辨率互换（rotationSwapsAxes），
-        // 编码尺寸必须同步转置，否则采集帧会被缩放到错误宽高（画面拉伸/方向错误）。
+        // DLNA 实时流：按虚拟副屏实际桌面分辨率输出；码率按档位分档，音频走 AAC。
+        // 旋转 90/270 时虚拟屏桌面几何宽高与所选分辨率互换
+        // （WindowsVirtualDisplayProvider::rotationSwapsAxes），编码尺寸必须同步
+        // 转置，否则采集帧会被缩放到错误宽高（画面拉伸/方向错误）。
         const QSize baseSize = selectedVddSize();
         QSize outSize = baseSize;
         const quint16 rot = selectedVddRotation();
-        if (rot == 90 || rot == 270) outSize.transpose();
+        if (WindowsVirtualDisplayProvider::rotationSwapsAxes(rot)) outSize.transpose();
         StreamConfig config = m_defaultConfig;
         config.codec = Codec::H264;
         config.width = quint16(outSize.width());
         config.height = quint16(outSize.height());
         config.fps = 30;
+        // 码率按转置前的档位主尺寸分档，保证 720p=6Mbps / 1080p=12Mbps / 1440p=20Mbps
+        // 不因旋转而漂移（转置只交换宽高，像素面积不变）。
         config.bitrateKbps = baseSize.width() >= 2560 ? 20000
                              : baseSize.width() >= 1920 ? 12000
                                                         : 6000;
@@ -1462,8 +1481,11 @@ void MainWindow::castToSelected() {
         ok = m_orchestrator->startDlnaCast(device, config, &error);
         if (ok) {
             m_dlnaCastingDeviceId = device.id;
-            setStatusText(QStringLiteral("DLNA 投送已开始：%1").arg(
-                device.name.isEmpty() ? device.host : device.name));
+            // 状态文案写实际输出（采集/编码）分辨率：旋转 90/270 时与所选档位宽高互换。
+            setStatusText(QStringLiteral("DLNA 投送已开始：%1 · 输出 %2x%3")
+                              .arg(device.name.isEmpty() ? device.host : device.name)
+                              .arg(config.width)
+                              .arg(config.height));
         }
     } else {
         error = QStringLiteral("该设备类型暂不支持投送");
