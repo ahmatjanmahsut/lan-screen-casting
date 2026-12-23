@@ -3483,9 +3483,59 @@ void testUpdateReleaseListPick() {
     check(!bad.found && !bad.error.isEmpty(), QStringLiteral("非数组响应解析为失败"), bad.error);
 }
 
+void testUpdateProxyFallback() {
+    std::printf("\n== 在线更新：GitHub 代理候选与 releases.atom 回退 ==\n");
+    const QStringList prefixes = UpdateChecker::proxyPrefixes();
+    check(prefixes.contains(QStringLiteral("https://gh-proxy.com/")) &&
+              prefixes.contains(QStringLiteral("https://ghproxy.net/")),
+          QStringLiteral("内置 ghproxy 风格代理前缀"), prefixes.join(QLatin1Char(',')));
+    const QStringList api = UpdateChecker::apiUrlCandidates();
+    check(api.size() == prefixes.size() + 1 && api.first() == UpdateChecker::releaseApiUrl() &&
+              api.at(1) == prefixes.first() + UpdateChecker::releaseApiUrl(),
+          QStringLiteral("API 候选：直连在前，其后代理+API"), QString::number(api.size()));
+    const QString direct = QStringLiteral(
+        "https://github.com/ahmatjanmahsut/lan-screen-casting/releases/download/windows-v1.5.1/LanScreen-Setup-1.5.1.exe");
+    const QStringList dl = UpdateChecker::downloadUrlCandidates(direct);
+    check(dl.size() == prefixes.size() + 1 && dl.first() == direct &&
+              dl.at(1) == prefixes.first() + direct,
+          QStringLiteral("下载候选：直连在前，其后代理+直链"), QString::number(dl.size()));
+    check(UpdateChecker::downloadUrlCandidates(QString()).isEmpty(),
+          QStringLiteral("空下载地址无候选"));
+
+    const QByteArray atom = QByteArray(R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/123456/android-v1.2.2</id>
+    <title>LanScreen TV 1.2.2</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/123456/windows-v1.5.2</id>
+    <title>LanScreen Windows 1.5.2</title>
+  </entry>
+</feed>)XML");
+    bool valid = false;
+    const UpdateRelease rel = UpdateChecker::parseReleaseAtom(atom, &valid);
+    check(valid && rel.found && rel.version == QStringLiteral("1.5.2") &&
+              rel.downloadUrl ==
+                  QStringLiteral("https://github.com/ahmatjanmahsut/lan-screen-casting/releases/download/windows-v1.5.2/LanScreen-Setup-1.5.2.exe") &&
+              rel.assetSize == -1,
+          QStringLiteral("atom 回退：跳过 android，取 windows-v tag 并按约定拼直链"),
+          rel.downloadUrl);
+    bool valid2 = false;
+    const UpdateRelease none = UpdateChecker::parseReleaseAtom(
+        QByteArrayLiteral("<feed><entry><id>tag:github.com,2008:Repository/1/android-v1.2.2</id></entry></feed>"),
+        &valid2);
+    check(valid2 && !none.found && none.error.isEmpty(),
+          QStringLiteral("atom 无 windows entry → 有效 feed 且无更新"), none.error);
+    bool valid3 = false;
+    const UpdateRelease bad =
+        UpdateChecker::parseReleaseAtom(QByteArrayLiteral("<html>not xml"), &valid3);
+    check(!valid3 && !bad.found && !bad.error.isEmpty(),
+          QStringLiteral("非法 atom → feedValid=false 以便换下一候选"), bad.error);
+}
+
 // ---------------------------------------------------------------- ABR 计数换算
-void testQosMath() {
-    std::printf("\n== ABR 丢包计数换算（乱序回退不得当成计数器重置） ==\n");
+void testQosMath() {    std::printf("\n== ABR 丢包计数换算（乱序回退不得当成计数器重置） ==\n");
 
     // 真机 991‰ 假丢包：TV 累计 lost 从 5000 回退到 4999（UDP 乱序），
     // 旧实现取 4999 当窗口丢包；新实现增量必须是 0。
@@ -4674,6 +4724,7 @@ int main(int argc, char* argv[]) {
     testUpdateVersionCompare();
     testUpdateAssetPick();
     testUpdateReleaseListPick();
+    testUpdateProxyFallback();
     testQosMath();
     testDisplayMode();
     testCapture(skipCapture);

@@ -1,5 +1,6 @@
 #include "update/UpdateChecker.h"
 
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -10,9 +11,16 @@
 #include <QRegularExpression>
 #include <QStringList>
 #include <QUrl>
+#include <QXmlStreamReader>
 
 namespace lsc {
 namespace {
+
+constexpr qint64 kAttemptTimeoutMs = 6000;    // 单个候选（直连/镜像）超时
+constexpr qint64 kOverallBudgetMs = 30000;    // 一轮检查总预算（多候选回退）
+
+const QString kRepoBase = QStringLiteral(
+    "https://github.com/ahmatjanmahsut/lan-screen-casting");
 
 // 取版本段的前导数字（"0-beta" -> 0），非数字视为 0。
 qint64 segmentValue(const QString& segment) {
@@ -47,11 +55,80 @@ QString UpdateChecker::releaseApiUrl() {
         "https://api.github.com/repos/ahmatjanmahsut/lan-screen-casting/releases?per_page=30");
 }
 
+QStringList UpdateChecker::proxyPrefixes() {
+    // ghproxy 风格前缀：把原始 GitHub URL 整段接在前缀后（例如
+    // https://gh-proxy.com/https://github.com/.../releases/download/...）。
+    // 可用环境变量 LSC_GH_PROXY（逗号/分号分隔）前置自定义/自建镜像。
+    QStringList out;
+    const QString env = qEnvironmentVariable("LSC_GH_PROXY").trimmed();
+    if (!env.isEmpty()) {
+        const QStringList parts = env.split(QRegularExpression(QStringLiteral("[,;\\s]+")),
+                                            Qt::SkipEmptyParts);
+        for (QString p : parts) {
+            p = p.trimmed();
+            if (p.isEmpty()) continue;
+            if (!p.endsWith(QLatin1Char('/'))) p += QLatin1Char('/');
+            if (!out.contains(p)) out.append(p);
+        }
+    }
+    static const char* const kDefaults[] = {
+        "https://gh-proxy.com/",
+        "https://ghproxy.net/",
+        "https://ghfast.top/",
+        "https://github.moeyy.xyz/",
+        "https://gh.llkk.cc/",
+    };
+    for (const char* p : kDefaults) {
+        const QString prefix = QString::fromLatin1(p);
+        if (!out.contains(prefix)) out.append(prefix);
+    }
+    return out;
+}
+
+QStringList UpdateChecker::apiUrlCandidates() {
+    const QString api = releaseApiUrl();
+    QStringList out{api};
+    for (const QString& prefix : proxyPrefixes()) {
+        const QString u = prefix + api;
+        if (!out.contains(u)) out.append(u);
+    }
+    return out;
+}
+
+QString UpdateChecker::releasesAtomUrl() {
+    return kRepoBase + QStringLiteral("/releases.atom");
+}
+
+QStringList UpdateChecker::atomUrlCandidates() {
+    const QString atom = releasesAtomUrl();
+    QStringList out{atom};
+    for (const QString& prefix : proxyPrefixes()) {
+        const QString u = prefix + atom;
+        if (!out.contains(u)) out.append(u);
+    }
+    return out;
+}
+
+QString UpdateChecker::releaseDownloadUrl(const QString& tag, const QString& assetName) {
+    return kRepoBase + QStringLiteral("/releases/download/") + tag + QLatin1Char('/') + assetName;
+}
+
+QStringList UpdateChecker::downloadUrlCandidates(const QString& directUrl) {
+    const QUrl url(directUrl);
+    if (directUrl.isEmpty() || !url.isValid()) return {};
+    QStringList out{directUrl};
+    for (const QString& prefix : proxyPrefixes()) {
+        const QString u = prefix + directUrl;
+        if (!out.contains(u)) out.append(u);
+    }
+    return out;
+}
+
 QString UpdateChecker::currentVersion() {
 #ifdef LSC_APP_VERSION
     return QStringLiteral(LSC_APP_VERSION);
 #else
-    return QStringLiteral("1.5.1");
+    return QStringLiteral("1.5.2");
 #endif
 }
 
@@ -192,42 +269,172 @@ UpdateRelease UpdateChecker::pickWindowsRelease(const QByteArray& json, QString*
     return none;
 }
 
+UpdateRelease UpdateChecker::parseReleaseAtom(const QByteArray& xml, bool* feedValid,
+                                              QString* error) {
+    if (feedValid) *feedValid = false;
+    UpdateRelease none;
+    auto fail = [&none, error](const QString& message) {
+        none.found = false;
+        none.error = message;
+        if (error) *error = message;
+        return none;
+    };
+    if (xml.isEmpty()) return fail(QStringLiteral("releases.atom 响应为空"));
+
+    QXmlStreamReader reader(xml);
+    bool sawFeed = false;
+    bool inEntry = false;
+    QString entryTag;
+    while (!reader.atEnd()) {
+        reader.readNext();
+        if (reader.isStartElement()) {
+            const QString name = reader.name().toString();
+            if (name == QLatin1String("feed")) {
+                sawFeed = true;
+            } else if (name == QLatin1String("entry")) {
+                inEntry = true;
+                entryTag.clear();
+            } else if (inEntry && entryTag.isEmpty() && name == QLatin1String("id")) {
+                // GitHub releases.atom entry id: tag:github.com,2008:Repository/<id>/<tag>
+                const QString id = reader.readElementText().trimmed();
+                const int slash = id.lastIndexOf(QLatin1Char('/'));
+                if (slash >= 0) entryTag = id.mid(slash + 1);
+            }
+        } else if (reader.isEndElement()) {
+            const QString name = reader.name().toString();
+            if (name == QLatin1String("entry") && inEntry) {
+                inEntry = false;
+                if (!entryTag.startsWith(QStringLiteral("windows-v"), Qt::CaseInsensitive)) {
+                    continue;
+                }
+                const QString version = versionFromTag(entryTag);
+                if (version.isEmpty()) continue;
+                UpdateRelease rel;
+                rel.found = true;
+                rel.version = version;
+                rel.assetName = QStringLiteral("LanScreen-Setup-%1.exe").arg(version);
+                rel.downloadUrl = releaseDownloadUrl(entryTag, rel.assetName);
+                rel.assetSize = -1;
+                rel.error.clear();
+                if (feedValid) *feedValid = true;
+                if (error) error->clear();
+                return rel;
+            }
+        }
+    }
+    if (reader.hasError() || !sawFeed) {
+        return fail(QStringLiteral("releases.atom 解析失败：%1").arg(reader.errorString()));
+    }
+    if (feedValid) *feedValid = true;
+    // feed 有效但没有 windows-v* entry：视为暂无可用更新（不是网络错误）
+    none.found = false;
+    none.error.clear();
+    if (error) error->clear();
+    return none;
+}
+
+void UpdateChecker::finishWithError(const QString& reason) {
+    m_inFlight = false;
+    UpdateRelease release;
+    release.error = reason;
+    emit finished(release);
+}
+
 void UpdateChecker::check() {
     if (m_inFlight) return;
     if (!m_net) m_net = new QNetworkAccessManager(this);
-
-    QNetworkRequest request{QUrl(releaseApiUrl())};
-    request.setHeader(QNetworkRequest::UserAgentHeader, userAgent());
-    request.setRawHeader("Accept", "application/vnd.github+json");
-    request.setTransferTimeout(10000);
-
+    m_apiCandidates = apiUrlCandidates();
+    m_atomCandidates = atomUrlCandidates();
+    m_stage = 0;
+    m_nextIndex = 0;
+    m_lastError.clear();
+    m_startedMs = QDateTime::currentMSecsSinceEpoch();
     m_inFlight = true;
+    requestNextCandidate();
+}
+
+void UpdateChecker::requestNextCandidate() {
+    if (!m_inFlight) return;
+    if (QDateTime::currentMSecsSinceEpoch() - m_startedMs > kOverallBudgetMs) {
+        finishWithError(QStringLiteral("检查更新超时（直连与镜像均失败）%1")
+                            .arg(m_lastError.isEmpty()
+                                     ? QString()
+                                     : QStringLiteral("；最近错误：") + m_lastError));
+        return;
+    }
+    const QStringList& candidates = (m_stage == 0) ? m_apiCandidates : m_atomCandidates;
+    if (m_nextIndex >= candidates.size()) {
+        if (m_stage == 0) {
+            m_stage = 1;
+            m_nextIndex = 0;
+            requestNextCandidate();
+            return;
+        }
+        finishWithError(QStringLiteral("无法连接 GitHub 或镜像（已尝试直连与 %1 个代理）%2")
+                            .arg(QString::number(proxyPrefixes().size()),
+                                 m_lastError.isEmpty()
+                                     ? QString()
+                                     : QStringLiteral("；最近错误：") + m_lastError));
+        return;
+    }
+    const QString url = candidates.at(m_nextIndex++);
+    QNetworkRequest request{QUrl(url)};
+    request.setHeader(QNetworkRequest::UserAgentHeader, userAgent());
+    request.setRawHeader("Accept", m_stage == 0 ? "application/vnd.github+json"
+                                                : "application/atom+xml");
+    request.setTransferTimeout(kAttemptTimeoutMs);
     QNetworkReply* reply = m_net->get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-        reply->deleteLater();
-        m_inFlight = false;
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() { onCheckReply(reply); });
+}
 
-        const int status =
-            reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const QByteArray body = reply->readAll();
+void UpdateChecker::onCheckReply(QNetworkReply* reply) {
+    reply->deleteLater();
+    if (!m_inFlight) return;
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const QByteArray body = reply->readAll();
 
-        UpdateRelease release;
+    if (m_stage == 0) {
         // 仓库还没发过 Release：GitHub 返回 404，视为“无可用更新”，不是错误。
         if (status == 404) {
-            emit finished(release);
+            m_inFlight = false;
+            emit finished(UpdateRelease{});
             return;
         }
         if (reply->error() != QNetworkReply::NoError || status != 200) {
-            release.error = QStringLiteral("网络请求失败（HTTP %1）：%2")
-                                .arg(status)
-                                .arg(reply->errorString());
-            emit finished(release);
+            m_lastError = QStringLiteral("HTTP %1 %2").arg(status).arg(reply->errorString());
+            requestNextCandidate();
             return;
         }
-
-        release = pickWindowsRelease(body);
+        QJsonParseError parseError{};
+        const QJsonDocument doc = QJsonDocument::fromJson(body, &parseError);
+        if (doc.isNull() || !doc.isArray()) {
+            // 代理返回了 HTML/错误页/非列表 JSON：换下一候选
+            m_lastError = QStringLiteral("响应不是 Releases JSON（%1）")
+                              .arg(parseError.errorString());
+            requestNextCandidate();
+            return;
+        }
+        const UpdateRelease release = pickWindowsRelease(body);
+        m_inFlight = false;
         emit finished(release);
-    });
+        return;
+    }
+
+    // releases.atom 回退
+    if (reply->error() != QNetworkReply::NoError || status != 200) {
+        m_lastError = QStringLiteral("atom HTTP %1 %2").arg(status).arg(reply->errorString());
+        requestNextCandidate();
+        return;
+    }
+    bool feedValid = false;
+    const UpdateRelease release = parseReleaseAtom(body, &feedValid);
+    if (!feedValid) {
+        m_lastError = release.error;
+        requestNextCandidate();
+        return;
+    }
+    m_inFlight = false;
+    emit finished(release);
 }
 
 }  // namespace lsc

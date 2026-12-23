@@ -61,6 +61,9 @@ class UpdateDownloader(private val context: Context) {
     /**
      * 同步下载 [url] 到 getExternalCacheDir()/update.apk。必须在子线程调用。
      * 成功返回目标文件；失败抛 [DownloadException] 并清理残留。
+     *
+     * 国内网络回退：直连失败（网络错误 / 非 200 / 长度不符）依次尝试
+     * ghproxy 等镜像（UpdateMirrors.downloadCandidates）；每次候选都从零写并清理残留。
      */
     @Throws(IOException::class)
     fun download(url: String, listener: ProgressListener? = null): File {
@@ -71,6 +74,38 @@ class UpdateDownloader(private val context: Context) {
         // 上一轮残留（半截 APK 或旧标记）一律先清
         cleanup(target, marker)
 
+        val candidates = UpdateMirrors.downloadCandidates(url)
+        if (candidates.isEmpty()) {
+            throw DownloadException.Network(IOException("下载地址为空"))
+        }
+        var last: IOException? = null
+        for ((index, candidate) in candidates.withIndex()) {
+            if (index > 0) listener?.onProgress(0, 0)   // 换镜像：进度归零
+            try {
+                cleanup(target, marker)
+                return downloadOnce(candidate, target, marker, listener)
+            } catch (e: DownloadException) {
+                cleanup(target, marker)
+                last = e
+                Log.w(TAG, "下载失败（候选 ${index + 1}/${candidates.size}）: ${e.message}")
+            } catch (e: IOException) {
+                cleanup(target, marker)
+                last = DownloadException.Network(e)
+                Log.w(TAG, "下载失败（候选 ${index + 1}/${candidates.size}）: ${e.message}")
+            }
+        }
+        cleanup(target, marker)
+        throw last ?: DownloadException.Network(IOException("下载失败"))
+    }
+
+    /** 单候选下载（直连或某个镜像）：成功写 marker 并返回文件，失败抛异常由外层换候选 */
+    @Throws(IOException::class)
+    private fun downloadOnce(
+        url: String,
+        target: File,
+        marker: File,
+        listener: ProgressListener?,
+    ): File {
         var conn: HttpURLConnection? = null
         try {
             conn = URL(url).openConnection() as HttpURLConnection
@@ -108,10 +143,10 @@ class UpdateDownloader(private val context: Context) {
             Log.i(TAG, "APK 下载完成：$written 字节 → ${target.absolutePath}")
             return target
         } catch (e: DownloadException) {
-            cleanup(target, marker)
             throw e
+        } catch (e: IOException) {
+            throw DownloadException.Network(e)
         } catch (e: Exception) {
-            cleanup(target, marker)
             throw DownloadException.Network(e)
         } finally {
             conn?.disconnect()

@@ -5,10 +5,14 @@
 // 安装包内部版本信息由 NSIS 脚本决定，与文件名无关）。
 // 校验：下载完成后文件字节数必须与 Release API 的 asset size（或 HTTP
 // Content-Length）一致，否则删掉半成品并报失败。
+//
+// 国内网络回退：直连 GitHub 失败（网络错误 / HTTP 非 200 / 大小不符）时，
+// 自动按 ghproxy 代理前缀重试（UpdateChecker::downloadUrlCandidates）。
 
 #include <QFile>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QUrl>
 
 class QNetworkAccessManager;
@@ -40,15 +44,19 @@ signals:
     void failed(const QString& reason);
 
 private:
-    void failWith(const QString& reason);
+    void startNextAttempt();
     void cleanup();
+    void abandonCurrentAttempt();
 
     QNetworkAccessManager* m_net = nullptr;
     QNetworkReply* m_reply = nullptr;
     QFile m_file;
     QString m_targetPath;
+    QStringList m_candidates;
+    int m_nextCandidate = 0;
     qint64 m_expectedSize = -1;
     qint64 m_written = 0;
+    QString m_lastError;
 };
 
 }  // namespace lsc

@@ -45,9 +45,12 @@ object UpdateChecker {
     private const val PER_PAGE_PARAM = "?per_page=30"
     private const val MAX_PAGES = 3
 
-    /** 网络超时（毫秒）：启动检查在子线程且静默失败，超时不能拖死 UI */
-    private const val CONNECT_TIMEOUT_MS = 10_000
-    private const val READ_TIMEOUT_MS = 10_000
+    /** 单候选（直连或某个镜像）的连接/读取超时：失败要尽快换下一个 */
+    private const val CONNECT_TIMEOUT_MS = 6_000
+    private const val READ_TIMEOUT_MS = 6_000
+
+    /** 一轮检查总预算：多候选（直连 + 代理 + atom 回退）累计超时即放弃 */
+    private const val TOTAL_BUDGET_MS = 30_000
 
     /** 检查结果三态：调用方据此区分「有更新」「无更新」「检查失败」（失败要提示稍后再试） */
     sealed class CheckOutcome {
@@ -84,37 +87,122 @@ object UpdateChecker {
     /**
      * 检查更新。必须在子线程调用（同步网络 IO）。
      * 网络与解析全部包进 try：任何异常都不外泄（调用方协程里没有兜底 catch）。
+     *
+     * 回退顺序（国内网络无法直连 GitHub）：
+     * 1) GitHub API：直连 → 各 ghproxy 代理前缀 + API；
+     * 2) releases.atom：直连 → 各 ghproxy 代理前缀 + atom（API 均不可达时兜底，
+     *    只取最新 tag 并按约定拼 APK 直链：releases/download/<tag>/app-release.apk）。
      */
     fun check(currentVersion: String): CheckOutcome {
-        return try {
-            val json = findAndroidReleaseJson()
-            parse(json, currentVersion)?.let {
-                CheckOutcome.Available(it.version, it.tagName, it.apkUrl)
-            } ?: CheckOutcome.UpToDate
-        } catch (t: Exception) {
-            // 无网 / DNS 失败 / GitHub 不可达 / 解析异常
-            Log.w(TAG, "检查更新失败: ${t.javaClass.simpleName}: ${t.message}")
-            CheckOutcome.Failed(t.message ?: t.javaClass.simpleName)
+        val startedAt = System.currentTimeMillis()
+        var lastError: Exception? = null
+        // 1) GitHub API（直连 + 代理）
+        for (base in UpdateMirrors.ATTEMPT_BASES) {
+            if (System.currentTimeMillis() - startedAt > TOTAL_BUDGET_MS) break
+            try {
+                val json = findAndroidReleaseJson(base)
+                parse(json, currentVersion)?.let {
+                    return CheckOutcome.Available(it.version, it.tagName, it.apkUrl)
+                } ?: return CheckOutcome.UpToDate
+            } catch (t: Exception) {
+                lastError = t
+                Log.w(TAG, "检查更新 API 失败（base=${base.ifEmpty { "direct" }}）: " +
+                    "${t.javaClass.simpleName}: ${t.message}")
+            }
         }
+        // 2) releases.atom 回退（直连 + 代理）
+        for (base in UpdateMirrors.ATTEMPT_BASES) {
+            if (System.currentTimeMillis() - startedAt > TOTAL_BUDGET_MS) break
+            try {
+                val xml = fetchText(UpdateMirrors.atomUrl(base))
+                val tag = pickAtomTag(xml, "android-v") ?: return CheckOutcome.UpToDate
+                val version = tagToVersion(tag) ?: return CheckOutcome.UpToDate
+                val cmp = compareVersions(version, currentVersion) ?: return CheckOutcome.UpToDate
+                if (cmp <= 0) return CheckOutcome.UpToDate
+                return CheckOutcome.Available(
+                    version = version,
+                    tagName = tag,
+                    apkUrl = UpdateMirrors.assetUrl(tag, "app-release.apk"),
+                )
+            } catch (t: Exception) {
+                lastError = t
+                Log.w(TAG, "检查更新 atom 失败（base=${base.ifEmpty { "direct" }}）: " +
+                    "${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+        return CheckOutcome.Failed(
+            lastError?.message ?: "直连 GitHub 与镜像均不可用（可检查网络后重试）",
+        )
     }
 
     /**
      * GET /releases 列表，找出第一个 tag 以 "android-v" 开头的 release 的原始 JSON 文本
      * （按 GitHub 返回顺序，即最新优先；首页没有则按 Link rel=next 翻页，上限 MAX_PAGES）。
-     * 找不到 / 网络失败 / 超时抛异常，由 [check] 收敛为 Failed。
+     * base 为空串表示直连；非空为代理前缀（如 https://gh-proxy.com/）。
+     * 找不到 / 网络失败 / 超时抛异常，由 [check] 收敛为 Failed/继续下一候选。
      */
     @Throws(IOException::class)
-    private fun findAndroidReleaseJson(): String {
-        var url = RELEASES_LIST_URL + PER_PAGE_PARAM
+    private fun findAndroidReleaseJson(base: String): String {
+        var url = UpdateMirrors.apiUrl(base) + PER_PAGE_PARAM
         // repeat 是 lambda 不是循环体，不能用 break —— 用 for 循环
         for (page in 0 until MAX_PAGES) {
             val (body, next) = fetchWithLinkHeader(url)
             val seg = pickAndroidRelease(body)
             if (seg != null) return seg
             if (next == null) break
-            url = next
+            // 代理返回的 Link 仍是 api.github.com 绝对地址：继续套用当前前缀
+            url = if (next.startsWith("https://") || next.startsWith("http://")) {
+                base + next
+            } else {
+                URL(URL(url), next).toString()
+            }
         }
         throw IOException("no android-v* release found")
+    }
+
+    /** GET 纯文本（releases.atom 用）；非 200 / IO 异常抛出，由 [check] 换下一候选 */
+    @Throws(IOException::class)
+    private fun fetchText(url: String): String {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "LanScreen-TV")
+            setRequestProperty("Accept", "application/atom+xml")
+        }
+        try {
+            val code = conn.responseCode
+            if (code != HttpURLConnection.HTTP_OK) throw IOException("HTTP $code")
+            return conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * 从 GitHub releases.atom 中取第一个以 [prefix] 开头的 release tag。
+     * entry id 形如 `tag:github.com,2008:Repository/<repoId>/<tag>`（最新 entry 在前）。
+     */
+    fun pickAtomTag(xml: String, prefix: String): String? {
+        var pos = 0
+        while (true) {
+            val entryStart = xml.indexOf("<entry", pos)
+            if (entryStart < 0) return null
+            val entryEnd = xml.indexOf("</entry>", entryStart)
+            if (entryEnd < 0) return null
+            pos = entryEnd + "</entry>".length
+            val entry = xml.substring(entryStart, entryEnd)
+            val idStart = entry.indexOf("<id>")
+            if (idStart < 0) continue
+            val idEnd = entry.indexOf("</id>", idStart)
+            if (idEnd < 0) continue
+            val id = entry.substring(idStart + 4, idEnd).trim()
+            val slash = id.lastIndexOf('/')
+            if (slash < 0) continue
+            val tag = id.substring(slash + 1)
+            if (tag.startsWith(prefix)) return tag
+        }
     }
 
     /** 在一页 /releases JSON 里按顺序找第一个 "tag_name":"android-v..." 的 release 对象 */

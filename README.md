@@ -7,11 +7,12 @@
 
 | 端 | 版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.5.1` | [`LanScreen-Setup-1.5.1.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.1) |
-| Android TV 客户端 | `1.2.1`（versionCode 25） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.2.1) |
+| Windows 服务端 | `1.5.2` | [`LanScreen-Setup-1.5.2.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.2) |
+| Android TV 客户端 | `1.2.2`（versionCode 26） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.2.2) |
 
 两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
-（不用跨平台共享的 `releases/latest`），更新包可覆盖安装。两端独立发布，但涉及跨端协议/解码修复时需配对升级，
+（不用跨平台共享的 `releases/latest`），更新包可覆盖安装。**国内网络无法直连 GitHub 时**，两端检查更新与下载
+安装包都会自动回退 ghproxy 风格镜像（Windows 端可用环境变量 `LSC_GH_PROXY` 前置自定义镜像前缀，逗号/分号分隔）。两端独立发布，但涉及跨端协议/解码修复时需配对升级，
 例如黑屏修复链 TV ≥ 1.1.4 + PC ≥ 1.3.6、重连与 ABR 修复链 TV ≥ 1.1.5 + PC ≥ 1.3.7/1.3.9。
 
 ---
