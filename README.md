@@ -7,7 +7,7 @@
 
 | 端 | 版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.5.2` | [`LanScreen-Setup-1.5.2.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.2) |
+| Windows 服务端 | `1.5.3` | [`LanScreen-Setup-1.5.3.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.3) |
 | Android TV 客户端 | `1.2.2`（versionCode 26） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.2.2) |
 
 两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
