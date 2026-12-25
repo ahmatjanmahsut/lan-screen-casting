@@ -86,8 +86,6 @@ class PlaybackActivity : AppCompatActivity() {
     private lateinit var statBitrate: TextView
     private lateinit var rxStatus: TextView
     private lateinit var osdPrompt: View
-    /** 原鼠标控制模式指示器（布局仍带该 id）；副屏模式已关闭输入回传，恒隐藏 */
-    private lateinit var controlIndicator: TextView
 
     private lateinit var pinStore: ServerPinStore
     private lateinit var settings: SettingsStore
@@ -206,7 +204,6 @@ class PlaybackActivity : AppCompatActivity() {
         statBitrate = findViewById(R.id.stat_bitrate)
         rxStatus = findViewById(R.id.rx_status)
         osdPrompt = findViewById(R.id.osd_prompt)
-        controlIndicator = findViewById(R.id.control_indicator)
 
         val store = KeystoreAeadStore.getInstance(applicationContext)
         pinStore = ServerPinStore(store)
@@ -886,7 +883,6 @@ class PlaybackActivity : AppCompatActivity() {
         lastRxLogMs = 0L
         overlay.visibility = View.VISIBLE
         btnRetry.visibility = View.GONE
-        controlIndicator.visibility = View.GONE
         // 复核修复：隐藏统计条并取消其淡出动画、清空文案 —— 否则旧会话的统计数字会
         // 残留在新会话的连接/配对界面上且不再刷新
         statsBar.animate().cancel()

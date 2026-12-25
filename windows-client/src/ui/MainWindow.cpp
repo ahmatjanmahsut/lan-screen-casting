@@ -356,10 +356,6 @@ QWidget* MainWindow::buildToolbar(QWidget* parent) {
     m_discoverable->setFont(Theme::font(TypeToken::Body));
     m_discoverable->setChecked(true);
     layout->addWidget(m_discoverable);
-
-    m_pauseInput = new QCheckBox(QStringLiteral("暂停接受输入"), bar);
-    m_pauseInput->setFont(Theme::font(TypeToken::Body));
-    layout->addWidget(m_pauseInput);
     layout->addStretch(1);
 
     // 采集后端标识（DXGI / GDI），RDP 会话回退 GDI 时用户可一眼看到
@@ -380,13 +376,6 @@ QWidget* MainWindow::buildToolbar(QWidget* parent) {
             m_discoverSwitch->setChecked(on);
         }
         emit discoverableToggled(on);
-    });
-    connect(m_pauseInput, &QCheckBox::toggled, this, [this](bool paused) {
-        if (m_pauseSwitch) {
-            QSignalBlocker blocker(m_pauseSwitch);
-            m_pauseSwitch->setChecked(paused);
-        }
-        emit inputPauseToggled(paused);
     });
     return bar;
 }
@@ -907,20 +896,8 @@ QWidget* MainWindow::buildSettingsPage() {
         emit discoverableToggled(on);
     });
 
-    m_pauseSwitch = new ToggleSwitch;
-    m_pauseSwitch->setChecked(m_orchestrator && m_orchestrator->inputPaused());
-    auto* pauseRow = new SettingRow(
-        QStringLiteral("暂停接受输入"),
-        QStringLiteral("仍可投屏，但忽略电视端的键鼠/遥控器输入。"), m_pauseSwitch);
-    pauseRow->setActivator([this]() { m_pauseSwitch->toggle(); });
-    connect(m_pauseSwitch, &QAbstractButton::toggled, this, [this](bool paused) {
-        if (m_pauseInput) {
-            QSignalBlocker blocker(m_pauseInput);
-            m_pauseInput->setChecked(paused);
-        }
-        emit inputPauseToggled(paused);
-    });
-
+    // 「暂停接受输入」开关已撤下：TV 端输入回传已移除（副屏只显示），
+    // Windows 输入注入属 W16 未实现——保留开关只会误导用户以为键鼠能过去。
     m_portValue = makeLabel(QStringLiteral("—"), QStringLiteral("Caption"), TypeToken::Caption);
     auto* portsRow = new SettingRow(
         QStringLiteral("端口"), QStringLiteral("实际绑定值（端口冲突时自动回退）。"), m_portValue);
@@ -1008,7 +985,7 @@ QWidget* MainWindow::buildSettingsPage() {
     layout->addWidget(buildSettingsGroup(
         QStringLiteral("通用"), {themeRow, autoStartRow, startMinRow}, content));
     layout->addWidget(buildSettingsGroup(
-        QStringLiteral("网络"), {discoverRow, pauseRow, portsRow}, content));
+        QStringLiteral("网络"), {discoverRow, portsRow}, content));
     layout->addWidget(buildSettingsGroup(
         QStringLiteral("配对"), {pairedRow, manageRow, clearRow}, content));
     layout->addWidget(buildSettingsGroup(
@@ -1265,10 +1242,6 @@ void MainWindow::refreshSettingsState() {
         if (m_discoverSwitch) {
             QSignalBlocker blocker(m_discoverSwitch);
             m_discoverSwitch->setChecked(m_orchestrator->isDiscoverable());
-        }
-        if (m_pauseSwitch) {
-            QSignalBlocker blocker(m_pauseSwitch);
-            m_pauseSwitch->setChecked(m_orchestrator->inputPaused());
         }
     }
     if (m_pairedCount && m_registry) {
@@ -1663,18 +1636,6 @@ void MainWindow::setDiscoverableChecked(bool on) {
     if (m_discoverSwitch) {
         QSignalBlocker blocker(m_discoverSwitch);
         m_discoverSwitch->setChecked(on);
-    }
-    refreshSettingsState();
-}
-
-void MainWindow::setInputPausedChecked(bool on) {
-    if (m_pauseInput) {
-        QSignalBlocker blocker(m_pauseInput);
-        m_pauseInput->setChecked(on);
-    }
-    if (m_pauseSwitch) {
-        QSignalBlocker blocker(m_pauseSwitch);
-        m_pauseSwitch->setChecked(on);
     }
     refreshSettingsState();
 }

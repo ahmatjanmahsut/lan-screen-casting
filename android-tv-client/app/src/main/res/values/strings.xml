@@ -83,11 +83,8 @@
     <string name="playback_source_lost">源已丢失</string>
     <string name="playback_reconnecting">连接断开，%1$d 秒后重试</string>
     <string name="playback_retry_now">立即重试</string>
-    <string name="playback_release_input">退出控制模式</string>
-    <string name="playback_controlling">正在控制电脑键盘鼠标</string>
     <string name="playback_quality">画质</string>
     <string name="playback_stats">统计</string>
-    <string name="playback_mouse_mode">鼠标模式</string>
     <string name="playback_decoder_fail">解码器异常，已降级重试</string>
     <string name="playback_disconnected">已断开</string>
     <string name="playback_media_bind_fail">媒体端口绑定失败（可能被占用）</string>
@@ -103,8 +100,8 @@
     <string name="playback_rx_status">rx=%1$d fps=%2$d</string>
     <string name="playback_rx_status_idle">rx=0 fps=0</string>
 
-    <!-- C15 OSD 提示（§6.15，文案固定） -->
-    <string name="osd_hint_playback">方向键 移动 · OK 确认 · 返回 退出</string>
+    <!-- C15 OSD 提示（§6.15）：副屏只显示，按键语义与 PlaybackActivity.onKeyDown 一致 -->
+    <string name="osd_hint_playback">OK 统计 · 返回 退出</string>
     <string name="osd_hint_pairing">OK 继续 · 返回 取消</string>
 
     <!-- 画质 -->
@@ -147,7 +144,7 @@
     <string name="settings_forget">忘记这台电脑</string>
     <string name="settings_clear_pairing">清除所有配对</string>
     <string name="settings_about">关于</string>
-    <string name="settings_desc">LanScreen 局域网副屏 v1.0\n纯局域网传输，无账号无云端\n端口 47820-47824（未在 IANA 注册）</string>
+    <string name="settings_desc">LanScreen 局域网副屏 v%1$s\n纯局域网传输，无账号无云端\n端口 47820-47825（未在 IANA 注册）· 诊断日志上传 47890</string>
     <string name="settings_group_connection">连接</string>
     <string name="settings_group_display">显示</string>
     <string name="settings_group_audio">音频</string>
@@ -185,9 +182,6 @@
 
     <!-- 统计浮层（保留旧格式，供 Playback 使用） -->
     <string name="stats_format">fps:%1$d  码率:%2$d kbps  RTT:%3$d ms  丢包:%4$d‰  解码:%5$d ms  抖动:%6$d ms</string>
-
-    <!-- 输入 -->
-    <string name="mouse_mode_hint">方向键移动鼠标，OK 为左键单击，长按 OK 拖动，返回键退出</string>
 
     <!-- 副屏接收（PC 主动投送）：前台服务通知 + 渠道 -->
     <string name="receiver_channel_name">副屏接收服务</string>

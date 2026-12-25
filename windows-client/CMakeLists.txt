@@ -110,6 +110,7 @@ target_link_libraries(lsc_core PUBLIC
     mf
     bcrypt
     crypt32
+    wintrust   # 更新包 Authenticode 验签（UpdateDownloader::verifyAuthenticode）
     ole32
     dwmapi
     ws2_32
@@ -167,6 +168,10 @@ set_target_properties(lsc_vdd_helper PROPERTIES
 if(LSC_BUILD_SELFTEST)
     add_executable(lsc_selftest tests/selftest_main.cpp)
     target_link_libraries(lsc_selftest PRIVATE lsc_core)
+    # 共享向量一致性门禁：与 Android VectorsTest / shared-protocol/cpp ctest 同源。
+    # 非 ASCII 检出路径可用 --vectors=<ASCII 路径> 覆盖。
+    target_compile_definitions(lsc_selftest PRIVATE
+        LSC_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../shared-protocol/vectors")
 endif()
 
 # FFmpeg 运行库拷贝（若使用预编译 shared 版本）

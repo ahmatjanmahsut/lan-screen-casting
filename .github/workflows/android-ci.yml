@@ -84,10 +84,20 @@ jobs:
           name: app-release-apk
           path: dist
 
+      # 更新包完整性信任锚：SHA256SUMS.txt 与 APK 同 release 发布，
+      # TV 更新器下载后据此做 SHA-256 校验（UpdateDownloader.verifySha256）。
+      - name: Compute APK SHA-256
+        run: |
+          cd dist
+          sha256sum app-release.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Attach APK to release
         uses: softprops/action-gh-release@v2
         with:
           # 不传 tag_name：由触发 tag（GITHUB_REF）自动定位/创建对应 release
-          files: dist/app-release.apk
+          files: |
+            dist/app-release.apk
+            dist/SHA256SUMS.txt
           prerelease: false
           fail_on_unmatched_files: true

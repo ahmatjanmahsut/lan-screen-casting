@@ -13,6 +13,10 @@ on:
 env:
   APP_VERSION: '1.5.5'
   QT_VERSION: '6.7.2'
+  # 可选 Authenticode 签名（docs/code-signing.md）：配置这两个 secret 后自动签名；
+  # 未配置时跳过签名步骤，更新器按 SHA-256 + 大小校验放行未签名包。
+  WIN_SIGN_CERT_PFX_BASE64: ${{ secrets.WIN_SIGN_CERT_PFX_BASE64 }}
+  WIN_SIGN_PASSWORD: ${{ secrets.WIN_SIGN_PASSWORD }}
 
 permissions:
   contents: write   # softprops/action-gh-release 需要
@@ -41,6 +45,18 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      # 一致性门禁：shared-protocol/cpp 独立库 + ctest（含读共享 vectors 的
+      # protocol_vectors）。与 Android VectorsTest 共用同一份 vectors，双端逐字节对齐。
+      - name: Shared protocol conformance (ctest)
+        run: |
+          cmake -S shared-protocol/cpp -B build-protocol -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release -DLSC_PROTOCOL_BUILD_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { throw "shared-protocol 配置失败: $LASTEXITCODE" }
+          cmake --build build-protocol
+          if ($LASTEXITCODE -ne 0) { throw "shared-protocol 构建失败: $LASTEXITCODE" }
+          ctest --test-dir build-protocol --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "shared-protocol ctest 失败: $LASTEXITCODE" }
 
       - name: Add Qt to PATH
         run: |
@@ -74,6 +90,23 @@ jobs:
 
       - name: Build
         run: cmake --build build --config Release
+
+      # 可选：Authenticode 签名主程序与 VDD 辅助服务（在 windeployqt/NSIS 之前，
+      # 保证 payload 与安装包内都是已签名二进制）。未配置证书 secret 时跳过。
+      - name: Sign executables (optional)
+        if: env.WIN_SIGN_CERT_PFX_BASE64 != ''
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'lanscreen-sign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WIN_SIGN_CERT_PFX_BASE64))
+          try {
+            foreach ($exe in @('.\build\lanscreen.exe', '.\build\lsc_vdd_helper.exe')) {
+              & signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 `
+                /f $pfx /p $env:WIN_SIGN_PASSWORD $exe
+              if ($LASTEXITCODE -ne 0) { throw "signtool 失败: $exe ($LASTEXITCODE)" }
+            }
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
 
       # CI 没有 GPU/显示器：跳过采集与编码，其余（协议/密码学/布局/控制闭环）照常跑。
       - name: Run self test (headless)
@@ -175,11 +208,38 @@ jobs:
           if (-not (Test-Path $exe)) { throw "安装包未生成: $exe" }
           Get-Item $exe | Format-List Name, Length
 
+      # 可选：签名安装包本体（更新器 WinVerifyTrust 验的就是它）
+      - name: Sign installer (optional)
+        if: env.WIN_SIGN_CERT_PFX_BASE64 != ''
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'lanscreen-sign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WIN_SIGN_CERT_PFX_BASE64))
+          try {
+            $exe = "windows-client/installer/LanScreen-Setup-$env:APP_VERSION.exe"
+            & signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 `
+              /f $pfx /p $env:WIN_SIGN_PASSWORD $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool 失败: $exe ($LASTEXITCODE)" }
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      # 更新包完整性信任锚：SHA256SUMS.txt 与安装包同 release 发布，
+      # 双端更新器下载后据此做 SHA-256 校验（UpdateDownloader / UpdateDownloader.kt）。
+      - name: Compute installer SHA-256
+        run: |
+          $name = "LanScreen-Setup-$env:APP_VERSION.exe"
+          $hash = (Get-FileHash "windows-client/installer/$name" -Algorithm SHA256).Hash.ToLower()
+          $sums = "windows-client/installer/SHA256SUMS.txt"
+          [IO.File]::WriteAllText($sums, "$hash  $name`n", [Text.Encoding]::ASCII)
+          Get-Content $sums
+
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: LanScreen-Setup-${{ env.APP_VERSION }}
-          path: windows-client/installer/LanScreen-Setup-${{ env.APP_VERSION }}.exe
+          path: |
+            windows-client/installer/LanScreen-Setup-${{ env.APP_VERSION }}.exe
+            windows-client/installer/SHA256SUMS.txt
           if-no-files-found: error
 
       # 在线更新（UpdateChecker）读 releases/latest，要求 asset 名 LanScreen-Setup-<版本>.exe
@@ -188,5 +248,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: LanScreen Windows ${{ env.APP_VERSION }}
-          files: windows-client/installer/LanScreen-Setup-${{ env.APP_VERSION }}.exe
+          files: |
+            windows-client/installer/LanScreen-Setup-${{ env.APP_VERSION }}.exe
+            windows-client/installer/SHA256SUMS.txt
           fail_on_unmatched_files: true

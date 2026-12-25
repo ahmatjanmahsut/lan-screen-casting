@@ -1,5 +1,5 @@
 #pragma once
-// 托盘控制器（W01）：常驻“允许被发现”“正在接受输入”状态、一键暂停输入、
+// 托盘控制器（W01）：常驻“允许被发现”“正在投屏”状态、
 // 开机自启开关（HKCU Run）、显示主窗口/退出。
 
 #include "core/Types.h"
@@ -24,15 +24,13 @@ public:
     bool isAvailable() const;
     void show();
     void setDiscoverable(bool on);
-    void setInputPaused(bool paused);
-    void setInputActive(bool active, const QString& deviceName);
+    void setStreamingActive(bool active, const QString& deviceName);
     // 采集后端提示，如 "采集：GDI（RDP 会话）"
     void setCaptureBackend(const QString& summary);
 
 signals:
     void showWindowRequested();
     void discoverableToggled(bool on);
-    void inputPauseToggled(bool paused);
     void quitRequested();
 
 private:
@@ -43,14 +41,13 @@ private:
     QWidget* m_window = nullptr;
     QSystemTrayIcon* m_tray = nullptr;
     QAction* m_discover = nullptr;
-    QAction* m_pause = nullptr;
     QAction* m_status = nullptr;
     QAction* m_captureStatus = nullptr;
     QAction* m_autoStart = nullptr;
     QAction* m_show = nullptr;
     QAction* m_quit = nullptr;
-    bool m_inputActive = false;
-    QString m_inputDeviceName;
+    bool m_streamingActive = false;
+    QString m_streamingDeviceName;
     QString m_captureSummary = QStringLiteral("采集：—");
 };
 

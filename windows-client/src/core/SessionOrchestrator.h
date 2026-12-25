@@ -161,7 +161,7 @@ signals:
     void sessionStateChanged(quint32 sessionId, lsc::SessionState state, const QString& detail);
     void sourceStateChanged(const QString& targetId, lsc::SourceState state, const QString& reason);
     void statsUpdated(quint32 sessionId, const lsc::SessionStats& stats);
-    void inputIndicatorChanged(bool active, const QString& deviceName);
+    void streamingIndicatorChanged(bool active, const QString& deviceName);
     void capacityChanged(const lsc::EncoderCapacity& capacity);
     void networkError(const QString& text);
     // 设备显示模式已切换（extend=true 扩展 / false 复制）；失败时 ok=false

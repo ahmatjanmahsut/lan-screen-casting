@@ -77,13 +77,6 @@ void TrayController::buildMenu() {
         emit discoverableToggled(on);
     });
 
-    m_pause = menu->addAction(QStringLiteral("暂停接受输入"));
-    m_pause->setCheckable(true);
-    connect(m_pause, &QAction::toggled, this, [this](bool paused) {
-        if (m_orchestrator) m_orchestrator->setInputPaused(paused);
-        emit inputPauseToggled(paused);
-    });
-
     m_autoStart = menu->addAction(QStringLiteral("开机自启"));
     m_autoStart->setCheckable(true);
     m_autoStart->setChecked(platform::autoStartEnabled());
@@ -112,19 +105,14 @@ void TrayController::setDiscoverable(bool on) {
     m_discover->setChecked(on);
 }
 
-void TrayController::setInputPaused(bool paused) {
-    if (!m_pause) return;
-    QSignalBlocker blocker(m_pause);
-    m_pause->setChecked(paused);
-}
-
-void TrayController::setInputActive(bool active, const QString& deviceName) {
-    m_inputActive = active;
-    m_inputDeviceName = deviceName;
+void TrayController::setStreamingActive(bool active, const QString& deviceName) {
+    m_streamingActive = active;
+    m_streamingDeviceName = deviceName;
     if (!m_tray) return;
     m_tray->setIcon(buildIcon(active));
     if (m_status) {
-        m_status->setText(active ? QStringLiteral("正在接受来自 %1 的输入").arg(deviceName)
+        // 副屏只显示：TV 端不回传输入，这里如实描述「投屏」而非「接受输入」。
+        m_status->setText(active ? QStringLiteral("正在向 %1 投屏").arg(deviceName)
                                  : QStringLiteral("状态：空闲"));
     }
     updateTooltip();
@@ -138,8 +126,8 @@ void TrayController::setCaptureBackend(const QString& summary) {
 
 void TrayController::updateTooltip() {
     if (!m_tray) return;
-    QString text = m_inputActive
-                       ? QStringLiteral("LanScreen — 正在接受来自 %1 的输入").arg(m_inputDeviceName)
+    QString text = m_streamingActive
+                       ? QStringLiteral("LanScreen — 正在向 %1 投屏").arg(m_streamingDeviceName)
                        : QStringLiteral("LanScreen — 局域网副屏");
     if (!m_captureSummary.isEmpty()) text += QStringLiteral("｜") + m_captureSummary;
     m_tray->setToolTip(text);

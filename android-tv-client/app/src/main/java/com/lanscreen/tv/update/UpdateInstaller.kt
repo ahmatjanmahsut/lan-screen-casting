@@ -45,6 +45,37 @@ class UpdateInstaller(private val context: Context) {
         const val ACTION_INSTALL_STATUS = "com.lanscreen.tv.UPDATE_INSTALL_STATUS"
         /** 宿主跨回调传递的 key：待安装 APK 绝对路径 */
         const val EXTRA_APK_PATH = "apk_path"
+
+        /**
+         * 签名信任锚：待装 APK 的签名证书必须与本机已安装应用一致（独立于下载镜像，
+         * 镜像即使替换 APK 也过不了这一关）。minSdk 28 → GET_SIGNING_CERTIFICATES /
+         * getPackageArchiveInfo 恒可用。APK 无效/包名不符/证书不一致返回 false，调用方拒装。
+         */
+        fun verifySigner(context: Context, apk: File): Boolean {
+            return try {
+                val pm = context.packageManager
+                val flags = android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                val archive = pm.getPackageArchiveInfo(apk.absolutePath, flags) ?: return false
+                if (archive.packageName != context.packageName) return false
+                val installed = pm.getPackageInfo(context.packageName, flags)
+                val a = archive.signingInfo ?: return false
+                val b = installed.signingInfo ?: return false
+                certFingerprints(a) == certFingerprints(b)
+            } catch (t: Throwable) {
+                Log.w(TAG, "APK 签名校验异常: ${t.message}")
+                false
+            }
+        }
+
+        /** 签名证书 SHA-256 指纹集合（多签名取 apkContentsSigners，否则含轮换历史的 history） */
+        private fun certFingerprints(si: android.content.pm.SigningInfo): Set<String> {
+            val signers = if (si.hasMultipleSigners()) si.apkContentsSigners
+                          else si.signingCertificateHistory
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            return signers.map { sig ->
+                md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+            }.toSet()
+        }
     }
 
     /** 安装结果回调（回调可能来自广播 receiver 线程，宿主需自行切主线程更新 UI） */

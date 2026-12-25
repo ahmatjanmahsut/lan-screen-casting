@@ -37,8 +37,8 @@ inline constexpr int kFeedbackHeaderSize = 20;
 // 分片载荷上限：1500B MTU - 28B(IP/UDP) - 24B(媒体头) - 16B(GCM tag) = 1432B。
 // 取 1400 留 32B 余量（PPPoE/VPN 的 1492 链路也安全）。旧版对端仍按收到的包实际长度组帧，
 // 因此新旧版本可互通（分片更少 → 同样丢包率下每帧更容易凑齐）。
-inline constexpr int kMediaPayloadMax = 1400;   // 单 UDP 分片有效载荷
-inline constexpr int kMediaDatagramMax = 1440;  // 含 24B 头 + 16B GCM tag
+inline constexpr int kMediaPayloadMax = 1160;   // 单 UDP 分片有效载荷（规范 §7：24 + 密文 ≤ 1160 + 16）
+inline constexpr int kMediaDatagramMax = 1200;  // 含 24B 头 + 16B GCM tag（规范 §7 总载荷上限）
 inline constexpr int kFeedbackDatagramMax = 512;
 inline constexpr quint32 kMaxControlBody = 1024u * 1024u;
 inline constexpr int kMaxTlvCount = 128;
@@ -519,6 +519,17 @@ struct TranscriptInput {
 };
 QByteArray transcriptHash(const TranscriptInput& in);
 QString pairingCode(const QByteArray& transcript);  // 6 位十进制
+
+// 握手密钥派生（规范 §6.4–§6.6）：ControlServer 与 selftest 共享向量门禁共用同一实现。
+QByteArray pairingSecret(const QByteArray& ecdhShared, const QByteArray& transcript);
+QByteArray combinePsk(const QByteArray& storedPsk, const QByteArray& secret,
+                      const QByteArray& transcript);
+// PAIR_CONFIRM/PAIR_RESULT 证明：HMAC(psk, prefix || transcript || type || u16le(len) || body)
+QByteArray pairProof(const QByteArray& psk, bool client, const QByteArray& transcript,
+                     quint8 msgType, const QByteArray& bodyWithoutProof);
+// AUTH_REQ 证明：HMAC(psk, "LSAUTH1" || deviceId || nonceC2 || nonceS)
+QByteArray authProof(const QByteArray& psk, const QByteArray& deviceId,
+                     const QByteArray& nonceC2, const QByteArray& nonceS);
 
 QString fingerprintHex(const QByteArray& identityPub);  // FP-FULL：64 位小写 hex，8 组 × 8
 QString compactFingerprint(const QByteArray& identityPub);  // FP-COMPACT：前 16 位，4 组 × 4

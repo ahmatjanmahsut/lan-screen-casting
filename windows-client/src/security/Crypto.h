@@ -52,6 +52,8 @@ public:
     EcdhKey() = default;
     static EcdhKey generate();
     static EcdhKey fromPublicKey(const QByteArray& pub65);  // 用对方公钥导入
+    // 用私有标量 d（32B 大端）+ 对应公钥点恢复密钥对（共享 vectors 复核大端约定用）。
+    static EcdhKey fromPrivateScalar(const QByteArray& d32, const QByteArray& pub65);
 
     bool isValid() const { return m_impl != nullptr; }
     bool hasPrivate() const;

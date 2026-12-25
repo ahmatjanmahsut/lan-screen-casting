@@ -244,6 +244,18 @@ GCM 提供机密性与完整性（AAD 覆盖完整 16 B 头）；HMAC 提供显�
 - `KEYFRAME_REQ`：`reason` ∈ {1 启动,2 丢包,3 解码错误,4 配置变更,5 恢复}。
 - 服务端 1 s / 16 MB 缓存，最多重发 3 次，重发保持相同 `packetSeq` 并置 `RETRANSMIT`。
 
+> **评估（2026-12-25，尚未实施）：把 RETRANSMIT 移出 AAD。**
+> 现状 AAD 覆盖完整 24 B 头（含 bit3 RETRANSMIT），而重传复用同一 `packetSeq`（即同一 nonce）：
+> 原始包与重传包明文相同、AAD 不同，同一 key+nonce 下产生两组不同的 (AAD, tag) —— 属 GCM
+> 「forbidden attack」暴露面，截获两包者可推导 GHASH 子key 进而伪造任意包。功能上目前无碍
+> （接收端以收到的头原样作 AAD，两端一致），这是密码学卫生问题而非现行故障。
+> 建议修法：密封/接收计算 AAD 时掩掉 flags 字节的 bit3（线头不变，RETRANSMIT 语义保留），
+> 重传包与原包仅差头里一个 bit，密文+tag 逐字节相同，nonce 复用退化为「同一消息重复」（无害）。
+> 代价：属线级语义变更，需三份实现（Windows `src/protocol`+`src/security`、Android `proto`、
+> `shared-protocol` cpp/kotlin）与本规范、vectors 同步改；混版期间新旧端之间的重传包会认证
+> 失败（fail-closed，无安全漏洞，但丢包链路的重传在双端都更新前失效）。建议随下一次协议
+> 版本 bump / 收敛到 shared-protocol 一并实施，不单方面改。
+
 ## 8. UDP 反馈通道（47824）
 
 20 B 定长头 + 可选 bitmap + 8 B HMAC：

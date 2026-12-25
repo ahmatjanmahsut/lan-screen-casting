@@ -347,7 +347,7 @@ void SessionOrchestrator::setInputPaused(bool paused) {
             }
         }
     }
-    emit inputIndicatorChanged(!paused && anyStreaming, deviceName);
+    emit streamingIndicatorChanged(!paused && anyStreaming, deviceName);
 }
 
 // ---------------------------------------------------------------- 显示模式
@@ -1244,7 +1244,7 @@ bool SessionOrchestrator::startStream(ControlSession* session, quint16* errorCod
     session->setStreaming(true);
     updateSessionAudio(session);
     emit sessionStateChanged(session->sessionId(), SessionState::Streaming, target.alias);
-    emit inputIndicatorChanged(true, session->deviceName());
+    emit streamingIndicatorChanged(true, session->deviceName());
     qCInfo(lcOrchestrator) << "会话开始串流 session" << session->sessionId() << "target"
                            << target.id << "group" << key;
     return true;
@@ -1255,7 +1255,7 @@ void SessionOrchestrator::stopStream(ControlSession* session, quint8 reason) {
     if (!session) return;
     detachSession(session);
     session->setStreaming(false);
-    emit inputIndicatorChanged(false, session->deviceName());
+    emit streamingIndicatorChanged(false, session->deviceName());
     emit sessionStateChanged(session->sessionId(), SessionState::Authenticated, QString());
 }
 

@@ -123,21 +123,4 @@
         android:visibility="gone"
         android:focusable="false"
         android:importantForAccessibility="no" />
-
-    <TextView
-        android:id="@+id/control_indicator"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="top|end"
-        android:layout_margin="@dimen/tv_inline_gap"
-        android:background="@drawable/bg_osd"
-        android:paddingStart="@dimen/tv_inline_gap"
-        android:paddingEnd="@dimen/tv_inline_gap"
-        android:paddingTop="@dimen/tv_pill_padding_v"
-        android:paddingBottom="@dimen/tv_pill_padding_v"
-        android:text="@string/playback_controlling"
-        android:textSize="@dimen/tv_font_caption"
-        android:textColor="@color/warn"
-        android:visibility="gone"
-        android:focusable="false" />
 </FrameLayout>

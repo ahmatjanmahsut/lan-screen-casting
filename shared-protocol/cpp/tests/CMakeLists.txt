@@ -21,9 +21,10 @@ endif()
 target_include_directories(lsc_protocol_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(lsc_protocol_tests PRIVATE cxx_std_20)
 
-# 向量目录（tests/ 的上一级 ../vectors）
+# 向量目录：shared-protocol/vectors（tests/ 上两级；此前误写 ../vectors 指向 cpp/vectors，
+# ctest 从未在 CI 跑过所以未暴露——2026-12-25 门禁落地时修正）。
 target_compile_definitions(lsc_protocol_tests PRIVATE
-    LSC_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../vectors")
+    LSC_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../vectors")
 
 if(MSVC)
     target_compile_options(lsc_protocol_tests PRIVATE /utf-8 /W4 /permissive- /Zc:__cplusplus)
@@ -34,7 +35,7 @@ endif()
 # 源码路径可能含非 ASCII 字符：ctest/CMake 的 -E 工具在中文路径下会失败。
 # 默认按源码树相对路径传参；非 ASCII 检出路径可用 -DLSC_VECTORS_DIR=<ASCII 路径>
 # 指定一个指向 vectors 的 ASCII 路径（例如目录联接）。
-set(LSC_VECTORS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../vectors"
+set(LSC_VECTORS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../vectors"
     CACHE PATH "测试向量目录（必须能被测试进程以原生路径访问）")
 set(LSC_VECTORS_ARG "--vectors=${LSC_VECTORS_DIR}")
 

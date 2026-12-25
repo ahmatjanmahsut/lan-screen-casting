@@ -251,14 +251,19 @@ bool parseFeedbackPacket(const QByteArray& datagram, FeedbackPacket* out) {
 
 // ---------------------------------------------------------------- 发现
 QByteArray encodeDiscovery(const DiscoveryMessage& m) {
+    // 规范 §9.1 / shared-protocol vectors：ProtoMin/ProtoMax 在前；
+    // MediaPort/Fingerprint/Consent 仅 ANNOUNCE 携带（BYE 只带 proto + server_id，
+    // 避免泄露端口信息）。解码端按 tag 取值，顺序无关，兼容旧报文。
     TlvWriter t;
-    if (!m.serverId.isEmpty()) t.addBytes(Tag::DeviceId, m.serverId);
-    if (!m.alias.isEmpty()) t.addStr(Tag::DeviceName, m.alias);
     t.addU16(Tag::ProtoMin, m.protoMin);
     t.addU16(Tag::ProtoMax, m.protoMax);
-    t.addU16(Tag::MediaPort, m.tcpPort);
-    if (!m.fingerprint.isEmpty()) t.addBytes(Tag::Fingerprint, m.fingerprint);
-    t.addU8(Tag::Consent, m.consent);
+    if (!m.serverId.isEmpty()) t.addBytes(Tag::DeviceId, m.serverId);
+    if (!m.alias.isEmpty()) t.addStr(Tag::DeviceName, m.alias);
+    if (m.type == DiscoveryMessage::Announce) {
+        t.addU16(Tag::MediaPort, m.tcpPort);
+        t.addBytes(Tag::Fingerprint, m.fingerprint);
+        t.addU8(Tag::Consent, m.consent);
+    }
     const QByteArray body = t.take();
 
     ByteWriter w;
@@ -580,6 +585,40 @@ QString compactFingerprint(const QByteArray& identityPub) {
         out.append(hex.mid(group * 4, 4));
     }
     return out;
+}
+
+// ---------------------------------------------------------------- 握手密钥派生
+
+QByteArray pairingSecret(const QByteArray& ecdhShared, const QByteArray& transcript) {
+    return crypto::hkdfSha256(ecdhShared, transcript, QByteArrayLiteral("LanScreen-PSK-v1"), 32);
+}
+
+QByteArray combinePsk(const QByteArray& storedPsk, const QByteArray& secret,
+                      const QByteArray& transcript) {
+    QByteArray ikm = storedPsk;
+    ikm.append(secret);
+    return crypto::hkdfSha256(ikm, transcript, QByteArrayLiteral("LanScreen-PSK-Combine-v1"), 32);
+}
+
+QByteArray pairProof(const QByteArray& psk, bool client, const QByteArray& transcript,
+                     quint8 msgType, const QByteArray& bodyWithoutProof) {
+    QByteArray input(client ? "LSPAIR1/client" : "LSPAIR1/server");
+    if (!transcript.isEmpty()) input.append(transcript);
+    input.append(char(msgType));
+    // 规范 §6.6：u16 长度必须是小端（与客户端/HMAC 向量一致）
+    input.append(char(bodyWithoutProof.size() & 0xFF));
+    input.append(char((bodyWithoutProof.size() >> 8) & 0xFF));
+    input.append(bodyWithoutProof);
+    return crypto::hmacSha256(psk, input);
+}
+
+QByteArray authProof(const QByteArray& psk, const QByteArray& deviceId,
+                     const QByteArray& nonceC2, const QByteArray& nonceS) {
+    QByteArray input("LSAUTH1");
+    input.append(deviceId);
+    input.append(nonceC2);
+    input.append(nonceS);
+    return crypto::hmacSha256(psk, input);
 }
 
 }  // namespace lsc::proto

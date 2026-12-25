@@ -87,6 +87,10 @@ class SettingsActivity : AppCompatActivity(),
             settings.setShowStats(checked)
         }
 
+        // 关于页：版本号随 versionName 注入（不再硬编码 v1.0；端口见 strings.xml）
+        findViewById<android.widget.TextView?>(R.id.tv_about_desc)?.text =
+            getString(R.string.settings_desc, com.lanscreen.tv.BuildConfig.VERSION_NAME)
+
         // 显示组：画质入口 → P-A4（§7.1）
         findViewById<View>(R.id.row_quality_entry)?.setOnClickListener {
             startActivity(android.content.Intent(this, QualityActivity::class.java))

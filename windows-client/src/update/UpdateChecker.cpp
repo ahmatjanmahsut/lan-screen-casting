@@ -437,4 +437,38 @@ void UpdateChecker::onCheckReply(QNetworkReply* reply) {
     emit finished(release);
 }
 
+// ---------------------------------------------------------------- SHA256SUMS
+
+QString UpdateChecker::sha256SumsUrl(const QString& assetUrl) {
+    const int slash = assetUrl.lastIndexOf(QLatin1Char('/'));
+    if (slash < 0) return QString();
+    return assetUrl.left(slash + 1) + QStringLiteral("SHA256SUMS.txt");
+}
+
+QString UpdateChecker::parseSha256Sums(const QByteArray& sumsText, const QString& assetName) {
+    if (assetName.isEmpty()) return QString();
+    const QStringList lines = QString::fromUtf8(sumsText).split(QLatin1Char('\n'));
+    for (const QString& raw : lines) {
+        const QString line = raw.trimmed();
+        if (line.isEmpty()) continue;
+        // sha256sum 约定 "<64hex>  <文件名>"（两空格）；容忍单空格/Tab。
+        int sp = line.indexOf(QLatin1Char(' '));
+        if (sp < 0) sp = line.indexOf(QLatin1Char('\t'));
+        if (sp <= 0) continue;
+        const QString hex = line.left(sp).toLower();
+        const QString name = line.mid(sp).trimmed();
+        if (hex.size() != 64 || name != assetName) continue;
+        bool ok = true;
+        for (const QChar& c : hex) {
+            if (!((c >= QLatin1Char('0') && c <= QLatin1Char('9')) ||
+                  (c >= QLatin1Char('a') && c <= QLatin1Char('f')))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return hex;
+    }
+    return QString();
+}
+
 }  // namespace lsc

@@ -26,18 +26,6 @@ QByteArray tlvWithoutTag(const QByteArray& body, quint16 tagToRemove) {
     return w.take();
 }
 
-QByteArray computeProof(const QByteArray& psk, const char* prefix, const QByteArray& transcript,
-                        quint8 type, const QByteArray& bodyWithoutProof) {
-    QByteArray input(prefix);
-    if (!transcript.isEmpty()) input.append(transcript);
-    input.append(char(type));
-    // 规范 §6.6：u16 长度必须是小端（与客户端/HMAC 向量一致）
-    input.append(char(bodyWithoutProof.size() & 0xFF));
-    input.append(char((bodyWithoutProof.size() >> 8) & 0xFF));
-    input.append(bodyWithoutProof);
-    return crypto::hmacSha256(psk, input);
-}
-
 bool isPrivateAddress(const QHostAddress& addr) {
     if (addr.isLoopback()) return true;
     if (addr.protocol() == QAbstractSocket::IPv4Protocol) {
@@ -429,7 +417,7 @@ bool ControlSession::handleHello(const QByteArray& body) {
     }
 
     // 首次配对：psk = HKDF(shared, transcript, LanScreen-PSK-v1, 32)
-    m_pairingSecret = crypto::hkdfSha256(shared, m_transcript, QByteArrayLiteral("LanScreen-PSK-v1"), 32);
+    m_pairingSecret = proto::pairingSecret(shared, m_transcript);
     if (m_pairingSecret.size() != 32) {
         sendError(proto::ErrAuthFailed, QStringLiteral("PSK 派生失败"));
         return false;
@@ -479,10 +467,7 @@ bool ControlSession::handleHello(const QByteArray& body) {
     if (known) {
         const QByteArray storedPsk = m_server->host()->storedPsk(m_deviceId);
         if (storedPsk.size() == 32) {
-            QByteArray ikm = storedPsk;
-            ikm.append(m_pairingSecret);
-            m_psk = crypto::hkdfSha256(ikm, m_transcript,
-                                       QByteArrayLiteral("LanScreen-PSK-Combine-v1"), 32);
+            m_psk = proto::combinePsk(storedPsk, m_pairingSecret, m_transcript);
             nextPhase = Phase::AuthPending;
         } else {
             m_psk = m_pairingSecret;
@@ -594,7 +579,7 @@ bool ControlSession::handlePairConfirm(const QByteArray& body) {
     const QByteArray proof = proto::tlvBytes(fields, proto::Tag::Proof);
     const QByteArray bodyWithoutProof = tlvWithoutTag(body, quint16(proto::Tag::Proof));
     const QByteArray expected =
-        computeProof(m_psk, "LSPAIR1/client", m_transcript, 0x03, bodyWithoutProof);
+        proto::pairProof(m_psk, true, m_transcript, 0x03, bodyWithoutProof);
     if (proof.size() != 32 || !crypto::constantTimeEquals(proof, expected)) {
         qCWarning(lcControl) << "PAIR_CONFIRM proof 不匹配 body=" << bodyWithoutProof.size()
                              << "proofLen=" << proof.size();
@@ -637,7 +622,7 @@ bool ControlSession::handlePairConfirm(const QByteArray& body) {
         serverBody = w.take();
     }
     const QByteArray serverProof =
-        computeProof(m_psk, "LSPAIR1/server", m_transcript, 0x04, serverBody);
+        proto::pairProof(m_psk, false, m_transcript, 0x04, serverBody);
     {
         proto::TlvWriter w;
         w.addBytes(proto::Tag::Proof, serverProof);
@@ -685,11 +670,7 @@ bool ControlSession::handleAuthReq(const QByteArray& body) {
         sendError(proto::ErrMalformedMessage, QString());
         return false;
     }
-    QByteArray input("LSAUTH1");
-    input.append(deviceId);
-    input.append(nonceC2);
-    input.append(m_nonceS);
-    const QByteArray expected = crypto::hmacSha256(m_psk, input);
+    const QByteArray expected = proto::authProof(m_psk, deviceId, nonceC2, m_nonceS);
     if (!crypto::constantTimeEquals(proof, expected)) {
         m_server->noteAuthFailure(peerAddress().toString());
         sendError(proto::ErrAuthFailed, QStringLiteral("AUTH 证明无效"));

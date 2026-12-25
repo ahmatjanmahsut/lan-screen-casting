@@ -11,7 +11,8 @@ import kotlinx.coroutines.launch
  * 「下载并安装」流程共享实现：SettingsActivity（设置页确认）与 MainActivity（启动检查确认）
  * 都走这里，避免两处复制粘贴漂移。宿主只需提供回调 UI 反馈。
  *
- * 流程：UpdateDownloader 下载（进度回调）→ verifyIntegrity（marker 契约落地）→
+ * 流程：UpdateDownloader 下载（进度回调 + SHA-256 校验）→ verifyIntegrity（marker 契约落地）→
+ * UpdateInstaller.verifySigner（签名证书与本机一致）→
  * UpdateInstaller.installSession（未知源未授权时 onNeedUnknownSourcePermission 引导）。
  * 系统安装状态广播由 manifest 的 StatusReceiver → UpdateInstallRouter 路由回宿主 Callback。
  */
@@ -58,6 +59,16 @@ object UpdateFlow {
                     downloader.cleanup()
                     launch(Dispatchers.Main) {
                         Log.e("UpdateFlow", "完整性校验失败，已清理残留")
+                        host.onDownloadFailed()
+                        running = false
+                    }
+                    return@launch
+                }
+                // 签名信任锚：APK 签名证书必须与本机已安装应用一致（独立于镜像）
+                if (!UpdateInstaller.verifySigner(appContext, apk)) {
+                    downloader.cleanup()
+                    launch(Dispatchers.Main) {
+                        Log.e("UpdateFlow", "APK 签名与本应用不一致，拒绝安装")
                         host.onDownloadFailed()
                         running = false
                     }

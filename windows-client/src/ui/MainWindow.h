@@ -41,14 +41,12 @@ public:
     void refreshAll();
     void appendLog(const QString& text);
     void setDiscoverableChecked(bool on);
-    void setInputPausedChecked(bool on);
     QString pcFingerprint() const;
     // 启动后的一次性在线更新检查（AppShell 延迟 5s 调用；失败静默）。
     void autoCheckForUpdates();
 
 signals:
     void discoverableToggled(bool on);
-    void inputPauseToggled(bool paused);
 
 private:
     // 页面构建
@@ -109,7 +107,6 @@ private:
     NavRail* m_rail = nullptr;
 
     QCheckBox* m_discoverable = nullptr;
-    QCheckBox* m_pauseInput = nullptr;
     QLabel* m_statusText = nullptr;
     QLabel* m_backendLabel = nullptr;   // 采集后端（DXGI/GDI）状态标识
 
@@ -155,7 +152,6 @@ private:
     ToggleSwitch* m_autoStartSwitch = nullptr;
     ToggleSwitch* m_startMinSwitch = nullptr;
     ToggleSwitch* m_discoverSwitch = nullptr;
-    ToggleSwitch* m_pauseSwitch = nullptr;
     QLabel* m_portValue = nullptr;
     QLabel* m_pairedCount = nullptr;
     QLabel* m_pcFingerprintLabel = nullptr;

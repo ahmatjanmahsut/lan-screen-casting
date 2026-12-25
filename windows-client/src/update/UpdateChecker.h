@@ -56,6 +56,13 @@ public:
     /** GitHub Release 资源下载直链（tag + asset 文件名） */
     static QString releaseDownloadUrl(const QString& tag, const QString& assetName);
 
+    // ---- 更新包完整性（SHA256SUMS.txt 与安装包同 release 同目录，CI 发布）----
+    /** 由安装包直链推出同目录 SHA256SUMS.txt 直链（纯字符串规则）。 */
+    static QString sha256SumsUrl(const QString& assetUrl);
+    /** 从 SHA256SUMS 文本（"<64hex>  <文件名>" 每行一条）取 assetName 的期望哈希；
+     *  找不到/格式非法返回空串。纯函数，selftest 离线覆盖。 */
+    static QString parseSha256Sums(const QByteArray& sumsText, const QString& assetName);
+
     // 三段（或任意段）数字版本比较：a > b 返回 1，a < b 返回 -1，相等返回 0。
     // 缺段按 0 处理（"1.1" == "1.1.0"），段内非数字后缀忽略（"1.2.0-beta" == "1.2.0"）。
     static int compareVersions(const QString& a, const QString& b);

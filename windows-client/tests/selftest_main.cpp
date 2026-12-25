@@ -1,9 +1,10 @@
 // LanScreen Windows 客户端自测工具（控制台）
 //
 // 覆盖：协议编解码、密码学原语（RFC 5869 向量/AES-GCM/ECDH/ECDSA）、
+// 共享向量一致性（shared-protocol/vectors，与 Android/cpp 同源）、
 // 布局数学、发现报文、显示器枚举、DXGI 采集、MF 硬件编码、控制服务器握手闭环。
 //
-// 用法：lsc_selftest [--skip-capture] [--skip-encode] [--skip-control]
+// 用法：lsc_selftest [--skip-capture] [--skip-encode] [--skip-control] [--vectors=<dir>]
 // 退出码：0 全部通过；1 有失败；2 关键环境不可用（如无显示器/无编码器）
 
 #include "capture/CaptureEngine.h"
@@ -52,10 +53,13 @@
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFile>
 #include <QHostAddress>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
+#include <QJsonValue>
 #include <QLoggingCategory>
 #include <QMutex>
 #include <QMutexLocker>
@@ -366,6 +370,306 @@ void testCrypto() {
 }
 
 // ---------------------------------------------------------------- 布局
+// ---------------------------------------------------------------- 共享向量一致性
+// 读 shared-protocol/vectors/*.json —— 与 Android VectorsTest、shared-protocol/cpp
+// ctest（protocol_vectors）同一份向量，逐字节校验 Windows 实现（src/protocol +
+// src/security）。向量目录由 CMake LSC_VECTORS_DIR 注入，--vectors=<dir> 可覆盖
+// （非 ASCII 检出路径时指向一个 ASCII 联接）。目录缺失按失败处理（门禁不许静默跳过）。
+static QByteArray vecHex(const QJsonObject& obj, const char* key) {
+    return QByteArray::fromHex(obj.value(QLatin1String(key)).toString().toLatin1());
+}
+
+void testSharedVectors(const QString& vectorsDirOverride) {
+    std::printf("\n== 共享向量一致性（shared-protocol/vectors，与 Android/cpp 同源） ==\n");
+    QString dir = vectorsDirOverride;
+    if (dir.isEmpty()) dir = QStringLiteral(LSC_VECTORS_DIR);
+    QDir vd(dir);
+    if (!vd.exists()) {
+        check(false, QStringLiteral("共享向量目录可用"), dir);
+        return;
+    }
+    const auto load = [&vd](const char* name, QJsonDocument* out) {
+        QFile f(vd.filePath(QLatin1String(name)));
+        if (!f.open(QIODevice::ReadOnly)) return false;
+        QJsonParseError err{};
+        *out = QJsonDocument::fromJson(f.readAll(), &err);
+        return !out->isNull() && out->isObject();
+    };
+    QJsonDocument doc;
+
+    // ---- HKDF（RFC 5869）----
+    if (load("crypto_hkdf.json", &doc)) {
+        const QJsonArray cases = doc.object().value(QStringLiteral("cases")).toArray();
+        check(cases.size() >= 3, QStringLiteral("HKDF 向量 ≥3（RFC 5869）"));
+        for (const QJsonValue& v : cases) {
+            const QJsonObject c = v.toObject();
+            const QByteArray okm = crypto::hkdfSha256(vecHex(c, "ikm"), vecHex(c, "salt"),
+                                                      vecHex(c, "info"), c.value("length").toInt());
+            check(okm == vecHex(c, "okm"),
+                  QStringLiteral("HKDF %1").arg(c.value("name").toString()));
+        }
+    } else {
+        check(false, QStringLiteral("crypto_hkdf.json 可读"));
+    }
+
+    // ---- ECDSA P-256 验签 + 身份指纹 ----
+    if (load("ecdsa.json", &doc)) {
+        const QJsonObject o = doc.object();
+        const QByteArray pub = vecHex(o, "public_key");
+        const QByteArray msg = o.value(QStringLiteral("message_utf8")).toString().toUtf8();
+        const QByteArray sig = vecHex(o, "signature_r_s");
+        check(crypto::EcdsaKey::verify(pub, msg, sig), QStringLiteral("ECDSA 向量验签通过"));
+        QByteArray bad = sig;
+        bad[0] = char(quint8(bad.at(0)) ^ 1);
+        check(!crypto::EcdsaKey::verify(pub, msg, bad), QStringLiteral("ECDSA 篡改签名拒绝"));
+        check(QString::fromLatin1(crypto::sha256(pub).toHex()) ==
+                  o.value(QStringLiteral("fingerprint")).toString(),
+              QStringLiteral("身份指纹 = SHA-256(pub65)"));
+    } else {
+        check(false, QStringLiteral("ecdsa.json 可读"));
+    }
+
+    // ---- 握手：ECDH / transcript / PSK / 配对与会话密钥 / proof ----
+    if (load("handshake.json", &doc)) {
+        const QJsonObject o = doc.object();
+        const QJsonObject in = o.value(QStringLiteral("inputs")).toObject();
+        const QJsonObject ex = o.value(QStringLiteral("expected")).toObject();
+        const QByteArray shared = vecHex(o, "shared_secret");
+
+        const crypto::EcdhKey serverPair = crypto::EcdhKey::fromPrivateScalar(
+            vecHex(in, "server_eph_private"), vecHex(in, "server_eph_pub"));
+        const crypto::EcdhKey devicePub = crypto::EcdhKey::fromPublicKey(vecHex(in, "device_eph_pub"));
+        check(serverPair.isValid() && serverPair.deriveShared(devicePub) == shared,
+              QStringLiteral("ECDH 服务端共享秘密（大端约定）"));
+        const crypto::EcdhKey devicePair = crypto::EcdhKey::fromPrivateScalar(
+            vecHex(in, "device_eph_private"), vecHex(in, "device_eph_pub"));
+        const crypto::EcdhKey serverPub = crypto::EcdhKey::fromPublicKey(vecHex(in, "server_eph_pub"));
+        check(devicePair.isValid() && devicePair.deriveShared(serverPub) == shared,
+              QStringLiteral("ECDH 设备端共享秘密（大端约定）"));
+
+        proto::TranscriptInput ti;
+        ti.proto = quint16(in.value("proto").toInt());
+        ti.serverId = vecHex(in, "server_id");
+        ti.deviceId = vecHex(in, "device_id");
+        ti.identityPubS = vecHex(in, "server_identity_pub");
+        ti.identityPubC = vecHex(in, "device_identity_pub");
+        ti.ephPubS = vecHex(in, "server_eph_pub");
+        ti.ephPubC = vecHex(in, "device_eph_pub");
+        ti.nonceS = vecHex(in, "server_nonce");
+        ti.nonceC = vecHex(in, "device_nonce");
+        ti.pairingPolicy = quint8(in.value("pairing_policy").toInt());
+        const QByteArray transcript = proto::transcriptHash(ti);
+        check(transcript == vecHex(ex, "transcript"), QStringLiteral("transcript 哈希"));
+        check(proto::pairingCode(transcript) == ex.value(QStringLiteral("code")).toString(),
+              QStringLiteral("6 位配对码"));
+
+        const QByteArray secret = proto::pairingSecret(shared, transcript);
+        check(secret == vecHex(ex, "pairing_secret"), QStringLiteral("pairing_secret"));
+        const QByteArray combined = proto::combinePsk(vecHex(o, "stored_psk"), secret, transcript);
+        check(combined == vecHex(ex, "combined_psk"), QStringLiteral("combined_psk"));
+
+        const crypto::PairKeyMaterial pk = crypto::PairKeyMaterial::derive(combined, transcript);
+        check(pk.keyC2S == vecHex(ex, "pair_key_c2s") && pk.keyS2C == vecHex(ex, "pair_key_s2c") &&
+                  pk.saltC2S == vecHex(ex, "pair_salt_c2s") && pk.saltS2C == vecHex(ex, "pair_salt_s2c"),
+              QStringLiteral("配对密钥布局"));
+        const crypto::SessionKeyMaterial sk = crypto::SessionKeyMaterial::derive(
+            combined, vecHex(in, "device_nonce"), vecHex(in, "server_nonce"));
+        check(sk.ctrlKeyC2S == vecHex(ex, "session_ctrl_key_c2s") &&
+                  sk.ctrlKeyS2C == vecHex(ex, "session_ctrl_key_s2c") &&
+                  sk.videoKey == vecHex(ex, "session_video_key") &&
+                  sk.audioKey == vecHex(ex, "session_audio_key") &&
+                  sk.ctrlSaltC2S == vecHex(ex, "session_ctrl_salt_c2s") &&
+                  sk.ctrlSaltS2C == vecHex(ex, "session_ctrl_salt_s2c") &&
+                  sk.videoSalt == vecHex(ex, "session_video_salt") &&
+                  sk.audioSalt == vecHex(ex, "session_audio_salt"),
+              QStringLiteral("会话密钥布局"));
+
+        check(proto::pairProof(combined, true, transcript, 0x03,
+                               vecHex(ex, "pair_confirm_body_no_proof")) == vecHex(ex, "proof_c"),
+              QStringLiteral("PAIR_CONFIRM proof"));
+        check(proto::pairProof(combined, false, transcript, 0x04,
+                               vecHex(ex, "pair_result_body_no_proof")) == vecHex(ex, "proof_s"),
+              QStringLiteral("PAIR_RESULT proof"));
+        check(proto::authProof(combined, vecHex(in, "device_id"), vecHex(in, "auth_nonce_c2"),
+                               vecHex(in, "server_nonce")) == vecHex(ex, "proof_auth"),
+              QStringLiteral("AUTH proof"));
+    } else {
+        check(false, QStringLiteral("handshake.json 可读"));
+    }
+
+    // ---- 控制帧：头解析 / 解密 / 重封逐字节 / 篡改拒绝 / TLV ----
+    if (load("control_frames.json", &doc)) {
+        const QJsonObject o = doc.object();
+        const QByteArray key = vecHex(o, "key");
+        const QByteArray salt = vecHex(o, "salt");
+        const QJsonArray frames = o.value(QStringLiteral("frames")).toArray();
+        check(frames.size() >= 10, QStringLiteral("控制帧向量 ≥10"));
+        crypto::AesGcm aes(key);
+        for (const QJsonValue& v : frames) {
+            const QJsonObject c = v.toObject();
+            const QString name = c.value(QStringLiteral("name")).toString();
+            const QByteArray frame = vecHex(c, "hex");
+            const QByteArray plain = vecHex(c, "plaintext_hex");
+            proto::ControlFrame h;
+            const bool parsed =
+                proto::ControlFrame::parseHeader(frame.left(proto::kControlHeaderSize), &h);
+            check(parsed && h.type == c.value("type").toInt() &&
+                      h.encrypted() == c.value("encrypted").toBool() &&
+                      h.seq == quint32(c.value("seq").toInt()),
+                  QStringLiteral("控制帧头 %1").arg(name));
+            if (!parsed) continue;
+            if (h.encrypted()) {
+                QByteArray opened;
+                check(aes.open(crypto::makeNonce(salt, h.seq), frame.left(16), frame.mid(16),
+                               &opened) && opened == plain,
+                      QStringLiteral("控制帧解密 %1").arg(name));
+                // 重封必须逐字节一致（nonce=salt||seq，AAD=16B 头）
+                proto::ControlFrame f;
+                f.type = h.type;
+                f.seq = h.seq;
+                f.flags = h.flags;
+                f.status = h.status;
+                f.body = QByteArray(plain.size() + 16, '\0');
+                const QByteArray header = f.encodeHeader();
+                bool sealedOk = false;
+                const QByteArray cipher =
+                    aes.seal(crypto::makeNonce(salt, h.seq), header, plain, &sealedOk);
+                check(sealedOk && header + cipher == frame,
+                      QStringLiteral("控制帧重封逐字节 %1").arg(name));
+                QByteArray tampered = frame;
+                tampered[tampered.size() - 1] = char(quint8(tampered.at(tampered.size() - 1)) ^ 1);
+                QByteArray ignore;
+                check(!aes.open(crypto::makeNonce(salt, h.seq), tampered.left(16), tampered.mid(16),
+                                &ignore),
+                      QStringLiteral("控制帧篡改拒绝 %1").arg(name));
+            } else {
+                check(frame.mid(16) == plain, QStringLiteral("明文帧体 %1").arg(name));
+            }
+            QVector<proto::TlvField> fields;
+            check(proto::parseTlv(plain, &fields), QStringLiteral("消息体 TLV 可解析 %1").arg(name));
+        }
+    } else {
+        check(false, QStringLiteral("control_frames.json 可读"));
+    }
+
+    // ---- 媒体包：分片计划/载荷切分 + 密封逐字节 + 解密 + 篡改拒绝 ----
+    if (load("media_packets.json", &doc)) {
+        const QJsonObject o = doc.object();
+        for (const QJsonValue& v : o.value(QStringLiteral("fragment_cases")).toArray()) {
+            const QJsonObject c = v.toObject();
+            const QString name = c.value(QStringLiteral("name")).toString();
+            const QByteArray frame = vecHex(c, "frame_hex");
+            const QJsonArray expected = c.value(QStringLiteral("fragments")).toArray();
+            const proto::MediaFragmentPlan plan = proto::planFragments(frame.size());
+            check(plan.fragCount == expected.size(), QStringLiteral("分片数 %1").arg(name));
+            QByteArray rebuilt;
+            bool payloadsOk = true;
+            for (int i = 0; i < expected.size(); ++i) {
+                const QByteArray part = frame.mid(i * plan.fragSize, plan.fragSize);
+                if (part != vecHex(expected.at(i).toObject(), "payload_hex")) payloadsOk = false;
+                rebuilt.append(part);
+            }
+            check(payloadsOk && rebuilt == frame,
+                  QStringLiteral("分片载荷切分/重组 %1").arg(name));
+        }
+        for (const QJsonValue& v : o.value(QStringLiteral("sealed_cases")).toArray()) {
+            const QJsonObject c = v.toObject();
+            const QString name = c.value(QStringLiteral("name")).toString();
+            const QByteArray key = vecHex(c, "key");
+            const QByteArray salt = vecHex(c, "salt");
+            const QByteArray plain = vecHex(c, "plaintext_hex");
+            const QByteArray datagram = vecHex(c, "datagram_hex");
+            // 向量 flags 是「加密前」的线字节（含 payloadType 位）；密封时再置 ENCRYPTED。
+            const quint8 wireFlags = quint8(c.value("flags").toInt());
+            proto::MediaHeader h;
+            h.flags = quint8((wireFlags & 0x1F) | proto::kFlagEncryptedMedia);
+            h.payloadType = proto::PayloadType(wireFlags >> 5);
+            h.sessionTag = quint32(c.value("session_tag").toInt());
+            h.packetSeq = quint32(c.value("packet_seq").toInt());
+            h.frameId = quint32(c.value("frame_id").toInt());
+            h.fragIndex = quint16(c.value("frag_index").toInt());
+            h.fragCount = quint16(c.value("frag_count").toInt());
+            h.sendTsUs = quint32(c.value("send_ts_us").toInt());
+            crypto::AesGcm aes(key);
+            bool ok = false;
+            const QByteArray sealed =
+                aes.seal(crypto::makeNonce(salt, h.packetSeq), h.encode(), plain, &ok);
+            check(ok && proto::buildMediaDatagram(h, sealed) == datagram,
+                  QStringLiteral("媒体包密封逐字节 %1").arg(name));
+            proto::MediaHeader rh;
+            QByteArray opened;
+            check(proto::MediaHeader::parse(datagram.left(24), &rh) &&
+                      aes.open(crypto::makeNonce(salt, rh.packetSeq), datagram.left(24),
+                               datagram.mid(24), &opened) && opened == plain,
+                  QStringLiteral("媒体包解密 %1").arg(name));
+            QByteArray tampered = datagram;
+            tampered[26] = char(quint8(tampered.at(26)) ^ 1);  // 24B 头 + 2
+            QByteArray ignore;
+            check(!aes.open(crypto::makeNonce(salt, rh.packetSeq), tampered.left(24),
+                            tampered.mid(24), &ignore),
+                  QStringLiteral("媒体包篡改拒绝 %1").arg(name));
+        }
+    } else {
+        check(false, QStringLiteral("media_packets.json 可读"));
+    }
+
+    // ---- 反馈包：编码 + 8B HMAC + 解析 + 篡改 ----
+    if (load("feedback_packets.json", &doc)) {
+        const QJsonObject o = doc.object();
+        const QByteArray key = vecHex(o, "key");
+        for (const QJsonValue& v : o.value(QStringLiteral("cases")).toArray()) {
+            const QJsonObject c = v.toObject();
+            const QString name = c.value(QStringLiteral("name")).toString();
+            proto::FeedbackPacket p;
+            p.type = proto::FeedbackPacket::Type(c.value("type").toInt());
+            p.sessionTag = quint32(c.value("session_tag").toInt());
+            p.feedbackSeq = quint32(c.value("feedback_seq").toInt());
+            p.frameId = quint32(c.value("frame_id").toInt());
+            p.reason = quint16(c.value("reason").toInt());
+            p.bitmap = vecHex(c, "bitmap_hex");
+            const QByteArray body = proto::buildFeedbackPacket(p);
+            const QByteArray dg = body + crypto::hmacSha256(key, body).left(8);
+            check(dg == vecHex(c, "datagram_hex"), QStringLiteral("反馈包编码+HMAC %1").arg(name));
+            proto::FeedbackPacket rp;
+            check(proto::parseFeedbackPacket(dg, &rp) && rp.sessionTag == p.sessionTag &&
+                      rp.feedbackSeq == p.feedbackSeq && rp.bitmap == p.bitmap,
+                  QStringLiteral("反馈包解析 %1").arg(name));
+            QByteArray tampered = dg;
+            tampered[tampered.size() - 1] = char(quint8(tampered.at(tampered.size() - 1)) ^ 1);
+            check(crypto::hmacSha256(key, tampered.left(tampered.size() - 8)).left(8) !=
+                      tampered.right(8),
+                  QStringLiteral("反馈包篡改 HMAC 不符 %1").arg(name));
+        }
+    } else {
+        check(false, QStringLiteral("feedback_packets.json 可读"));
+    }
+
+    // ---- 发现报文：解码字段 + 重编码逐字节 ----
+    // TXT/DNS 名字向量由 shared-protocol/cpp ctest（protocol_discovery）与 Android
+    // VectorsTest 逐字节覆盖；Windows mDNS TXT 在 DiscoveryResponder 内部组装，不单独暴露。
+    if (load("discovery.json", &doc)) {
+        for (const QJsonValue& v : doc.object().value(QStringLiteral("udp_cases")).toArray()) {
+            const QJsonObject c = v.toObject();
+            const QString name = c.value(QStringLiteral("name")).toString();
+            const QByteArray dg = vecHex(c, "datagram_hex");
+            proto::DiscoveryMessage m;
+            // request_id 可能超 int（向量含 0xDEADBEEF）：toInt() 会溢出归 0，走 QVariant。
+            check(proto::decodeDiscovery(dg, &m) && m.type == c.value("type").toInt() &&
+                      m.requestId == quint32(c.value("request_id").toVariant().toUInt()) &&
+                      m.serverId == vecHex(c, "server_id_hex") &&
+                      m.alias == c.value("alias").toString() &&
+                      m.tcpPort == quint16(c.value("tcp_port").toInt()) &&
+                      m.fingerprint == vecHex(c, "fingerprint_hex") &&
+                      (m.consent != 0) == c.value("consent").toBool(),
+                  QStringLiteral("发现报文解码 %1").arg(name));
+            check(proto::encodeDiscovery(m) == dg,
+                  QStringLiteral("发现报文重编码逐字节 %1").arg(name));
+        }
+    } else {
+        check(false, QStringLiteral("discovery.json 可读"));
+    }
+}
+
 void testLayout() {
     std::printf("\n== 布局模型 ==\n");
     LayoutModel model;
@@ -3534,6 +3838,37 @@ void testUpdateProxyFallback() {
           QStringLiteral("非法 atom → feedValid=false 以便换下一候选"), bad.error);
 }
 
+void testUpdateSha256Sums() {
+    std::printf("\n== 在线更新：SHA256SUMS 直链推导与解析 ==\n");
+    const QString exeUrl = QStringLiteral(
+        "https://github.com/ahmatjanmahsut/lan-screen-casting/releases/download/windows-v1.5.5/LanScreen-Setup-1.5.5.exe");
+    check(UpdateChecker::sha256SumsUrl(exeUrl) ==
+              QStringLiteral("https://github.com/ahmatjanmahsut/lan-screen-casting/releases/download/windows-v1.5.5/SHA256SUMS.txt"),
+          QStringLiteral("sums 直链 = 安装包同目录 SHA256SUMS.txt"));
+    check(UpdateChecker::sha256SumsUrl(QStringLiteral("LanScreen-Setup-1.5.5.exe")).isEmpty(),
+          QStringLiteral("无目录分隔符 → 空 sums 直链"));
+
+    const QByteArray hash64 = QByteArrayLiteral(
+        "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
+    const QByteArray sums = hash64 + "  LanScreen-Setup-1.5.5.exe\n" +
+                            QByteArray(64, '1') + "  other.bin\n";
+    check(UpdateChecker::parseSha256Sums(sums, QStringLiteral("LanScreen-Setup-1.5.5.exe")) ==
+              QString::fromLatin1(hash64),
+          QStringLiteral("标准两空格格式命中"));
+    check(UpdateChecker::parseSha256Sums(QByteArray(64, 'A') + "\tLanScreen-Setup-1.5.5.exe\r\n",
+                                         QStringLiteral("LanScreen-Setup-1.5.5.exe")) ==
+              QString(64, QLatin1Char('a')),
+          QStringLiteral("Tab/CRLF/大写 hex 容忍并归一化小写"));
+    check(UpdateChecker::parseSha256Sums(sums, QStringLiteral("missing.exe")).isEmpty(),
+          QStringLiteral("无匹配条目 → 空"));
+    check(UpdateChecker::parseSha256Sums(QByteArrayLiteral("abc  LanScreen-Setup-1.5.5.exe"),
+                                         QStringLiteral("LanScreen-Setup-1.5.5.exe")).isEmpty(),
+          QStringLiteral("哈希长度不足 → 空"));
+    check(UpdateChecker::parseSha256Sums(QByteArray(64, 'g') + "  LanScreen-Setup-1.5.5.exe",
+                                         QStringLiteral("LanScreen-Setup-1.5.5.exe")).isEmpty(),
+          QStringLiteral("非 hex 字符 → 空"));
+}
+
 // ---------------------------------------------------------------- ABR 计数换算
 void testQosMath() {    std::printf("\n== ABR 丢包计数换算（乱序回退不得当成计数器重置） ==\n");
 
@@ -4720,6 +5055,10 @@ int main(int argc, char* argv[]) {
     const bool skipCapture = args.contains(QStringLiteral("--skip-capture"));
     const bool skipEncode = args.contains(QStringLiteral("--skip-encode"));
     const bool skipControl = args.contains(QStringLiteral("--skip-control"));
+    QString vectorsDir;
+    for (const QString& a : args) {
+        if (a.startsWith(QStringLiteral("--vectors="))) vectorsDir = a.mid(10);
+    }
 
     std::printf("LanScreen Windows 客户端自测 %s\n", QDateTime::currentDateTime().toString(Qt::ISODate).toUtf8().constData());
     std::printf("机型: %s %s\n", QSysInfo::prettyProductName().toUtf8().constData(),
@@ -4727,11 +5066,13 @@ int main(int argc, char* argv[]) {
 
     testProtocol();
     testCrypto();
+    testSharedVectors(vectorsDir);
     testLayout();
     testUpdateVersionCompare();
     testUpdateAssetPick();
     testUpdateReleaseListPick();
     testUpdateProxyFallback();
+    testUpdateSha256Sums();
     testQosMath();
     testDisplayMode();
     testCapture(skipCapture);

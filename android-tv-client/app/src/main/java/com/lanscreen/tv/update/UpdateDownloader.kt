@@ -12,8 +12,12 @@ import java.net.URL
  *
  * 契约（v1 无第三方依赖）：
  * - Content-Length 可得时，写入字节数必须与之一致，否则视为失败；
+ * - SHA-256：下载前取同 release 的 SHA256SUMS.txt（CI 发布），落盘后逐字节哈希比对；
+ *   sums 404（旧 release 未发布）退回仅长度校验并告警；其余获取失败视为下载失败；
  * - 任何失败（IO/校验/中断）都清理残留文件，绝不把半截 APK 交给 PackageInstaller；
  * - 下载成功后写 .ok 标记文件（记录字节数），安装端据此确认文件完整。
+ * - 签名信任锚在安装前由 UpdateInstaller.verifySigner 把关（APK 签名证书必须与
+ *   本机已安装应用一致）——独立于镜像，见 docs/code-signing.md。
  */
 class UpdateDownloader(private val context: Context) {
 
@@ -26,6 +30,33 @@ class UpdateDownloader(private val context: Context) {
         /** 连接/读取超时（毫秒）：APK 可达几十 MB，读超时放宽 */
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 30_000
+        /** SHA256SUMS 小文件超时：失败快换候选 */
+        private const val SUMS_TIMEOUT_MS = 8_000
+
+        /** 由 APK 直链推出同目录 SHA256SUMS.txt 直链（纯字符串规则，JVM 可测）。 */
+        fun sha256SumsUrl(assetUrl: String): String {
+            val slash = assetUrl.lastIndexOf('/')
+            return if (slash < 0) "" else assetUrl.substring(0, slash + 1) + "SHA256SUMS.txt"
+        }
+
+        /**
+         * 从 SHA256SUMS 文本（"<64hex>  <文件名>" 每行一条）取 [assetName] 的期望哈希。
+         * 找不到/格式非法返回 null。纯函数，JVM 可测。
+         */
+        fun parseSha256Sums(text: String, assetName: String): String? {
+            if (assetName.isEmpty()) return null
+            for (raw in text.lineSequence()) {
+                val line = raw.trim()
+                if (line.isEmpty()) continue
+                val sp = line.indexOfFirst { it == ' ' || it == '\t' }
+                if (sp <= 0) continue
+                val hex = line.substring(0, sp).lowercase()
+                val name = line.substring(sp).trim()
+                if (hex.length != 64 || name != assetName) continue
+                if (hex.all { it in '0'..'9' || it in 'a'..'f' }) return hex
+            }
+            return null
+        }
     }
 
     /** 下载进度回调。必须 fun interface：Kotlin 普通接口不做 lambda SAM 转换 */
@@ -42,6 +73,13 @@ class UpdateDownloader(private val context: Context) {
             DownloadException("length mismatch: expected=$expected actual=$actual")
         /** 服务器未给出 Content-Length，无法做完整性校验 */
         class NoContentLength : DownloadException("missing Content-Length")
+        /** SHA256SUMS 存在但哈希不符（篡改/损坏） */
+        class HashMismatch(val expected: String, val actual: String) :
+            DownloadException("sha256 mismatch: expected=$expected actual=$actual")
+        /** SHA256SUMS 获取失败（非 404）：无法建立哈希信任，拒装 */
+        class SumsUnavailable : DownloadException("SHA256SUMS unavailable")
+        /** SHA256SUMS 存在但没有本 APK 条目 */
+        class SumsEntryMissing(name: String) : DownloadException("no SHA256SUMS entry for $name")
         class Network(cause: Throwable) : DownloadException(cause.message ?: "network error")
     }
 
@@ -78,12 +116,13 @@ class UpdateDownloader(private val context: Context) {
         if (candidates.isEmpty()) {
             throw DownloadException.Network(IOException("下载地址为空"))
         }
+        val sumsUrl = sha256SumsUrl(url)
         var last: IOException? = null
         for ((index, candidate) in candidates.withIndex()) {
             if (index > 0) listener?.onProgress(0, 0)   // 换镜像：进度归零
             try {
                 cleanup(target, marker)
-                return downloadOnce(candidate, target, marker, listener)
+                return downloadOnce(candidate, sumsUrl, target, marker, listener)
             } catch (e: DownloadException) {
                 cleanup(target, marker)
                 last = e
@@ -102,6 +141,7 @@ class UpdateDownloader(private val context: Context) {
     @Throws(IOException::class)
     private fun downloadOnce(
         url: String,
+        sumsUrl: String,
         target: File,
         marker: File,
         listener: ProgressListener?,
@@ -138,6 +178,8 @@ class UpdateDownloader(private val context: Context) {
                     if (written != declared) throw DownloadException.LengthMismatch(declared, written)
                 }
             }
+            // SHA-256 信任闭环：sums 404（旧 release）退回仅长度校验；否则必须吻合
+            verifySha256(target, sumsUrl, url.substringAfterLast('/'))
             // 完整性标记：安装端读不到它就拒绝安装（防止历史上留下的同名旧 APK 被误装）
             marker.writeText(written.toString())
             Log.i(TAG, "APK 下载完成：$written 字节 → ${target.absolutePath}")
@@ -162,6 +204,59 @@ class UpdateDownloader(private val context: Context) {
         if (!apk.exists() || !marker.exists()) return false
         val expected = marker.readText().trim().toLongOrNull() ?: return false
         return apk.length() == expected
+    }
+
+    /**
+     * SHA-256 校验：取同 release 的 SHA256SUMS.txt（直连/镜像候选），比对落盘文件哈希。
+     * - sums 404（旧 release 未发布）：退回仅长度校验并告警；
+     * - sums 存在但无本 APK 条目 / 哈希不符 / 其余获取失败：抛 [DownloadException]。
+     */
+    private fun verifySha256(target: File, sumsUrl: String, assetName: String) {
+        if (sumsUrl.isEmpty()) return
+        var saw404 = false
+        var sumsText: String? = null
+        for (candidate in UpdateMirrors.downloadCandidates(sumsUrl)) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = URL(candidate).openConnection() as HttpURLConnection
+                conn.requestMethod = "GET"
+                conn.connectTimeout = SUMS_TIMEOUT_MS
+                conn.readTimeout = SUMS_TIMEOUT_MS
+                conn.instanceFollowRedirects = true
+                conn.setRequestProperty("User-Agent", "LanScreen-TV")
+                val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_OK) {
+                    sumsText = conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+                    break
+                }
+                if (code == 404) saw404 = true
+            } catch (_: IOException) {
+                // 换下一候选
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        if (sumsText == null) {
+            if (saw404) {
+                Log.w(TAG, "SHA256SUMS.txt 不存在（旧 release），退回仅长度校验")
+                return
+            }
+            throw DownloadException.SumsUnavailable()
+        }
+        val expected = parseSha256Sums(sumsText, assetName)
+            ?: throw DownloadException.SumsEntryMissing(assetName)
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        target.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        if (actual != expected) throw DownloadException.HashMismatch(expected, actual)
+        Log.i(TAG, "APK SHA-256 校验通过：$actual")
     }
 
     /** 删除下载残留（APK + ok 标记）；静默失败不抛 */

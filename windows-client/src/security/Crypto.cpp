@@ -309,6 +309,26 @@ EcdhKey EcdhKey::fromPublicKey(const QByteArray& pub65) {
     return k;
 }
 
+EcdhKey EcdhKey::fromPrivateScalar(const QByteArray& d32, const QByteArray& pub65) {
+    EcdhKey k;
+    if (d32.size() != 32) return k;
+    auto impl = std::make_shared<Impl>();
+    if (!bcryptOk(BCryptOpenAlgorithmProvider(&impl->alg, BCRYPT_ECDH_P256_ALGORITHM, nullptr, 0))) {
+        return k;
+    }
+    // BCRYPT_ECCPRIVATE_BLOB = ECCKEY_BLOB 头 || X || Y || d（均 32B 大端）
+    QByteArray blob = uncompressedToEccBlob(pub65, BCRYPT_ECDH_PRIVATE_P256_MAGIC);
+    if (blob.isEmpty()) return k;
+    blob.append(d32);
+    if (!bcryptOk(BCryptImportKeyPair(impl->alg, nullptr, BCRYPT_ECCPRIVATE_BLOB, &impl->key,
+                                      reinterpret_cast<PUCHAR>(blob.data()), ULONG(blob.size()), 0))) {
+        return k;
+    }
+    impl->privateKey = true;
+    k.m_impl = impl;
+    return k;
+}
+
 bool EcdhKey::hasPrivate() const { return m_impl && m_impl->privateKey; }
 
 QByteArray EcdhKey::publicKey() const {

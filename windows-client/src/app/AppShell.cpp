@@ -301,19 +301,11 @@ void AppShell::connectSignals() {
         if (m_orchestrator) m_orchestrator->setDiscoverable(on);
         if (m_tray) m_tray->setDiscoverable(on);
     });
-    connect(m_window.get(), &MainWindow::inputPauseToggled, this, [this](bool paused) {
-        if (m_orchestrator) m_orchestrator->setInputPaused(paused);
-        if (m_tray) m_tray->setInputPaused(paused);
-    });
     if (m_tray) {
         connect(m_tray.get(), &TrayController::showWindowRequested, this, &AppShell::showWindow);
         connect(m_tray.get(), &TrayController::discoverableToggled, this, [this](bool on) {
             if (m_orchestrator) m_orchestrator->setDiscoverable(on);
             if (m_window) m_window->setDiscoverableChecked(on);
-        });
-        connect(m_tray.get(), &TrayController::inputPauseToggled, this, [this](bool paused) {
-            if (m_orchestrator) m_orchestrator->setInputPaused(paused);
-            if (m_window) m_window->setInputPausedChecked(paused);
         });
         connect(m_tray.get(), &TrayController::quitRequested, this, [this]() {
             m_quitRequested = true;
@@ -323,9 +315,9 @@ void AppShell::connectSignals() {
         });
     }
     if (m_orchestrator) {
-        connect(m_orchestrator.get(), &SessionOrchestrator::inputIndicatorChanged, this,
+        connect(m_orchestrator.get(), &SessionOrchestrator::streamingIndicatorChanged, this,
                 [this](bool active, const QString& device) {
-                    if (m_tray) m_tray->setInputActive(active, device);
+                    if (m_tray) m_tray->setStreamingActive(active, device);
                 });
         // 采集后端（DXGI/GDI）提示到托盘
         if (m_orchestrator->capture() && m_tray) {

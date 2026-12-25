@@ -2,6 +2,7 @@
 
 #include "update/UpdateChecker.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QNetworkAccessManager>
@@ -10,7 +11,44 @@
 #include <QStandardPaths>
 #include <QVariant>
 
+#include <windows.h>
+#include <wintrust.h>
+#include <softpub.h>
+
 namespace lsc {
+namespace {
+
+// Authenticode 验签三态：未签名（当前发布现状，暂放行）/ 有效 / 无效（拒装）。
+enum class SignatureState { Unsigned, Valid, Invalid };
+
+SignatureState verifyAuthenticode(const QString& path) {
+    WINTRUST_FILE_INFO fileInfo{};
+    fileInfo.cbStruct = sizeof(fileInfo);
+    fileInfo.pcwszFilePath = reinterpret_cast<LPCWSTR>(path.utf16());
+
+    WINTRUST_DATA data{};
+    data.cbStruct = sizeof(data);
+    data.dwUIChoice = WTD_UI_NONE;             // 静默，不弹系统对话框
+    data.fdwRevocationChecks = WTD_REVOKE_NONE; // 离线：不做吊销链网络检查
+    data.dwUnionChoice = WTD_CHOICE_FILE;
+    data.pFile = &fileInfo;
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+    data.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    const LONG status = WinVerifyTrust(nullptr, &action, &data);
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(nullptr, &action, &data);
+
+    if (status == ERROR_SUCCESS) return SignatureState::Valid;
+    if (status == TRUST_E_NOSIGNATURE || status == TRUST_E_SUBJECT_FORM_UNKNOWN ||
+        status == TRUST_E_PROVIDER_UNKNOWN) {
+        return SignatureState::Unsigned;
+    }
+    return SignatureState::Invalid;
+}
+
+}  // namespace
 
 UpdateDownloader::UpdateDownloader(QObject* parent) : QObject(parent) {}
 
@@ -38,13 +76,24 @@ void UpdateDownloader::start(const QUrl& url, qint64 expectedSize,
     m_candidates = UpdateChecker::downloadUrlCandidates(url.toString());
     m_nextCandidate = 0;
     m_lastError.clear();
+    // SHA256SUMS 先行：与安装包同 release 同目录（CI 发布）；旧 release 404 时退回大小校验。
+    m_assetFileName = url.fileName();
+    m_expectedSha256.clear();
+    m_sumsSaw404 = false;
+    m_sumsNext = 0;
+    m_sumsCandidates =
+        UpdateChecker::downloadUrlCandidates(UpdateChecker::sha256SumsUrl(url.toString()));
     if (m_candidates.isEmpty()) {
         m_targetPath.clear();
         emit failed(QStringLiteral("下载地址无效：%1").arg(url.toString()));
         return;
     }
     if (!m_net) m_net = new QNetworkAccessManager(this);
-    startNextAttempt();
+    if (!m_sumsCandidates.isEmpty()) {
+        startSumsFetch();
+    } else {
+        startNextAttempt();
+    }
 }
 
 void UpdateDownloader::startNextAttempt() {
@@ -178,8 +227,109 @@ void UpdateDownloader::startNextAttempt() {
             return;
         }
 
-        emit finished(m_targetPath);
+        verifyDownloaded();
     });
+}
+
+// ---------------------------------------------------------------- SHA256SUMS 获取
+
+void UpdateDownloader::startSumsFetch() {
+    if (m_sumsReply) {
+        QNetworkReply* reply = m_sumsReply;
+        m_sumsReply = nullptr;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    if (m_sumsNext >= m_sumsCandidates.size()) {
+        if (m_sumsSaw404) {
+            // 旧 release 没发布 sums：退回仅大小校验（信任锚降级，日志留痕）。
+            qWarning("lsc.update: SHA256SUMS.txt 不存在（旧 release），退回仅大小校验");
+            startNextAttempt();
+        } else {
+            if (!m_targetPath.isEmpty()) QFile::remove(m_targetPath);
+            m_targetPath.clear();
+            emit failed(QStringLiteral("无法获取 SHA256SUMS 校验文件（直连与代理均失败）"));
+        }
+        return;
+    }
+
+    const QString url = m_sumsCandidates.at(m_sumsNext++);
+    QNetworkRequest request{QUrl(url)};
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("LanScreen-WindowsClient-Updater"));
+    request.setRawHeader("Accept-Encoding", "identity");
+    request.setTransferTimeout(15000);  // sums 只有几十字节，短超时快换候选
+    QNetworkReply* reply = m_net->get(request);
+    m_sumsReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() { onSumsFinished(reply); });
+}
+
+void UpdateDownloader::onSumsFinished(QNetworkReply* reply) {
+    if (reply != m_sumsReply) {
+        reply->deleteLater();
+        return;
+    }
+    m_sumsReply = nullptr;
+    reply->deleteLater();
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (reply->error() == QNetworkReply::NoError && status == 200) {
+        const QString expected =
+            UpdateChecker::parseSha256Sums(reply->readAll(), m_assetFileName);
+        if (expected.isEmpty()) {
+            // sums 存在却没有本安装包条目：release 产物不完整/被替换，拒装。
+            if (!m_targetPath.isEmpty()) QFile::remove(m_targetPath);
+            m_targetPath.clear();
+            emit failed(QStringLiteral("SHA256SUMS.txt 中没有 %1 的哈希条目").arg(m_assetFileName));
+            return;
+        }
+        m_expectedSha256 = expected;
+        startNextAttempt();
+        return;
+    }
+    if (status == 404) m_sumsSaw404 = true;
+    startSumsFetch();  // 下一候选
+}
+
+// ---------------------------------------------------------------- 落盘后校验
+
+void UpdateDownloader::verifyDownloaded() {
+    const auto reject = [this](const QString& reason) {
+        if (!m_targetPath.isEmpty()) QFile::remove(m_targetPath);
+        m_targetPath.clear();
+        emit failed(reason);
+    };
+
+    if (!m_expectedSha256.isEmpty()) {
+        QFile f(m_targetPath);
+        if (!f.open(QIODevice::ReadOnly)) {
+            reject(QStringLiteral("无法读取下载的安装包做哈希校验"));
+            return;
+        }
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        while (!f.atEnd()) hash.addData(f.read(1024 * 1024));
+        f.close();
+        const QString actual = QString::fromLatin1(hash.result().toHex());
+        if (actual != m_expectedSha256) {
+            reject(QStringLiteral("安装包 SHA-256 校验失败（期望 %1…，实际 %2…），已删除")
+                       .arg(m_expectedSha256.left(12), actual.left(12)));
+            return;
+        }
+    }
+
+    switch (verifyAuthenticode(m_targetPath)) {
+    case SignatureState::Invalid:
+        reject(QStringLiteral("安装包数字签名无效（Authenticode），已拒绝"));
+        return;
+    case SignatureState::Unsigned:
+        qWarning("lsc.update: 安装包未签名（Authenticode）：暂按 SHA-256/大小校验放行");
+        break;
+    case SignatureState::Valid:
+        qInfo("lsc.update: 安装包 Authenticode 签名有效");
+        break;
+    }
+
+    emit finished(m_targetPath);
 }
 
 void UpdateDownloader::cancel() {
@@ -198,10 +348,21 @@ void UpdateDownloader::cleanup() {
         reply->abort();
         reply->deleteLater();
     }
+    if (m_sumsReply) {
+        QNetworkReply* reply = m_sumsReply;
+        m_sumsReply = nullptr;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
     if (m_file.isOpen()) m_file.close();
     if (!m_targetPath.isEmpty()) QFile::remove(m_targetPath);
     m_candidates.clear();
     m_nextCandidate = 0;
+    m_sumsCandidates.clear();
+    m_sumsNext = 0;
+    m_sumsSaw404 = false;
+    m_expectedSha256.clear();
 }
 
 }  // namespace lsc
