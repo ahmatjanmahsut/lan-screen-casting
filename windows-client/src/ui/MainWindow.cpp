@@ -573,10 +573,29 @@ QWidget* MainWindow::buildSecondaryPage() {
     // ---- 卡片 1：虚拟副屏 ----
     auto* vddCard = addCard(
         QStringLiteral("虚拟副屏"),
-        QStringLiteral("在系统里创建一块虚拟显示器作为第二屏；电视/设备投送都采集这块屏。"
-                       "位置与布局方向请在系统显示设置里拖动虚拟屏，画质在「画质」页设置。"));
+        QStringLiteral("在系统里创建一块虚拟显示器作为第二屏；默认关闭，在设备页选择「扩展」"
+                       "时会自动开启，关闭软件时同步关闭。位置与布局方向请在系统显示设置里"
+                       "拖动虚拟屏，画质在「画质」页设置。"));
     {
         auto* cardLayout = static_cast<QVBoxLayout*>(vddCard->layout());
+        auto* toggleRow = new QWidget(vddCard);
+        auto* toggleLayout = new QHBoxLayout(toggleRow);
+        toggleLayout->setContentsMargins(0, 0, 0, 0);
+        toggleLayout->setSpacing(Theme::Metrics::InlineGap);
+        toggleLayout->addWidget(
+            makeLabel(QStringLiteral("虚拟屏幕"), QStringLiteral("Value"), TypeToken::Body,
+                      600, toggleRow));
+        toggleLayout->addStretch(1);
+        m_vddSwitch = new ToggleSwitch(toggleRow);
+        m_vddSwitch->setChecked(false);
+        toggleLayout->addWidget(m_vddSwitch);
+        cardLayout->addWidget(toggleRow);
+        connect(m_vddSwitch, &QAbstractButton::toggled, this, [this](bool on) {
+            if (m_syncingVddSwitch || m_secondaryBusy) return;
+            if (on) applySecondaryDisplay();
+            else releaseSecondaryDisplay();
+        });
+
         m_secondaryStatusLabel = makeLabel(QStringLiteral("—"), QStringLiteral("Caption"),
                                            TypeToken::Body, 600, vddCard);
         m_secondaryStatusLabel->setWordWrap(true);
@@ -633,20 +652,12 @@ QWidget* MainWindow::buildSecondaryPage() {
         auto* actionLayout = new QHBoxLayout(actions);
         actionLayout->setContentsMargins(0, 0, 0, 0);
         actionLayout->setSpacing(Theme::Metrics::InlineGap);
-        m_applyVddBtn = makeButton(QStringLiteral("启用副屏"), "Primary", actions);
-        m_releaseVddBtn = makeButton(QStringLiteral("停用副屏"), "Secondary", actions);
         auto* systemSettingsBtn =
             makeButton(QStringLiteral("打开系统显示设置…"), "Secondary", actions);
-        actionLayout->addWidget(m_applyVddBtn);
-        actionLayout->addWidget(m_releaseVddBtn);
         actionLayout->addStretch(1);
         actionLayout->addWidget(systemSettingsBtn);
         cardLayout->addWidget(actions);
 
-        connect(m_applyVddBtn, &QPushButton::clicked, this,
-                &MainWindow::applySecondaryDisplay);
-        connect(m_releaseVddBtn, &QPushButton::clicked, this,
-                &MainWindow::releaseSecondaryDisplay);
         connect(systemSettingsBtn, &QPushButton::clicked, this,
                 &MainWindow::openSystemDisplaySettings);
     }
@@ -696,7 +707,7 @@ QWidget* MainWindow::buildSecondaryPage() {
         cardLayout->addWidget(actions);
 
         m_castHint = makeLabel(
-            QStringLiteral("提示：投送 TV App 前先启用副屏；DLNA 投送会按虚拟副屏分辨率输出。"),
+            QStringLiteral("提示：投送会自动开启虚拟屏幕，退出软件时自动关闭；DLNA 投送按虚拟副屏分辨率输出。"),
             QStringLiteral("Muted"), TypeToken::Caption, 400, castCard);
         m_castHint->setWordWrap(true);
         cardLayout->addWidget(m_castHint);
@@ -940,7 +951,7 @@ QWidget* MainWindow::buildSettingsPage() {
 #ifdef LSC_APP_VERSION
     const QString appVersion = QStringLiteral(LSC_APP_VERSION);
 #else
-    const QString appVersion = QStringLiteral("1.5.3");
+    const QString appVersion = QStringLiteral("1.5.4");
 #endif
     auto* versionValue =
         makeLabel(appVersion, QStringLiteral("Value"), TypeToken::Body, 600);
@@ -1095,6 +1106,16 @@ void MainWindow::refreshSecondary() {
         const QString status = m_orchestrator->secondaryDisplayStatus();
         m_secondaryStatusLabel->setText(status.isEmpty() ? QStringLiteral("—") : status);
     }
+    if (m_vddSwitch && m_orchestrator) {
+        const bool on = m_orchestrator->secondaryDisplayEnabled();
+        if (m_vddSwitch->isChecked() != on) {
+            // ToggleSwitch 的滑块动画挂在 toggled 上，不能用 QSignalBlocker 静默，
+            // 否则滑块停在旧位置；用同步标志忽略回调即可。
+            m_syncingVddSwitch = true;
+            m_vddSwitch->setChecked(on);
+            m_syncingVddSwitch = false;
+        }
+    }
     updateSecondaryActions();
 }
 
@@ -1199,9 +1220,13 @@ void MainWindow::updateSecondaryActions() {
         m_stopDlnaBtn->setToolTip(casting ? QString()
                                           : QStringLiteral("当前没有进行中的 DLNA 投送"));
     }
-    // 启用/停用副屏：配置操作进行中禁用，避免重复触发。
-    if (m_applyVddBtn) m_applyVddBtn->setEnabled(!m_secondaryBusy);
-    if (m_releaseVddBtn) m_releaseVddBtn->setEnabled(!m_secondaryBusy);
+    // 虚拟屏幕开关：配置操作进行中禁用；未安装驱动时禁用并提示原因。
+    if (m_vddSwitch) {
+        const bool available = m_orchestrator && m_orchestrator->secondaryDisplayAvailable();
+        m_vddSwitch->setEnabled(!m_secondaryBusy && available);
+        m_vddSwitch->setToolTip(available ? QString()
+                                          : QStringLiteral("未安装虚拟显示驱动"));
+    }
 }
 
 void MainWindow::refreshDiagnostics() {
@@ -1307,12 +1332,39 @@ void MainWindow::applyDisplayMode(int index) {
                                  : SessionOrchestrator::DisplayMode::Mirror;
     if (m_orchestrator->displayMode(id) == mode) return;  // 同模式点击：无操作
 
+    const bool streaming = m_orchestrator->isDeviceStreaming(id);
+
+    // 用户选择「扩展」→ 立即开启虚拟屏幕；非扩展状态默认关闭。
+    if (mode == SessionOrchestrator::DisplayMode::Extend) {
+        m_secondaryBusy = true;
+        updateSecondaryActions();
+        setStatusText(QStringLiteral("正在开启虚拟屏幕…"));
+        QString vddError;
+        const bool vddOk = m_orchestrator->ensureSecondaryDisplay(
+            selectedVddSize(), selectedVddRotation(), &vddError);
+        m_secondaryBusy = false;
+        refreshSecondary();
+        if (!vddOk) {
+            m_modeHint->setText(QStringLiteral("启用虚拟屏幕失败：%1").arg(vddError));
+            MessageDialog::present(this, QStringLiteral("无法切换到扩展模式"),
+                                   QStringLiteral("%1\n\n已保持原显示模式。").arg(vddError),
+                                   Token::Warn);
+            refreshDisplayMode();
+            return;
+        }
+    }
+
     // 设备未串流：只记偏好，立即生效于下次串流
-    if (!m_orchestrator->isDeviceStreaming(id)) {
+    if (!streaming) {
         m_orchestrator->setDeviceMode(id, mode);
+        if (mode == SessionOrchestrator::DisplayMode::Mirror) {
+            m_orchestrator->autoReleaseSecondaryIfIdle();
+            refreshSecondary();
+        }
         refreshDisplayMode();
-        setStatusText(index == 1 ? QStringLiteral("已设为扩展模式（下次串流时生效）")
-                                 : QStringLiteral("已设为复制模式（下次串流时生效）"));
+        setStatusText(mode == SessionOrchestrator::DisplayMode::Extend
+                          ? QStringLiteral("已设为扩展模式，虚拟屏幕已开启（下次串流时生效）")
+                          : QStringLiteral("已设为复制模式（下次串流时生效）"));
         return;
     }
 
@@ -1328,7 +1380,8 @@ void MainWindow::applyDisplayMode(int index) {
     QString error;
     const bool ok = m_orchestrator->applyDisplayMode(id, mode, &error);
     if (ok) {
-        // 成功提示与按钮恢复已由 displayModeChanged 处理器完成，不再刷新覆盖
+        // 成功提示与按钮恢复已由 displayModeChanged 处理器完成，不再刷新覆盖。
+        // 切回复制后若已无扩展设备，applyDisplayMode 内部已自动关闭虚拟屏幕。
         return;
     }
     // 失败：恢复按钮、保持切换前的模式高亮，并给出失败文案
@@ -1371,6 +1424,7 @@ void MainWindow::applySecondaryDisplay() {
         setStatusText(text);
     } else {
         setStatusText(QStringLiteral("副屏启用失败"));
+        refreshSecondary();  // 开关回弹到实际状态
         MessageDialog::present(this, QStringLiteral("副屏启用失败"),
                                error.isEmpty() ? QStringLiteral("虚拟副屏创建失败，请确认已安装"
                                                                "虚拟显示驱动。")
@@ -1389,10 +1443,11 @@ void MainWindow::releaseSecondaryDisplay() {
     m_secondaryBusy = false;
     if (ok) {
         refreshSecondary();
-        setStatusText(QStringLiteral("虚拟副屏已停用"));
+        setStatusText(QStringLiteral("虚拟屏幕已关闭"));
     } else {
         // 常见拒绝：DLNA 投送中 / 有电视正使用虚拟副屏串流。
         setStatusText(QStringLiteral("停用副屏被拒绝"));
+        refreshSecondary();  // 开关回弹到实际状态
         MessageDialog::present(this, QStringLiteral("停用副屏失败"),
                                error.isEmpty() ? QStringLiteral("当前有会话正在使用虚拟副屏，"
                                                                "请先停止投送。")
@@ -1492,8 +1547,12 @@ void MainWindow::castToSelected() {
     }
 
     m_secondaryBusy = false;
-    if (!ok && !error.isEmpty()) {
-        MessageDialog::present(this, QStringLiteral("投送失败"), error, Token::Warn);
+    if (!ok) {
+        // 投送失败且没有设备处于扩展模式时，不留下刚被投送流程打开的虚拟屏幕。
+        m_orchestrator->autoReleaseSecondaryIfIdle();
+        if (!error.isEmpty()) {
+            MessageDialog::present(this, QStringLiteral("投送失败"), error, Token::Warn);
+        }
     }
     refreshSecondary();
     refreshCastList();

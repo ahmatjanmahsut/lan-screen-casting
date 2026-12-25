@@ -4,7 +4,7 @@
 
 !define APPNAME "LanScreen Windows Client"
 !define COMPANYNAME "LanScreen"
-!define APPVERSION "1.5.3"
+!define APPVERSION "1.5.4"
 !define APPGUID "{{8F2A9E4D-6C31-4B7A-9D58-1A2B3C4D5E6F}}"
 !define EXENAME "lanscreen.exe"
 
@@ -49,6 +49,11 @@ SetCompressor /SOLID lzma
 ; ---------------------------------------------------------------------------
 Section "CoreFiles" SEC_CORE
   SectionIn RO
+  ; 升级/重装：先停止并移除旧版虚拟屏幕辅助服务，避免覆盖正在运行的 lsc_vdd_helper.exe。
+  nsExec::ExecToLog 'sc stop LanScreenVddHelper'
+  Sleep 600
+  nsExec::ExecToLog 'sc delete LanScreenVddHelper'
+  Sleep 200
   SetOutPath "$INSTDIR"
   File /r "payload\*.*"
   ; 开始菜单快捷方式
@@ -207,7 +212,45 @@ Section "VirtualDisplay" SEC_VDD
   CreateDirectory "C:\VirtualDisplayDriver"
   CopyFiles /SILENT "$INSTDIR\driver\option.txt" "C:\VirtualDisplayDriver\option.txt"
   WriteRegStr HKLM "SOFTWARE\MikeTheTech\VirtualDisplayDriver" "VDDPATH" "C:\VirtualDisplayDriver"
-  DetailPrint "虚拟显示器就绪：显示设置里应出现 Virtual Display Driver"
+
+  ; 虚拟屏幕默认关闭：VDD 26.12.3 不支持 <count>0</count>（会被强制改回 1），
+  ; 真正的开关是禁用/启用 Root\MttVDD 设备节点。普通用户无权操作 PnP 设备，
+  ; 因此注册随包的 lsc_vdd_helper.exe 为 LocalSystem 服务（命名管道按需开关），
+  ; 安装结束时先禁用设备，只有应用里选择“扩展”或打开开关时才启用。
+  ${If} ${FileExists} "$INSTDIR\lsc_vdd_helper.exe"
+    DetailPrint "注册虚拟屏幕辅助服务..."
+    nsExec::ExecToLog 'sc create LanScreenVddHelper binpath= "\"$INSTDIR\lsc_vdd_helper.exe\" --service" start= auto DisplayName= "LanScreen Virtual Display Helper"'
+    Pop $0
+    ${If} $0 != 0
+      ; 已存在（升级/重复安装）时改为更新配置
+      nsExec::ExecToLog 'sc config LanScreenVddHelper binpath= "\"$INSTDIR\lsc_vdd_helper.exe\" --service" start= auto'
+      Pop $0
+      ${If} $0 != 0
+        DetailPrint "警告：注册虚拟屏幕辅助服务失败（退出码 $0）"
+      ${EndIf}
+    ${EndIf}
+    nsExec::ExecToLog 'sc description LanScreenVddHelper "LanScreen virtual display switch helper"'
+
+    DetailPrint "默认关闭虚拟屏幕..."
+    nsExec::ExecToLog '"$INSTDIR\lsc_vdd_helper.exe" disable'
+    Pop $0
+    ${If} $0 != 0
+      DetailPrint "警告：默认关闭虚拟屏幕失败（退出码 $0），首次启动 LanScreen 时会再次关闭"
+    ${EndIf}
+
+    DetailPrint "启动虚拟屏幕辅助服务..."
+    nsExec::ExecToLog 'sc start LanScreenVddHelper'
+    Pop $0
+    ${If} $0 != 0
+    ${AndIf} $0 != 1056
+      ; 服务起不来时不能把设备留在禁用态（否则应用无法再开启虚拟屏）：回退为启用。
+      DetailPrint "警告：虚拟屏幕辅助服务启动失败（退出码 $0），回退启用虚拟屏幕"
+      nsExec::ExecToLog '"$INSTDIR\lsc_vdd_helper.exe" enable'
+    ${EndIf}
+  ${Else}
+    DetailPrint "警告：缺少 lsc_vdd_helper.exe，跳过虚拟屏幕默认关闭配置"
+  ${EndIf}
+  DetailPrint "虚拟显示器就绪：默认关闭，应用内选择扩展或打开开关时启用"
 SectionEnd
 
 LangString DESC_VDD ${LANG_SIMPCHINESE} "安装虚拟显示器驱动（扩展屏 / 复制屏）"
@@ -232,6 +275,12 @@ LangString DESC_DESKTOP ${LANG_ENGLISH} "Create desktop shortcut"
 ; 卸载不阻断：任何一步失败只 DetailPrint 警告，避免驱动残留把卸载卡死。
 ; ---------------------------------------------------------------------------
 Section "Uninstall"
+  ; 先停止并删除虚拟屏幕辅助服务（释放 lsc_vdd_helper.exe 并避免遗留服务）
+  DetailPrint "移除虚拟屏幕辅助服务..."
+  nsExec::ExecToLog 'sc stop LanScreenVddHelper'
+  Sleep 400
+  nsExec::ExecToLog 'sc delete LanScreenVddHelper'
+
   ; nefcon 按 HardwareID 枚举设备，不需要设备实例路径（NSIS 里无法可靠枚举）。
   ${If} ${FileExists} "$INSTDIR\driver\nefconc.exe"
     DetailPrint "移除虚拟显示设备..."

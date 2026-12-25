@@ -9,6 +9,7 @@
 #include <QThread>
 
 #include <algorithm>
+#include <iterator>
 #include <vector>
 
 #ifndef NOMINMAX
@@ -24,6 +25,7 @@ namespace {
 
 constexpr wchar_t kDefaultPipe[] = L"\\\\.\\pipe\\MTTVirtualDisplayPipe";
 constexpr wchar_t kRegKey[] = L"SOFTWARE\\MikeTheTech\\VirtualDisplayDriver";
+constexpr wchar_t kHelperPipe[] = L"\\\\.\\pipe\\LanScreenVddHelper";
 
 QString defaultConfigDir() {
     HKEY key = nullptr;
@@ -96,6 +98,49 @@ bool isVirtualMonitorDevice(const QString& gdiName) {
            p.contains(QStringLiteral("MTT")) || p.contains(QStringLiteral("VIRTUAL"));
 }
 
+// 驱动已安装但设备被禁用时，虚拟屏和驱动管道都不存在；设备节点仍在
+// HKLM\SYSTEM\CurrentControlSet\Enum\ROOT\DISPLAY\* 下（HardwareID = Root\MttVDD）。
+// 用它判断“驱动是否安装”，这样禁用状态下仍允许用户重新开启。
+bool registryHasVddDevice() {
+    HKEY root = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Enum\\ROOT\\DISPLAY", 0,
+                      KEY_READ, &root) != ERROR_SUCCESS) {
+        return false;
+    }
+    bool found = false;
+    for (DWORD i = 0; !found && i < 64; ++i) {
+        wchar_t sub[64] = {};
+        DWORD subLen = DWORD(std::size(sub));
+        if (RegEnumKeyExW(root, i, sub, &subLen, nullptr, nullptr, nullptr, nullptr) !=
+            ERROR_SUCCESS) {
+            break;
+        }
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(root, sub, 0, KEY_READ, &key) != ERROR_SUCCESS) continue;
+        wchar_t data[512] = {};
+        DWORD size = sizeof(data);
+        DWORD type = 0;
+        if (RegQueryValueExW(key, L"HardwareID", nullptr, &type, reinterpret_cast<LPBYTE>(data),
+                             &size) == ERROR_SUCCESS &&
+            type == REG_MULTI_SZ) {
+            const wchar_t* p = data;
+            const wchar_t* end = reinterpret_cast<const wchar_t*>(
+                reinterpret_cast<const BYTE*>(data) + size);
+            while (p < end && *p) {
+                if (QString::fromWCharArray(p).compare(QStringLiteral("Root\\MttVDD"),
+                                                       Qt::CaseInsensitive) == 0) {
+                    found = true;
+                    break;
+                }
+                p += wcslen(p) + 1;
+            }
+        }
+        RegCloseKey(key);
+    }
+    RegCloseKey(root);
+    return found;
+}
+
 }  // namespace
 
 WindowsVirtualDisplayProvider::WindowsVirtualDisplayProvider(QString configDir)
@@ -135,6 +180,48 @@ bool WindowsVirtualDisplayProvider::sendPipe(const QString& command, QString* re
     }
     CloseHandle(h);
     return true;
+}
+
+bool WindowsVirtualDisplayProvider::helperRequest(const QString& command, QString* response,
+                                                  int timeoutMs) const {
+    const std::wstring path = std::wstring(kHelperPipe);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                           0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        qCDebug(lcVdd) << "辅助服务管道不可用 err" << int(GetLastError());
+        return false;
+    }
+    const QByteArray payload = (command + QLatin1Char('\n')).toUtf8();
+    DWORD written = 0;
+    const BOOL writeOk =
+        WriteFile(h, payload.constData(), DWORD(payload.size()), &written, nullptr);
+    if (!writeOk) {
+        qCWarning(lcVdd) << "辅助服务管道写入失败" << command << "err" << int(GetLastError());
+        CloseHandle(h);
+        return false;
+    }
+    if (response) {
+        response->clear();
+        WaitForSingleObject(h, DWORD(std::max(0, timeoutMs)));
+        char buf[512] = {};
+        DWORD read = 0;
+        if (ReadFile(h, buf, DWORD(sizeof(buf) - 1), &read, nullptr) && read > 0) {
+            *response = QString::fromUtf8(buf, int(read)).trimmed();
+        }
+    }
+    CloseHandle(h);
+    return true;
+}
+
+bool WindowsVirtualDisplayProvider::waitForVirtualMonitor(bool present, int timeoutMs) const {
+    QElapsedTimer timer;
+    timer.start();
+    for (;;) {
+        const bool exists = findVirtualMonitor(CaptureEngine::enumerateMonitors(), nullptr);
+        if (exists == present) return true;
+        if (timer.elapsed() >= timeoutMs) return false;
+        QThread::msleep(150);
+    }
 }
 
 bool WindowsVirtualDisplayProvider::findVirtualMonitor(const QVector<MonitorInfo>& monitors,
@@ -275,6 +362,85 @@ bool WindowsVirtualDisplayProvider::isEnabled() const {
     return findVirtualMonitor(CaptureEngine::enumerateMonitors(), nullptr);
 }
 
+bool WindowsVirtualDisplayProvider::isDriverInstalled() const {
+    if (findVirtualMonitor(CaptureEngine::enumerateMonitors(), nullptr)) return true;
+    if (monitorCountAvailable()) return true;
+    return registryHasVddDevice();
+}
+
+bool WindowsVirtualDisplayProvider::setEnabled(bool enabled, QString* error) {
+    auto fail = [error](const QString& text) {
+        if (error) *error = text;
+        return false;
+    };
+    if (error) error->clear();
+    if (enabled) {
+        if (isEnabled()) return true;
+        if (!isAvailable()) return fail(unavailableReason());
+
+        QString reply;
+        const bool helperReachable = helperRequest(QStringLiteral("ENABLE"), &reply, 8000);
+        if (helperReachable && reply.startsWith(QStringLiteral("OK"))) {
+            if (waitForVirtualMonitor(true, kDisplayPollWindowMs)) {
+                qCInfo(lcVdd) << "虚拟屏幕已开启（辅助服务 ENABLE）";
+                return true;
+            }
+            return fail(monitorNotAppearingError());
+        }
+        if (helperReachable && reply.startsWith(QStringLiteral("ERR"))) {
+            return fail(QStringLiteral("开启虚拟屏幕失败：%1")
+                            .arg(reply.mid(3).trimmed()));
+        }
+        qCWarning(lcVdd).noquote()
+            << QStringLiteral("辅助服务启用虚拟屏幕不可用（%1），回退旧管道自愈")
+                   .arg(reply.isEmpty() ? QStringLiteral("未连接") : reply);
+        // 兼容旧安装（未注册辅助服务）：沿用 SETDISPLAYCOUNT 0 → 500ms → 1 的两轮自愈。
+        bool recovered = false;
+        for (int attempt = 0; attempt < kHealRounds && !recovered; ++attempt) {
+            if (attempt > 0) {
+                if (waitForVirtualMonitor(true, 0)) {
+                    recovered = true;
+                    break;
+                }
+                qCInfo(lcVdd) << "虚拟屏未出现，自愈重试：SETDISPLAYCOUNT 0 → 500ms → 1";
+                sendPipe(QStringLiteral("SETDISPLAYCOUNT 0"), nullptr, 800);
+                QThread::msleep(kHealGapMs);
+            }
+            qCInfo(lcVdd) << "没有虚拟屏，尝试 SETDISPLAYCOUNT 1";
+            sendPipe(QStringLiteral("SETDISPLAYCOUNT 1"), nullptr, 800);
+            const int window = (attempt == 0 ? kDisplayPollWindowMs : kHealPollWindowMs);
+            if (waitForVirtualMonitor(true, window)) recovered = true;
+        }
+        if (!recovered) return fail(monitorNotAppearingError());
+        return true;
+    }
+
+    // 关闭：即使当前枚举不到虚拟屏，也尽量向辅助服务发 DISABLE，确保设备保持禁用。
+    const bool wasPresent = isEnabled();
+    QString reply;
+    const bool helperReachable = helperRequest(QStringLiteral("DISABLE"), &reply, 8000);
+    if (helperReachable && reply.startsWith(QStringLiteral("OK"))) {
+        if (waitForVirtualMonitor(false, 3000)) {
+            m_lastMonitorPath.clear();
+            qCInfo(lcVdd) << "虚拟屏幕已关闭（辅助服务 DISABLE）";
+            return true;
+        }
+        return fail(QStringLiteral("关闭虚拟屏幕后仍检测到虚拟显示器"));
+    }
+    if (helperReachable && reply.startsWith(QStringLiteral("ERR"))) {
+        return fail(QStringLiteral("关闭虚拟屏幕失败：%1").arg(reply.mid(3).trimmed()));
+    }
+    qCWarning(lcVdd).noquote()
+        << QStringLiteral("辅助服务停用虚拟屏幕不可用（%1），回退旧管道 SETDISPLAYCOUNT 0")
+               .arg(reply.isEmpty() ? QStringLiteral("未连接") : reply);
+    if (wasPresent) sendPipe(QStringLiteral("SETDISPLAYCOUNT 0"), nullptr, 800);
+    if (waitForVirtualMonitor(false, wasPresent ? 1500 : 0)) {
+        m_lastMonitorPath.clear();
+        return true;
+    }
+    return fail(QStringLiteral("关闭虚拟屏幕失败：辅助服务不可用，虚拟屏未能移除"));
+}
+
 MonitorInfo WindowsVirtualDisplayProvider::virtualMonitor() const {
     MonitorInfo out;
     if (findVirtualMonitor(CaptureEngine::enumerateMonitors(), &out)) return out;
@@ -287,7 +453,7 @@ QString WindowsVirtualDisplayProvider::statusSummary() const {
     }
     MonitorInfo vdd;
     if (!findVirtualMonitor(CaptureEngine::enumerateMonitors(), &vdd)) {
-        return QStringLiteral("虚拟显示驱动已安装，副屏未启用");
+        return QStringLiteral("虚拟屏幕已关闭（驱动已安装，可打开开关启用）");
     }
     int rot = vdd.rotation;
     if (rot != 90 && rot != 180 && rot != 270) rot = int(currentRotation(vdd.deviceName));
@@ -510,9 +676,7 @@ bool WindowsVirtualDisplayProvider::monitorCountAvailable() const {
 }
 
 bool WindowsVirtualDisplayProvider::isAvailable() const {
-    MonitorInfo vdd;
-    if (findVirtualMonitor(CaptureEngine::enumerateMonitors(), &vdd)) return true;
-    return monitorCountAvailable();
+    return isDriverInstalled();
 }
 
 QString WindowsVirtualDisplayProvider::unavailableReason() const {
@@ -530,44 +694,15 @@ bool WindowsVirtualDisplayProvider::create(const QString& label, const QSize& si
     QVector<MonitorInfo> monitors = CaptureEngine::enumerateMonitors();
     if (!findVirtualMonitor(monitors, &vdd)) {
         m_lastMonitorPath.clear();
-        // E6 驱动韧性（适用范围有限的尽力而为）：
-        // Windows 更新可能移除 Root\MttVDD 设备节点，但驱动配置里的
-        // VddDeviceCreated marker 仍是 1——安装器认为"已装过"不会重建设备节点。
-        // 注意：节点被移除时驱动/管道通常也随之消失，那种场景根本走不到这里
-        // （上游 isAvailable() 前置门控直接拦下）；本自愈真正覆盖的是
-        // "管道活着、屏数停留在 0 或计数卡住"这一类运行时状态。
-        // 清零（赶掉可能卡住的旧计数）→ 等 500ms → 重设 1，共两轮；仍不行才交回失败。
-        bool recovered = false;
-        for (int attempt = 0; attempt < kHealRounds && !recovered; ++attempt) {
-            if (attempt > 0) {
-                // 发 0 前重新枚举确认：round 1 的轮询到窗口上限就退出，两次 250ms
-                // 采样之间屏可能已经出现（首装/更新后驱动初始化偏慢），直接清零
-                // 会把刚就位的屏拆掉——那属于误伤。
-                monitors = CaptureEngine::enumerateMonitors();
-                if (findVirtualMonitor(monitors, &vdd)) {
-                    recovered = true;
-                    break;
-                }
-                qCInfo(lcVdd) << "虚拟屏未出现，自愈重试：SETDISPLAYCOUNT 0 → 500ms → 1";
-                sendPipe(QStringLiteral("SETDISPLAYCOUNT 0"), nullptr, 800);
-                QThread::msleep(kHealGapMs);
-            }
-            // 屏数可能是 0：让驱动加一块（需要管理员 + vdd_settings.xml 可写）
-            qCInfo(lcVdd) << "没有虚拟屏，尝试 SETDISPLAYCOUNT 1";
-            sendPipe(QStringLiteral("SETDISPLAYCOUNT 1"), nullptr, 800);
-            QElapsedTimer timer;
-            timer.start();
-            const int window = (attempt == 0 ? kDisplayPollWindowMs : kHealPollWindowMs);
-            while (timer.elapsed() < window) {
-                QThread::msleep(250);
-                monitors = CaptureEngine::enumerateMonitors();
-                if (findVirtualMonitor(monitors, &vdd)) {
-                    recovered = true;
-                    break;
-                }
-            }
+        // 虚拟显示设备默认关闭（安装后/非扩展状态）。这里按需开启：
+        // 优先让辅助服务启用 Root\MttVDD 设备；旧安装没有服务时走 SETDISPLAYCOUNT 自愈。
+        QString enableError;
+        if (!setEnabled(true, &enableError)) {
+            if (error) *error = enableError.isEmpty() ? monitorNotAppearingError() : enableError;
+            return false;
         }
-        if (!recovered && !findVirtualMonitor(monitors, &vdd)) {
+        monitors = CaptureEngine::enumerateMonitors();
+        if (!findVirtualMonitor(monitors, &vdd)) {
             if (error) *error = monitorNotAppearingError();
             return false;
         }
@@ -670,9 +805,13 @@ bool WindowsVirtualDisplayProvider::create(const QString& label, const QSize& si
 
 void WindowsVirtualDisplayProvider::destroy(quint32 displayId) {
     Q_UNUSED(displayId)
-    // 把屏数降回 0；没有管理员权限时驱动会拒绝写 vdd_settings.xml，这里只记录
-    if (!sendPipe(QStringLiteral("SETDISPLAYCOUNT 0"), nullptr, 800)) {
-        qCWarning(lcVdd) << "SETDISPLAYCOUNT 0 未送达（虚拟屏保留，可在显示设置中手动停用）";
+    // 真正关闭虚拟屏幕：禁用 Root\MttVDD 设备节点（辅助服务），失败时回退旧管道。
+    if (isDriverInstalled()) {
+        QString err;
+        if (!setEnabled(false, &err)) {
+            qCWarning(lcVdd).noquote()
+                << QStringLiteral("关闭虚拟屏幕失败：%1").arg(err);
+        }
     }
     m_lastMonitorPath.clear();
 }

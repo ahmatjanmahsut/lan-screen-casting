@@ -127,10 +127,10 @@ private:
 
     // ---- 副屏页 ----
     QLabel* m_secondaryStatusLabel = nullptr;   // 虚拟副屏状态（orchestrator->secondaryDisplayStatus）
+    ToggleSwitch* m_vddSwitch = nullptr;        // 虚拟屏幕开关（默认关闭；扩展时自动开启）
+    bool m_syncingVddSwitch = false;            // 程序同步开关状态中（忽略 toggled 回调）
     SegmentedControl* m_vddResolutionSeg = nullptr;  // 虚拟副屏分辨率
     SegmentedControl* m_vddRotationSeg = nullptr;    // 虚拟副屏旋转
-    QPushButton* m_applyVddBtn = nullptr;       // 启用 / 应用副屏设置
-    QPushButton* m_releaseVddBtn = nullptr;     // 停用副屏
     QStackedWidget* m_castStack = nullptr;
     QListWidget* m_castList = nullptr;          // 投送设备列表
     CardListDelegate* m_castDelegate = nullptr;

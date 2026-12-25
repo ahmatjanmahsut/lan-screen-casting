@@ -4675,6 +4675,13 @@ void testSecondaryDisplayApiGuards() {
           QStringLiteral("未初始化时 ensureSecondaryDisplay 失败并给出原因"), err);
     check(orch.releaseSecondaryDisplay(&err),
           QStringLiteral("未初始化时 releaseSecondaryDisplay 幂等成功"));
+    check(!orch.secondaryDisplayAvailable(),
+          QStringLiteral("未初始化时 secondaryDisplayAvailable=false"));
+    check(!orch.secondaryDisplayEnabled(),
+          QStringLiteral("未初始化时 secondaryDisplayEnabled=false"));
+    err.clear();
+    check(orch.autoReleaseSecondaryIfIdle(&err),
+          QStringLiteral("未初始化时 autoReleaseSecondaryIfIdle 幂等成功"));
     CastDevice tv;
     tv.kind = CastKind::LanScreenTv;
     tv.id = QString(32, QLatin1Char('a'));

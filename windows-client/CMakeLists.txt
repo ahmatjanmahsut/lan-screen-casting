@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(LanScreenWindowsClient VERSION 1.5.3 LANGUAGES CXX)
+project(LanScreenWindowsClient VERSION 1.5.4 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # LanScreen Windows 客户端（Qt 6 + CMake + vcpkg）
@@ -157,6 +157,13 @@ qt_add_executable(lanscreen WIN32
 )
 target_link_libraries(lanscreen PRIVATE lsc_core dbghelp)
 
+# 虚拟显示设备开关辅助服务（无 Qt 依赖，安装器注册为 LocalSystem 服务）：
+# 普通用户进程无权禁用/启用 PnP 设备，桌面端通过命名管道请求它开关 Root\MttVDD。
+add_executable(lsc_vdd_helper src/vdd_helper/vdd_helper_main.cpp)
+target_link_libraries(lsc_vdd_helper PRIVATE setupapi cfgmgr32 advapi32)
+set_target_properties(lsc_vdd_helper PROPERTIES
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 if(LSC_BUILD_SELFTEST)
     add_executable(lsc_selftest tests/selftest_main.cpp)
     target_link_libraries(lsc_selftest PRIVATE lsc_core)
@@ -177,4 +184,4 @@ if(LSC_FFMPEG_FOUND AND EXISTS "${LSC_FFMPEG_ROOT}/bin")
 endif()
 
 # windeployqt 提示（安装包构建由 installer/ 负责）
-install(TARGETS lanscreen RUNTIME DESTINATION .)
+install(TARGETS lanscreen lsc_vdd_helper RUNTIME DESTINATION .)

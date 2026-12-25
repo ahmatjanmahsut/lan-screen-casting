@@ -90,13 +90,19 @@ public:
     CastDiscovery* castDiscovery() const { return m_castDiscovery.get(); }
     /** 副屏状态：未安装驱动 / 未启用 / 已启用+分辨率+旋转+位置 */
     QString secondaryDisplayStatus() const;
+    /** 虚拟显示驱动是否已安装（设备被禁用时仍为 true，可重新开启） */
+    bool secondaryDisplayAvailable() const;
+    /** 虚拟屏幕当前是否开启（系统里存在虚拟显示器） */
+    bool secondaryDisplayEnabled() const;
     /** 虚拟副屏当前实际桌面尺寸（未启用返回空 QSize） */
     QSize secondaryDisplayDesktopSize() const;
     /** 记住期望尺寸/旋转并调用 provider create() + 旋转；成功 emit secondaryDisplayChanged() */
     bool ensureSecondaryDisplay(const QSize& size, quint16 rotationDegrees,
                                 QString* error = nullptr);
-    /** 释放虚拟屏（SETDISPLAYCOUNT 0）；DLNA 投送中或有活跃 StreamGroup 使用虚拟屏时拒绝 */
+    /** 释放虚拟屏（关闭 Root\MttVDD 设备）；DLNA 投送中或有活跃 StreamGroup 使用虚拟屏时拒绝 */
     bool releaseSecondaryDisplay(QString* error = nullptr);
+    /** 非扩展状态自动关闭：没有设备处于扩展模式且虚拟屏空闲时释放虚拟屏 */
+    bool autoReleaseSecondaryIfIdle(QString* error = nullptr);
     /** 触发 LanScreen TV App 接收端：确保副屏启用 + 设备设扩展模式 + 发 tv-cast */
     bool startLanScreenCast(const CastDevice& receiver, QString* error = nullptr);
     /** 启动 DLNA 实时流投送（虚拟屏采集 + H264/TS/HTTP + AAC 音频 + AVTransport） */
@@ -222,6 +228,8 @@ private:
     QSize m_secondaryDesiredSize{1920, 1080};
     quint16 m_secondaryDesiredRotation = 0;
     bool m_secondaryConfigured = false;
+    /** 是否有设备（含未持久化偏好）处于扩展模式；用于非扩展自动关闭判定 */
+    bool anyDeviceExtend() const;
     QString m_alias;
 
     mutable QMutex m_groupsMutex;

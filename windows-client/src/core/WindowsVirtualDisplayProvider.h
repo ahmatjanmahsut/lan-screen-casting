@@ -10,11 +10,13 @@
 // <配置目录>\option.txt，运行时用 ChangeDisplaySettingsEx 切档。
 //
 // 本类实现 ScreenTargetManager 预留的 IVirtualDisplayProvider：
-//   create()  = 确保虚拟屏存在 + 切到请求的分辨率 + 返回 DXGI displayId
-//   destroy() = 把虚拟屏数量降回 0（尽力而为，需要管理员权限时只记录）
+//   create()  = 开启虚拟显示设备 + 切到请求的分辨率 + 返回 DXGI displayId
+//   destroy() = 关闭虚拟显示设备（从 Windows 显示设置中移除）
 //
-// 注意：写 option.txt / SETDISPLAYCOUNT 需要管理员；只切分辨率
-// （ChangeDisplaySettingsEx）不需要。因此运行期优先复用安装时写好的分辨率集。
+// 开关方式：VDD 26.12.3 不支持 <count>0</count>（会被强制改回 1），所以“关闭”=
+// 禁用 Root\MttVDD PnP 设备节点。普通用户无权禁用设备，安装包会注册
+// lsc_vdd_helper 服务（LocalSystem），本类通过 \\.\pipe\LanScreenVddHelper
+// 请求启用/停用；服务不可用时退回旧管道命令 SETDISPLAYCOUNT 1/0（尽力而为）。
 
 #include "capture/CaptureTypes.h"
 #include "core/ScreenTargetManager.h"
@@ -43,6 +45,14 @@ public:
     // ---- 副屏状态与旋转（0/90/180/270°）----
     /** 虚拟屏当前是否存在（枚举到 VDD 显示器） */
     bool isEnabled() const;
+    /** 虚拟显示驱动是否已安装（设备节点存在即可，不要求当前已启用） */
+    bool isDriverInstalled() const;
+    /**
+     * 开启/关闭虚拟显示设备（真正的系统级开关：禁用/启用 Root\MttVDD 设备节点）。
+     * 开启会等待虚拟屏出现（复用 kDisplayPollWindowMs 预算）；关闭会等待虚拟屏消失。
+     * 成功返回 true；失败返回 false 并写 error。
+     */
+    bool setEnabled(bool enabled, QString* error = nullptr);
     /** 当前虚拟屏 MonitorInfo；不存在返回空结构 */
     MonitorInfo virtualMonitor() const;
     /** 人类可读状态：未安装驱动 / 未启用 / 已启用+分辨率+旋转+位置 */
@@ -121,7 +131,11 @@ public:
 private:
     /** 写命名管道命令（UTF-16 + NUL）。响应可选，最多等 timeoutMs */
     bool sendPipe(const QString& command, QString* response = nullptr, int timeoutMs = 800) const;
+    /** 向辅助服务发一行 UTF-8 请求（STATUS/ENABLE/DISABLE/PING），等待一行应答 */
+    bool helperRequest(const QString& command, QString* response, int timeoutMs) const;
     bool monitorCountAvailable() const;
+    /** 轮询等待虚拟屏出现/消失（present=true 等出现，false 等消失） */
+    bool waitForVirtualMonitor(bool present, int timeoutMs) const;
 
     /**
      * E4：把虚拟屏挪到所有物理屏最右侧物理屏的右边。已在目标位置则跳过（不写

@@ -110,6 +110,17 @@ bool SessionOrchestrator::init(const QString& layoutPath, QString* error) {
     // 虚拟显示驱动（IddCx）：装了就把 Provider 挂上，"扩展屏"模式才能用
     m_virtualDisplay = std::make_shared<WindowsVirtualDisplayProvider>();
     m_targets->setVirtualDisplayProvider(m_virtualDisplay);
+    // 非扩展状态默认关闭虚拟屏幕：安装后/上次异常退出后残留的设备都在启动时关闭，
+    // 只有用户选择“扩展”模式或手动打开开关时才启用。
+    if (m_virtualDisplay->isAvailable()) {
+        QString vddOffError;
+        if (!m_virtualDisplay->setEnabled(false, &vddOffError)) {
+            qCWarning(lcOrchestrator).noquote()
+                << QStringLiteral("启动时关闭虚拟屏幕失败：%1").arg(vddOffError);
+        } else {
+            qCInfo(lcOrchestrator) << "启动默认状态：虚拟屏幕已关闭";
+        }
+    }
     // 副屏接收端发现（LanScreen TV App / DLNA / AirPlay/多屏互动）
     if (m_castDiscovery) m_castDiscovery->stop();
     m_castDiscovery = std::make_unique<CastDiscovery>(this);
@@ -243,6 +254,16 @@ void SessionOrchestrator::shutdown() {
     if (m_discovery) m_discovery->stop();
     if (m_control) m_control->stop();
     if (m_capture) m_capture->stopAll();
+    // 软件关闭时同步关闭虚拟屏幕：等待设备禁用完成再退出，避免留下一块幽灵显示器。
+    if (m_virtualDisplay && m_virtualDisplay->isAvailable()) {
+        QString vddOffError;
+        if (m_virtualDisplay->setEnabled(false, &vddOffError)) {
+            qCInfo(lcOrchestrator) << "退出：虚拟屏幕已同步关闭";
+        } else {
+            qCWarning(lcOrchestrator).noquote()
+                << QStringLiteral("退出：关闭虚拟屏幕失败：%1").arg(vddOffError);
+        }
+    }
     m_initialized = false;
 }
 
@@ -392,6 +413,13 @@ bool SessionOrchestrator::applyDisplayMode(const QString& deviceId, DisplayMode 
         if (!m_targets->virtualDisplayAvailable(&status)) {
             return fail(status);
         }
+        // 用户选择“屏幕扩展”时立即开启虚拟屏幕（非扩展状态默认关闭）。
+        if (m_virtualDisplay) {
+            const QSize want = m_secondaryConfigured ? m_secondaryDesiredSize : QSize(1920, 1080);
+            const quint16 rot = m_secondaryConfigured ? m_secondaryDesiredRotation
+                                                      : m_virtualDisplay->desiredRotation();
+            if (!ensureSecondaryDisplay(want, rot, error)) return false;
+        }
     }
 
     // 先记偏好，再重建会话；重建失败时回滚偏好
@@ -501,6 +529,10 @@ bool SessionOrchestrator::applyDisplayMode(const QString& deviceId, DisplayMode 
 
     emit displayModeChanged(deviceId, mode == DisplayMode::Extend, true, QString());
     emit devicesChanged();
+    if (mode == DisplayMode::Mirror) {
+        // 切回非扩展：若没有其他设备仍处于扩展模式且虚拟屏空闲，同步关闭虚拟屏幕。
+        autoReleaseSecondaryIfIdle();
+    }
     return true;
 }
 
@@ -514,6 +546,41 @@ QSize SessionOrchestrator::secondaryDisplayDesktopSize() const {
     if (!m_virtualDisplay) return QSize();
     const MonitorInfo vdd = m_virtualDisplay->virtualMonitor();
     return vdd.deviceName.isEmpty() ? QSize() : vdd.geometry.size();
+}
+
+bool SessionOrchestrator::secondaryDisplayAvailable() const {
+    return m_virtualDisplay && m_virtualDisplay->isAvailable();
+}
+
+bool SessionOrchestrator::secondaryDisplayEnabled() const {
+    return m_virtualDisplay && m_virtualDisplay->isEnabled();
+}
+
+bool SessionOrchestrator::anyDeviceExtend() const {
+    for (auto it = m_deviceModeOverride.constBegin(); it != m_deviceModeOverride.constEnd(); ++it) {
+        if (it.value() == DisplayMode::Extend) return true;
+    }
+    if (m_registry) {
+        for (const DeviceRecord& rec : m_registry->devices()) {
+            if (m_deviceModeOverride.contains(rec.id)) continue;
+            if (displayMode(rec.id) == DisplayMode::Extend) return true;
+        }
+    }
+    return false;
+}
+
+bool SessionOrchestrator::autoReleaseSecondaryIfIdle(QString* error) {
+    if (error) error->clear();
+    if (!m_virtualDisplay || !m_virtualDisplay->isEnabled()) return true;
+    // 仍有设备处于扩展模式：虚拟屏幕是用户选择的结果，保持开启。
+    if (anyDeviceExtend()) return true;
+    {
+        QMutexLocker lock(&m_groupsMutex);
+        if (m_dlnaSession) return true;  // DLNA 投送占用中
+    }
+    // releaseSecondaryDisplay 自己还会校验是否有 StreamGroup 仍在使用虚拟屏；
+    // 被占用时返回 false，虚拟屏保留（符合“正在投屏不能直接拆屏”的约束）。
+    return releaseSecondaryDisplay(error);
 }
 
 bool SessionOrchestrator::ensureSecondaryDisplay(const QSize& size, quint16 rotationDegrees,
@@ -614,8 +681,15 @@ bool SessionOrchestrator::startLanScreenCast(const CastDevice& receiver, QString
     if (pcName.isEmpty()) pcName = QStringLiteral("LanScreen-PC");
     const QString pcIdHex = m_control->serverIdHex();
     if (error) error->clear();
-    return m_castDiscovery->triggerLanScreenTv(receiver, localIp, m_control->port(), pcName,
-                                               pcIdHex, error);
+    const bool triggered = m_castDiscovery->triggerLanScreenTv(
+        receiver, localIp, m_control->port(), pcName, pcIdHex, error);
+    if (!triggered) {
+        // 触发失败：不留下“扩展模式 + 虚拟屏幕常开”的半状态
+        m_deviceModeOverride.remove(receiver.id);
+        if (m_registry) m_registry->setExtendMode(receiver.id, false);
+        autoReleaseSecondaryIfIdle();
+    }
+    return triggered;
 }
 
 bool SessionOrchestrator::startDlnaCast(const CastDevice& device, const StreamConfig& config,
@@ -753,6 +827,10 @@ void SessionOrchestrator::stopDlnaCast() {
     if (!wasStarting) session->deleteLater();
     qCInfo(lcOrchestrator).noquote() << QStringLiteral("lsc.dlna: %1").arg(finalStatus);
     emit dlnaCastStateChanged(false, finalStatus);
+    // DLNA 投送结束：非扩展状态且无其他会话占用时同步关闭虚拟屏幕。
+    if (m_virtualDisplay && m_virtualDisplay->isEnabled()) {
+        autoReleaseSecondaryIfIdle();
+    }
 }
 
 bool SessionOrchestrator::isDlnaCasting() const {
@@ -1799,7 +1877,11 @@ bool SessionOrchestrator::forgetDevice(const QString& deviceId) {
     // 这与自动 forget（身份漂移/密钥不一致，不加冷却）是两条不同的路径。
     m_deniedConsentUntil.insert(deviceId, QDateTime::currentMSecsSinceEpoch() + 10 * 60 * 1000);
     m_allowConsentUntil.remove(deviceId);
+    m_deviceModeOverride.remove(deviceId);
     emit devicesChanged();
+    if (m_virtualDisplay && m_virtualDisplay->isEnabled()) {
+        autoReleaseSecondaryIfIdle();
+    }
     return ok;
 }
 

@@ -7,7 +7,7 @@
 
 | 端 | 版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.5.3` | [`LanScreen-Setup-1.5.3.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.3) |
+| Windows 服务端 | `1.5.4` | [`LanScreen-Setup-1.5.4.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.4) |
 | Android TV 客户端 | `1.2.2`（versionCode 26） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.2.2) |
 
 两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
@@ -40,7 +40,7 @@
 - 「复制 / 扩展」双显示模式：复制镜像主屏；扩展通过安装包内置的 IddCx 虚拟显示驱动（VDD）+ nefcon 创建真正的第二显示器，窗口可拖到 TV
 - 自动布局（右侧间隔 32 DIP，超 7680 换行），`layout.json` 持久化
 - 旋转 0/90/180/270 的鼠标坐标逆变换，投屏后键鼠定位不会偏
-- **「副屏」页（原「布局」页）**：UU 风格无线副屏——OS 级虚拟副屏启用/停用、分辨率（720p/1080p/1440p）与旋转、打开系统显示设置调位置；PC 主动扫描并投送：
+- **「副屏」页（原「布局」页）**：UU 风格无线副屏——虚拟屏幕开关（默认关闭；设备页选择「扩展」时自动开启，退出软件时同步关闭）、分辨率（720p/1080p/1440p）与旋转、打开系统显示设置调位置；PC 主动扫描并投送：
   - LanScreen TV App：PC 经 UDP 47825 发现并触发电视端前台接收服务，电视回连既有控制协议，副屏模式强制音频、关闭遥控器/鼠标/剪贴板输入回传（保留 NACK/关键帧/码率统计）
   - DLNA MediaRenderer：SSDP 发现 + AVTransport 控制 + 本机 HTTP（TCP 47828–47830）MPEG-TS 实时流（H.264 + AAC）
   - AirPlay / 多屏互动设备：局域网发现并列表展示（本期仅发现，暂不支持投送）
@@ -118,6 +118,10 @@ TCL 等品牌电视的安装限制处理见 [`docs/tv-install-guide.md`](docs/tv
 - **扩展（系统级）**：安装包携带已签名的 IddCx 虚拟显示驱动（VDD）与 nefcon，切换到「扩展」时由
   `WindowsVirtualDisplayProvider` 创建一块真正的第二显示器，窗口可拖到 TV 上；驱动丢失会自愈重建。
   当前 VDD 只提供 **1 块**虚拟屏——多台 TV 同时选「扩展」会共享这块屏。
+- **虚拟屏幕开关**：VDD 26.12.3 不支持 0 块屏（`<count>0</count>` 会被改回 1），因此关闭虚拟屏幕 =
+  禁用 `Root\MttVDD` PnP 设备节点，由安装包注册的 LocalSystem 辅助服务 `lsc_vdd_helper.exe`
+  通过命名管道按需启用/停用。安装完成后默认关闭；「副屏」页开关与设备页「扩展/复制」联动；
+  没有设备处于扩展模式时自动关闭；退出软件时同步关闭。
 
 虚拟显示驱动技术与 [Virtual-Display-Driver](https://github.com/itsmikethetech/Virtual-Display-Driver)
 同源，`scripts/prepare-driver-payload.ps1` 负责在 CI 里准备驱动载荷。
