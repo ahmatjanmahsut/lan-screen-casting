@@ -951,7 +951,7 @@ QWidget* MainWindow::buildSettingsPage() {
 #ifdef LSC_APP_VERSION
     const QString appVersion = QStringLiteral(LSC_APP_VERSION);
 #else
-    const QString appVersion = QStringLiteral("1.5.4");
+    const QString appVersion = QStringLiteral("1.5.5");
 #endif
     auto* versionValue =
         makeLabel(appVersion, QStringLiteral("Value"), TypeToken::Body, 600);
@@ -1220,12 +1220,18 @@ void MainWindow::updateSecondaryActions() {
         m_stopDlnaBtn->setToolTip(casting ? QString()
                                           : QStringLiteral("当前没有进行中的 DLNA 投送"));
     }
-    // 虚拟屏幕开关：配置操作进行中禁用；未安装驱动时禁用并提示原因。
+    // 虚拟屏幕开关：配置操作进行中禁用；未安装驱动 / RDP 会话时禁用并提示原因。
     if (m_vddSwitch) {
         const bool available = m_orchestrator && m_orchestrator->secondaryDisplayAvailable();
-        m_vddSwitch->setEnabled(!m_secondaryBusy && available);
-        m_vddSwitch->setToolTip(available ? QString()
-                                          : QStringLiteral("未安装虚拟显示驱动"));
+        const bool rdp = WindowsVirtualDisplayProvider::isRemoteSession();
+        m_vddSwitch->setEnabled(!m_secondaryBusy && available && !rdp);
+        QString tip;
+        if (!available) {
+            tip = QStringLiteral("未安装虚拟显示驱动");
+        } else if (rdp) {
+            tip = QStringLiteral("远程桌面（RDP）会话中不可用，请在电脑本地登录后使用");
+        }
+        m_vddSwitch->setToolTip(tip);
     }
 }
 

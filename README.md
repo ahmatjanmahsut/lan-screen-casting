@@ -7,7 +7,7 @@
 
 | 端 | 版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.5.4` | [`LanScreen-Setup-1.5.4.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.4) |
+| Windows 服务端 | `1.5.5` | [`LanScreen-Setup-1.5.5.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.5) |
 | Android TV 客户端 | `1.2.2`（versionCode 26） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.2.2) |
 
 两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
@@ -122,6 +122,8 @@ TCL 等品牌电视的安装限制处理见 [`docs/tv-install-guide.md`](docs/tv
   禁用 `Root\MttVDD` PnP 设备节点，由安装包注册的 LocalSystem 辅助服务 `lsc_vdd_helper.exe`
   通过命名管道按需启用/停用。安装完成后默认关闭；「副屏」页开关与设备页「扩展/复制」联动；
   没有设备处于扩展模式时自动关闭；退出软件时同步关闭。
+  远程桌面（RDP）会话中不可用：虚拟屏幕只在本机控制台会话生效，RDP 桌面不包含本机/虚拟显示器；
+  在 RDP 会话中开关会禁用并提示原因。
 
 虚拟显示驱动技术与 [Virtual-Display-Driver](https://github.com/itsmikethetech/Virtual-Display-Driver)
 同源，`scripts/prepare-driver-payload.ps1` 负责在 CI 里准备驱动载荷。

@@ -362,6 +362,10 @@ bool WindowsVirtualDisplayProvider::isEnabled() const {
     return findVirtualMonitor(CaptureEngine::enumerateMonitors(), nullptr);
 }
 
+bool WindowsVirtualDisplayProvider::isRemoteSession() {
+    return GetSystemMetrics(SM_REMOTESESSION) != 0;
+}
+
 bool WindowsVirtualDisplayProvider::isDriverInstalled() const {
     if (findVirtualMonitor(CaptureEngine::enumerateMonitors(), nullptr)) return true;
     if (monitorCountAvailable()) return true;
@@ -374,6 +378,13 @@ bool WindowsVirtualDisplayProvider::setEnabled(bool enabled, QString* error) {
         return false;
     };
     if (error) error->clear();
+    if (enabled && isRemoteSession()) {
+        // Windows 远程桌面会话只暴露 RDP 显示器：本机控制台的 PnP/IddCx 虚拟显示器不会
+        // 出现在 RDP 桌面拓扑里，DXGI 也采集不到。直接失败，不启用设备，避免留下幽灵屏。
+        return fail(QStringLiteral(
+            "当前为远程桌面（RDP）会话：虚拟屏幕只在电脑本机控制台生效，远程桌面会话无法"
+            "显示或采集虚拟显示器。请在电脑本地登录 Windows 后运行 LanScreen 再启用。"));
+    }
     if (enabled) {
         if (isEnabled()) return true;
         if (!isAvailable()) return fail(unavailableReason());
@@ -381,10 +392,14 @@ bool WindowsVirtualDisplayProvider::setEnabled(bool enabled, QString* error) {
         QString reply;
         const bool helperReachable = helperRequest(QStringLiteral("ENABLE"), &reply, 8000);
         if (helperReachable && reply.startsWith(QStringLiteral("OK"))) {
-            if (waitForVirtualMonitor(true, kDisplayPollWindowMs)) {
+            // 禁用后再启用 PnP 设备时 UMDF/IddCx 启动可能超过 4s，给足 10s 窗口。
+            if (waitForVirtualMonitor(true, kEnablePollWindowMs)) {
                 qCInfo(lcVdd) << "虚拟屏幕已开启（辅助服务 ENABLE）";
                 return true;
             }
+            // 设备已启用但当前会话看不到虚拟屏（驱动异常等）：回滚为禁用，避免残留幽灵屏。
+            QString ignored;
+            setEnabled(false, &ignored);
             return fail(monitorNotAppearingError());
         }
         if (helperReachable && reply.startsWith(QStringLiteral("ERR"))) {
@@ -450,6 +465,9 @@ MonitorInfo WindowsVirtualDisplayProvider::virtualMonitor() const {
 QString WindowsVirtualDisplayProvider::statusSummary() const {
     if (!isAvailable()) {
         return QStringLiteral("未安装虚拟显示驱动（副屏不可用）");
+    }
+    if (isRemoteSession()) {
+        return QStringLiteral("远程桌面（RDP）会话中不可用：请在电脑本地登录后启用虚拟屏幕");
     }
     MonitorInfo vdd;
     if (!findVirtualMonitor(CaptureEngine::enumerateMonitors(), &vdd)) {
@@ -703,6 +721,9 @@ bool WindowsVirtualDisplayProvider::create(const QString& label, const QSize& si
         }
         monitors = CaptureEngine::enumerateMonitors();
         if (!findVirtualMonitor(monitors, &vdd)) {
+            // 开启成功但当前会话仍不可见：回滚禁用，避免留下无主的虚拟屏设备。
+            QString ignored;
+            setEnabled(false, &ignored);
             if (error) *error = monitorNotAppearingError();
             return false;
         }

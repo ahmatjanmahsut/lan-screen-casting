@@ -47,6 +47,8 @@ public:
     bool isEnabled() const;
     /** 虚拟显示驱动是否已安装（设备节点存在即可，不要求当前已启用） */
     bool isDriverInstalled() const;
+    /** 当前进程是否运行在远程桌面（RDP）会话中：虚拟屏只在本机控制台生效 */
+    static bool isRemoteSession();
     /**
      * 开启/关闭虚拟显示设备（真正的系统级开关：禁用/启用 Root\MttVDD 设备节点）。
      * 开启会等待虚拟屏出现（复用 kDisplayPollWindowMs 预算）；关闭会等待虚拟屏消失。
@@ -120,6 +122,7 @@ public:
     // ScreenTargetManager 链路），失败路径的轮询窗口就是最坏 UI 冻结时长，
     // 改动下面任一常量都会被 selftest 的预算护栏拦下。
     static constexpr int kDisplayPollWindowMs = 4000;  // 首轮等待虚拟屏出现的轮询窗口
+    static constexpr int kEnablePollWindowMs = 10000;  // 辅助服务启用设备后等待虚拟屏出现的窗口（PnP 启动可能较慢）
     static constexpr int kHealPollWindowMs = 2000;     // 自愈轮轮询窗口（比首轮短，控制冻结时长）
     static constexpr int kHealGapMs = 500;             // 自愈轮里清零与重设之间的等待
     static constexpr int kHealRounds = 2;              // 总轮数 = 首轮 + 1 次自愈
