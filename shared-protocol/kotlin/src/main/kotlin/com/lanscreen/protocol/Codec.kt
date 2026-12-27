@@ -21,8 +21,8 @@ object Codec {
 
     fun isValidStreamConfig(config: StreamConfig): Boolean =
         config.codec.code in 0..2 &&
-            config.width in 640..2560 &&
-            config.height in 360..1440 &&
+            config.width in 640..3840 &&
+            config.height in 360..2160 &&
             config.fps in 24..60 &&
             config.bitrateKbps in 1000..50000 &&
             config.gopMs in 0..10000 &&

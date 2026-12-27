@@ -2655,6 +2655,78 @@ void testCodecNegotiationByCaps() {
           QStringLiteral("err=0x%1").arg(int(err), 4, 16));
 }
 
+// 4K 协商：RES_2160P/UHD_60 闸门 + HELLO display_mode（0x002B）往返。
+void testUhdNegotiationAndDisplayMode() {
+    std::printf("\n== 4K: 分辨率/帧率按 caps 闸门 + display_mode TLV ==\n");
+    StreamConfig req;
+    req.codec = Codec::Auto;
+    req.width = 3840;
+    req.height = 2160;
+    req.fps = 60;
+    req.bitrateKbps = 50000;
+    req.gopMs = 2000;
+
+    const quint64 caps4k60 = proto::caps::kH264Dec | proto::caps::kH265Dec |
+                             proto::caps::kRes2160p | proto::caps::kUhd60;
+    const quint64 caps4k30 = proto::caps::kH264Dec | proto::caps::kH265Dec |
+                             proto::caps::kRes2160p;
+    const quint64 capsNo4k = proto::caps::kH264Dec | proto::caps::kH265Dec;
+    quint16 err = 0;
+    QString text;
+
+    StreamConfig uhd60 = SessionOrchestrator::negotiateStreamConfig(req, 50000, caps4k60, true,
+                                                                    &err, &text);
+    check(uhd60.width == 3840 && uhd60.height == 2160 && uhd60.fps == 60 &&
+          uhd60.codec == Codec::H265 && err == 0,
+          QStringLiteral("TV 声明 RES_2160P+UHD_60 → 3840x2160@60 H265"),
+          QStringLiteral("%1x%2@%3 codec=%4").arg(uhd60.width).arg(uhd60.height)
+              .arg(uhd60.fps).arg(int(uhd60.codec)));
+
+    StreamConfig uhd30 = SessionOrchestrator::negotiateStreamConfig(req, 50000, caps4k30, true,
+                                                                    &err, &text);
+    check(uhd30.width == 3840 && uhd30.height == 2160 && uhd30.fps == 30,
+          QStringLiteral("TV 只声明 RES_2160P → 4K 限 30fps"),
+          QStringLiteral("%1x%2@%3").arg(uhd30.width).arg(uhd30.height).arg(uhd30.fps));
+
+    StreamConfig no4k = SessionOrchestrator::negotiateStreamConfig(req, 50000, capsNo4k, true,
+                                                                   &err, &text);
+    check(no4k.width == 2560 && no4k.height == 1440 && no4k.fps == 60,
+          QStringLiteral("TV 未声明 4K → 钳回 2560x1440（fps 不受 4K 闸门影响）"),
+          QStringLiteral("%1x%2@%3").arg(no4k.width).arg(no4k.height).arg(no4k.fps));
+
+    StreamConfig legacy = SessionOrchestrator::negotiateStreamConfig(req, 50000, 0, true,
+                                                                     &err, &text);
+    check(legacy.width == 2560 && legacy.height == 1440 && legacy.codec == Codec::H264,
+          QStringLiteral("旧端 caps=0 → 1440p H264 兜底"),
+          QStringLiteral("%1x%2 codec=%3").arg(legacy.width).arg(legacy.height)
+              .arg(int(legacy.codec)));
+
+    // display_mode TLV 往返（HELLO 可选字段）
+    proto::HelloInfo h;
+    h.deviceId = QByteArray(16, '\x11');
+    h.ephPub = QByteArray(65, '\x21');
+    h.nonce = QByteArray(16, '\x31');
+    h.identityPub = QByteArray(65, '\x41');
+    h.caps = caps4k60;
+    h.displayWidth = 3840;
+    h.displayHeight = 2160;
+    h.displayHz = 60;
+    proto::HelloInfo decoded;
+    check(proto::decodeHello(proto::encodeHello(h), &decoded),
+          QStringLiteral("带 display_mode 的 HELLO 可解析"));
+    check(decoded.displayWidth == 3840 && decoded.displayHeight == 2160 && decoded.displayHz == 60,
+          QStringLiteral("display_mode 3840x2160@60 往返一致"),
+          QStringLiteral("%1x%2@%3").arg(decoded.displayWidth).arg(decoded.displayHeight)
+              .arg(decoded.displayHz));
+    // 旧端不带 display_mode：解析为 0，不影响必选字段
+    h.displayWidth = h.displayHeight = h.displayHz = 0;
+    proto::HelloInfo legacyDecoded;
+    check(proto::decodeHello(proto::encodeHello(h), &legacyDecoded) &&
+          legacyDecoded.displayWidth == 0 && legacyDecoded.displayHeight == 0 &&
+          legacyDecoded.displayHz == 0,
+          QStringLiteral("不带 display_mode 的 HELLO 解析为 0（向后兼容）"));
+}
+
 // B4：forget 后 resume token 立即作废（不等 30s 自然过期）。
 void testResumeTokenRevocation() {
     std::printf("\n== B4: forget 撤销 resume token ==\n");
@@ -5218,6 +5290,7 @@ int main(int argc, char* argv[]) {
     if (!skipControl) testControlLoopback();
     if (!skipControl) testControlPairDuringConsent();
     testCodecNegotiationByCaps();
+    testUhdNegotiationAndDisplayMode();
     if (!skipControl) testPskMismatchRecovery();
     if (!skipControl) testIdentityMismatchAutoForget();
     if (!skipControl) testResumeTokenRevocation();

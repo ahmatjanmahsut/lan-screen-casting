@@ -82,7 +82,7 @@ Windows CNG `BCryptDeriveKey(..., BCRYPT_KDF_RAW_SECRET, ...)` 返回的共享�
 
 | type | 名称 | 方向/加密 | 载荷 |
 |---|---|---|---|
-| 0x01 | HELLO | C→S 明文 | 0001,0002,0003,0008,0009,0015,001C,000A?（能力位，前向兼容可选） |
+| 0x01 | HELLO | C→S 明文 | 0001,0002,0003,0008,0009,0015,001C,000A?（能力位，前向兼容可选）,002B?（显示模式） |
 | 0x02 | HELLO_ACK | S→C 明文 | 0001,0002,0003,0008,0009,000D,001C,001D,001E,001F? |
 | 0x03 | PAIR_CONFIRM | C→S 配对密钥 | 0003,0004,0005,0006,0007,000A,000E,000F |
 | 0x04 | PAIR_RESULT | S→C 配对密钥 | 0003,0004,0005,000A,000B,000F |
@@ -116,7 +116,7 @@ Windows CNG `BCryptDeriveKey(..., BCRYPT_KDF_RAW_SECRET, ...)` 返回的共享�
 ### 5.1 字段取值约束（协议库强制）
 
 - `codec` ∈ {0 auto,1 h264,2 hevc}；`rc_mode` ∈ {0 CBR,1 VBR}；`scale_mode` ∈ {0 Fit,1 Fill,2 Stretch}。
-- `width` ∈ [640,2560]，`height` ∈ [360,1440]，`fps` ∈ [24,60]，`bitrate_kbps` ∈ [1000,50000]，`gop_ms` ∈ [0,10000]，`quality` ∈ [1,5]，`rotation` ∈ {0,90,180,270}。
+- `width` ∈ [640,3840]，`height` ∈ [360,2160]，`fps` ∈ [24,60]，`bitrate_kbps` ∈ [1000,50000]，`gop_ms` ∈ [0,10000]，`quality` ∈ [1,5]，`rotation` ∈ {0,90,180,270}。超过 2560x1440 的档位仅当 TV 声明 RES_2160P 时生效（应用层闸门，见 §12）；未声明 UHD_60 时 4K 限 30fps。
 - `x_norm`,`y_norm` ∈ [0,65535]；`wheel` 为 i16；`buttons`/`modifiers` 为位图。
 - `source_state` ∈ {0 STARTING,1 ACTIVE,2 SUSPENDED,3 FALLBACK,4 LOST}；`source_kind` ∈ {0 mirror,1 window,2 region,3 virtual}。
 - `target_id` UTF-8，≤ 64 B；`error_text` ≤ 512 B；`text`（输入）≤ 256 B；`mime` ≤ 64 B；`data`（剪贴板）≤ 256 KiB。
@@ -217,6 +217,7 @@ GCM 提供机密性与完整性（AAD 覆盖完整 16 B 头）；HMAC 提供显�
 `payloadType`：1=H264，2=H265，3=Opus（0/4-7 保留，收到即丢弃并计数）。
 
 - 加密：`nonce = 4B salt || u64(packetSeq) 小端`；AAD = 24 B 头；tag 16 B 追加；总载荷 ≤ 1200 B（24 + 密文 ≤ 1160 + 16）。
+- **明文媒体（性能模式）**：发送端可对高码率会话（4K 或 ≥30Mbps）关闭媒体加密——不置 ENCRYPTED 标志、载荷即原始分片。接收端**必须**按包级 ENCRYPTED 标志分流：置位走 GCM 解密，未置位直通。控制通道的加密/认证不受影响。该模式为局域网性能取舍（用户授权），不改变会话密钥派生与反馈 HMAC。
 - 分片：`fragCount = ceil(frameBytes / 1160)`，`fragIndex` 从 0；`MARKER` 标最后一片；单帧 ≤ 8 MiB 且 `fragCount ≤ 8192`。
 - config 包：`flags = CONFIG|KEYFRAME|MARKER`，payload 为 Annex-B 的 VPS/SPS/PPS；发送端在 IDR 前连发 3 次**相同 packetSeq** 的同一包；接收端只在尚未应用该 config 时接受，已应用则按重复丢弃。
 - 音频（`payloadType=3` Opus，实现约定，不改线格式）：单包一帧（`fragCount=1`、`fragIndex=0`、`MARKER=1`，不带 `KEYFRAME/CONFIG`）；48 kHz 立体声约 128 kbps，每 20 ms 一包，发送端无采集数据时补静音以保持时间线连续；音频不参与 NACK/重传。接收端按 §7.1 音频重放窗口（2048）去重后按 `frameId` 交 Opus 解码器，单包可含多帧（静音包由编码器合并）。
@@ -335,7 +336,8 @@ body TLV：`0x0003` server_id、`0x0004` alias、`0x0001`/`0x0002` proto、`0x00
 
 - `HELLO` 带 `proto_min`/`proto_max`；服务端选最高共同版本；无交集 → `0x1001`。
 - 能力位（u64）：
-  - bit0 H264_DEC，bit1 H265_DEC，bit2 H264_ENC，bit3 H265_ENC，bit4 AUDIO_OPUS，bit5 INPUT_GAMEPAD，bit6 CLIPBOARD，bit7 STATS_OVERLAY，bit8 RES_1440P，bit9 RES_4K，bit10 LOW_LATENCY_DEC，bit11 MOUSE_MODE，bit12 WOL，bit13 MULTI_TARGET，bit14 HDR10，bit15 10BIT_DEC，bit16 PIN_PAIRING。
+  - bit0 H264_DEC，bit1 H265_DEC，bit2 H264_ENC，bit3 H265_ENC，bit4 AUDIO_OPUS，bit5 INPUT_GAMEPAD，bit6 CLIPBOARD，bit7 STATS_OVERLAY，bit8 RES_1440P，bit9 RES_2160P（硬解 3840x2160@30+，原预留名 RES_4K），bit10 LOW_LATENCY_DEC，bit11 MOUSE_MODE，bit12 UHD_60（硬解 3840x2160@60；原预留 WOL 从未实现，复用该位），bit13 MULTI_TARGET，bit14 HDR10，bit15 10BIT_DEC，bit16 PIN_PAIRING。
+- HELLO 可选携带 `display_mode`（0x002B，6B：u16 宽 || u16 高 || u16 刷新率）：TV 屏幕支持的最高显示模式。Windows 据此在用户开启副屏时把虚拟显示器设置为 TV 支持的最高分辨率（上限 3840x2160@60）。
 - 未知 TLV 必须跳过；新增字段必须可选，旧端忽略后仍可工作。
 
 ## 13. 错误码

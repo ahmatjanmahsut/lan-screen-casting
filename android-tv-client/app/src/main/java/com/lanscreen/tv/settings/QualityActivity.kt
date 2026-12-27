@@ -75,14 +75,39 @@ class QualityActivity : AppCompatActivity() {
     /** 惰性构建：避免在字段初始化阶段（主线程）枚举 MediaCodecList */
     private fun buildRows(): List<PresetRow> {
         val h265 = supportsH265()
+        val uhd60 = com.lanscreen.tv.media.DisplayCaps.hardwareSupports(3840, 2160, 60)
+        val uhd30 = com.lanscreen.tv.media.DisplayCaps.hardwareSupports(3840, 2160, 30)
+        val display = com.lanscreen.tv.media.DisplayCaps.displayMode()
+        val display4k = display != null && display.width >= 3840 && display.height >= 2160
+        val recommendedId = QualityPresets.defaultPreset(h265,
+            uhd60 = display4k && uhd60, uhd30 = display4k && uhd30).id
         return buildList {
             for (p in QualityPresets.ALL) {
+                if (p.id == QualityPresets.AUTO.id) {
+                    // 自动档：副标题展示当前能力解析出的实际档位
+                    val resolved = QualityPresets.defaultPreset(h265,
+                        uhd60 = display4k && uhd60, uhd30 = display4k && uhd30)
+                    val rc = resolved.config
+                    add(PresetRow(p.id, p.title,
+                        "当前：${rc.width}×${rc.height} ${rc.fps}fps ${rc.bitrateKbps / 1000}Mbps" +
+                            getString(R.string.quality_recommended), true))
+                    continue
+                }
                 if (p.requiresH265 && !h265) {
                     add(PresetRow(p.id, p.title, getString(R.string.quality_needs_h265), false))
                     continue
                 }
+                // 4K 档按硬解能力闸门：解不动 4K 的机器禁选（避免黑屏/卡死）
+                if (p.id == QualityPresets.UHD4K60.id && !uhd60) {
+                    add(PresetRow(p.id, p.title, getString(R.string.quality_needs_uhd60), false))
+                    continue
+                }
+                if (p.id == QualityPresets.UHD4K30.id && !uhd30) {
+                    add(PresetRow(p.id, p.title, getString(R.string.quality_needs_uhd30), false))
+                    continue
+                }
                 val c = p.config
-                val recommended = if (p.id == QualityPresets.defaultPreset(h265).id)
+                val recommended = if (p.id == recommendedId)
                     getString(R.string.quality_recommended) else ""
                 val subtitle = "${c.width}×${c.height}  ${c.fps}fps  ${c.bitrateKbps / 1000}Mbps  " +
                     (if (c.codec == com.lanscreen.tv.proto.Codec.H264) "H.264" else "H.265/自动") + recommended

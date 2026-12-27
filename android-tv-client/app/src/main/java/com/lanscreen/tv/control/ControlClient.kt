@@ -97,6 +97,9 @@ class ControlClient(
         // c2.android.* 软件编解码器）。旧实现 hasDecoder 只看 supportedTypes，软 HEVC 也会
         // 通告 CAP_H265_DEC，PC 据此推 4K H.265 → TV 无硬解必黑屏。
         // 输入类能力位（gamepad/mouse）维持原语义恒定通告（复核回归项：不得顺带删除）。
+        // 4K 能力位按硬解 areSizeAndRateSupported 精确判定（DisplayCaps）。
+        val uhd = com.lanscreen.tv.media.DisplayCaps.hardwareSupports(3840, 2160, 30)
+        val uhd60 = uhd && com.lanscreen.tv.media.DisplayCaps.hardwareSupports(3840, 2160, 60)
         tvCaps(
             h265 = hwH265Supported(),
             h264 = hwH264Supported(),
@@ -105,7 +108,14 @@ class ControlClient(
             lowLatency = true,
             mouse = true,
             audio = com.lanscreen.tv.media.AudioPlayer.probeOpusDecoder(),
+            uhd = uhd,
+            uhd60 = uhd60,
         )
+    }
+
+    /** 屏幕最高显示模式（HELLO 0x002B 上报；探测失败为 null，省略该 TLV） */
+    private val displayMode: com.lanscreen.tv.media.DisplayCaps.Mode? by lazy {
+        com.lanscreen.tv.media.DisplayCaps.displayMode()
     }
 
     private fun hwH264Supported(): Boolean = probeHardware("video/avc")
@@ -155,6 +165,12 @@ class ControlClient(
             Tlv.u16(it, Protocol.TAG_MEDIA_PORT, videoPort)
             Tlv.write(it, Protocol.TAG_IDENTITY_PUB, identityPub65)
             Tlv.u64(it, Protocol.TAG_CAPS, caps)
+            // 显示模式（0x002B，可选）：u16 宽 || u16 高 || u16 刷新率（LE）
+            displayMode?.let { m ->
+                val mode = java.nio.ByteBuffer.allocate(6).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                mode.putShort(m.width.toShort()).putShort(m.height.toShort()).putShort(m.hz.toShort())
+                Tlv.write(it, Protocol.TAG_DISPLAY_MODE, mode.array())
+            }
         }
         Log.i(TAG, "start: writeFrame 前 type=0x${Integer.toHexString(Protocol.MSG_HELLO)} bodyLen=${helloBody.size}")
         conn.writeFrame(ControlFrame(Protocol.MSG_HELLO, 0, 0, 0, helloBody))

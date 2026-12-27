@@ -127,6 +127,8 @@ object Protocol {
     const val TAG_IDENTITY_SIG = 0x001D
     const val TAG_FINGERPRINT = 0x001E
     const val TAG_FEEDBACK_PORT = 0x001F
+    // TV 显示模式（HELLO 可选）：u16 宽 || u16 高 || u16 刷新率（LE，6B）
+    const val TAG_DISPLAY_MODE = 0x002B
     // 流配置
     const val TAG_CODEC = 0x0020
     const val TAG_WIDTH = 0x0021
@@ -223,8 +225,10 @@ object Protocol {
     const val CAP_INPUT_GAMEPAD = 1L shl 5
     const val CAP_STATS_OVERLAY = 1L shl 7
     const val CAP_RES_1440P = 1L shl 8
+    const val CAP_RES_2160P = 1L shl 9
     const val CAP_LOW_LATENCY_DEC = 1L shl 10
     const val CAP_MOUSE_MODE = 1L shl 11
+    const val CAP_UHD_60 = 1L shl 12
     const val CAP_PIN_PAIRING = 1L shl 16
 
     // ---- 配对策略 ----

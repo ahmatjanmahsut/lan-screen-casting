@@ -14,6 +14,8 @@ class LanApp : Application() {
         super.onCreate()
         // 日志总线最早期初始化：事件直写 + logcat 采集 + 定时上传（见 AppLog 注释）
         com.lanscreen.tv.diagnostics.AppLog.init(this)
+        // 显示模式/硬解能力探测需要应用上下文（HELLO 0x002B 上报用）
+        com.lanscreen.tv.media.DisplayCaps.init(this)
         com.lanscreen.tv.diagnostics.AppLog.event("app",
             "进程启动 pid=${android.os.Process.myPid()} version=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})")
         installCrashLogger()

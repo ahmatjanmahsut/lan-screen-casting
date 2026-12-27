@@ -447,21 +447,26 @@ class StreamReceiver(
             videoAssembler.setAdaptiveTimeout((lostCount.get() * 1000 / totalPkts).toInt())
         }
 
-        // 解密（视频密钥，AAD=24B 头）
+        // 解密（视频密钥，AAD=24B 头）；未带加密标志的包直通（规范 §7：
+        // PC 对 4K/≥30Mbps 高码率会话关闭媒体加密，控制通道仍加密+认证）
         val plain: ByteArray
-        try {
-            plain = MediaCodec.decryptPayload(pkt, videoKey, videoSalt)
-        } catch (e: Exception) {
-            // GCM 失败：丢弃并计数；前 3 次打印 seq 与原因（密钥错/包损坏都会走到这里）
-            lostCount.incrementAndGet()
-            val n = decryptFailures.incrementAndGet()
-            if (n <= MAX_LOGGED_FAILURES) {
-                Log.w(TAG, "lsc.rx: 解密失败 #$n seq=${pkt.packetSeq} frameId=${pkt.frameId} " +
-                    "frag=${pkt.fragIndex}/${pkt.fragCount} cipherLen=${pkt.payload.size} " +
-                    "keyLen=${videoKey.size} saltLen=${videoSalt.size} " +
-                    "reason=${e.javaClass.simpleName}: ${e.message}")
+        if (!pkt.encrypted) {
+            plain = pkt.payload
+        } else {
+            try {
+                plain = MediaCodec.decryptPayload(pkt, videoKey, videoSalt)
+            } catch (e: Exception) {
+                // GCM 失败：丢弃并计数；前 3 次打印 seq 与原因（密钥错/包损坏都会走到这里）
+                lostCount.incrementAndGet()
+                val n = decryptFailures.incrementAndGet()
+                if (n <= MAX_LOGGED_FAILURES) {
+                    Log.w(TAG, "lsc.rx: 解密失败 #$n seq=${pkt.packetSeq} frameId=${pkt.frameId} " +
+                        "frag=${pkt.fragIndex}/${pkt.fragCount} cipherLen=${pkt.payload.size} " +
+                        "keyLen=${videoKey.size} saltLen=${videoSalt.size} " +
+                        "reason=${e.javaClass.simpleName}: ${e.message}")
+                }
+                return
             }
-            return
         }
         val payload = plain
         // 记录配置包声明的编码类型（解码器据此选 mime，优先于任何本地偏好）
@@ -520,15 +525,19 @@ class StreamReceiver(
         if (pkt.payloadType != Protocol.PAYLOAD_OPUS) return
         audioPackets.incrementAndGet()
         val plain: ByteArray
-        try {
-            plain = MediaCodec.decryptPayload(pkt, audioKey, audioSalt)
-        } catch (e: Exception) {
-            val n = audioDecryptFail.incrementAndGet()
-            if (n <= MAX_LOGGED_FAILURES) {
-                Log.w(TAG, "lsc.audio: 音频解密失败 #$n seq=${pkt.packetSeq} frameId=${pkt.frameId} " +
-                    "keyLen=${audioKey.size} saltLen=${audioSalt.size}")
+        if (!pkt.encrypted) {
+            plain = pkt.payload   // 明文直通（与视频同一策略，见 handleVideo）
+        } else {
+            try {
+                plain = MediaCodec.decryptPayload(pkt, audioKey, audioSalt)
+            } catch (e: Exception) {
+                val n = audioDecryptFail.incrementAndGet()
+                if (n <= MAX_LOGGED_FAILURES) {
+                    Log.w(TAG, "lsc.audio: 音频解密失败 #$n seq=${pkt.packetSeq} frameId=${pkt.frameId} " +
+                        "keyLen=${audioKey.size} saltLen=${audioSalt.size}")
+                }
+                return
             }
-            return
         }
         val seq64 = pkt.packetSeq.toLong() and 0xFFFFFFFFL
         if (!audioReplay.accept(seq64)) return

@@ -29,6 +29,10 @@ struct DeviceRecord {
     DeviceState state = DeviceState::Unknown;
     bool autoAllow = false;
     quint64 caps = 0;
+    // TV 上报的显示模式（HELLO 0x002B）：屏幕最高 宽x高@刷新率；0 = 旧端未上报
+    quint16 displayWidth = 0;
+    quint16 displayHeight = 0;
+    quint16 displayHz = 0;
     QString lastTargetId;
     // 显示模式偏好：std::nullopt = 未设置（沿用默认「复制」）；
     // true = 扩展（OS 级虚拟第二屏），false = 复制（镜像主屏）。
@@ -60,6 +64,8 @@ public:
     bool setAutoAllow(const QString& id, bool autoAllow);
     bool setAlias(const QString& id, const QString& alias);
     bool setExtendMode(const QString& id, std::optional<bool> extendMode);
+    // 记录 TV 显示模式（HELLO 上报）；宽高任一为 0 视为无效，不落盘
+    bool setDisplayMode(const QString& id, quint16 width, quint16 height, quint16 hz);
     bool forget(const QString& id);
     void touch(const QString& id, const QString& ip = {});
 

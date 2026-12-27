@@ -676,8 +676,9 @@ QWidget* MainWindow::buildSecondaryPage() {
                       400, resolutionRow));
         resolutionLayout->addStretch(1);
         m_vddResolutionSeg = new SegmentedControl(
-            {QStringLiteral("1920×1080"), QStringLiteral("1280×720"),
-             QStringLiteral("2560×1440")},
+            {QStringLiteral("自动（跟随电视）"), QStringLiteral("1920×1080"),
+             QStringLiteral("1280×720"), QStringLiteral("2560×1440"),
+             QStringLiteral("3840×2160")},
             resolutionRow);
         resolutionLayout->addWidget(m_vddResolutionSeg);
         cardLayout->addWidget(resolutionRow, 0, Qt::AlignLeft);
@@ -698,16 +699,17 @@ QWidget* MainWindow::buildSecondaryPage() {
         cardLayout->addWidget(rotationRow, 0, Qt::AlignLeft);
 
         // 记住上次选择（QSettings），与设置页主题持久化同一命名空间。
+        // V2 键：档位表加了「自动（跟随电视）」与 4K，旧键索引含义不同，弃用。
         QSettings settings;
         const int savedResolution =
-            qBound(0, settings.value(QStringLiteral("ui/secondaryResolution"), 0).toInt(), 2);
+            qBound(0, settings.value(QStringLiteral("ui/secondaryResolutionV2"), 0).toInt(), 4);
         const int savedRotation =
             qBound(0, settings.value(QStringLiteral("ui/secondaryRotation"), 0).toInt(), 3);
         m_vddResolutionSeg->setCurrent(savedResolution);
         m_vddRotationSeg->setCurrent(savedRotation);
         m_vddResolutionSeg->onChanged = [this](int index) {
             QSettings s;
-            s.setValue(QStringLiteral("ui/secondaryResolution"), index);
+            s.setValue(QStringLiteral("ui/secondaryResolutionV2"), index);
         };
         m_vddRotationSeg->onChanged = [this](int index) {
             QSettings s;
@@ -948,7 +950,7 @@ QWidget* MainWindow::buildSettingsPage() {
 #ifdef LSC_APP_VERSION
     const QString appVersion = QStringLiteral(LSC_APP_VERSION);
 #else
-    const QString appVersion = QStringLiteral("1.6.1");
+    const QString appVersion = QStringLiteral("1.7.0");
 #endif
     auto* versionValue =
         makeLabel(appVersion, QStringLiteral("Value"), TypeToken::Body, 600);
@@ -1730,9 +1732,11 @@ CastDevice MainWindow::selectedCastDevice() const {
 
 QSize MainWindow::selectedVddSize() const {
     switch (m_vddResolutionSeg ? m_vddResolutionSeg->current() : 0) {
-        case 1: return QSize(1280, 720);
-        case 2: return QSize(2560, 1440);
-        default: return QSize(1920, 1080);
+        case 1: return QSize(1920, 1080);
+        case 2: return QSize(1280, 720);
+        case 3: return QSize(2560, 1440);
+        case 4: return QSize(3840, 2160);
+        default: return QSize();  // 自动：按 TV 上报的最高显示模式设置
     }
 }
 

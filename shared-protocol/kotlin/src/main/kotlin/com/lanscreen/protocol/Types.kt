@@ -90,6 +90,7 @@ enum class Tag(val code: Int) {
     AUDIO(0x0028),
     SCALE_MODE(0x0029),
     ROTATION(0x002A),
+    DISPLAY_MODE(0x002B),   // HELLO 可选：u16 宽 || u16 高 || u16 刷新率（LE，6B）
     FRAME_ID(0x0030),
     FRAG_BITMAP(0x0031),
     REASON(0x0032),
@@ -203,10 +204,10 @@ object Capability {
     const val CLIPBOARD = 1L shl 6
     const val STATS_OVERLAY = 1L shl 7
     const val RES_1440P = 1L shl 8
-    const val RES_4K = 1L shl 9
+    const val RES_2160P = 1L shl 9   // 硬解 3840x2160@30+（原预留 RES_4K）
     const val LOW_LATENCY_DEC = 1L shl 10
     const val MOUSE_MODE = 1L shl 11
-    const val WOL = 1L shl 12
+    const val UHD_60 = 1L shl 12     // 硬解 3840x2160@60（原预留 WOL，未实现即复用）
     const val MULTI_TARGET = 1L shl 13
     const val HDR10 = 1L shl 14
     const val TEN_BIT_DEC = 1L shl 15

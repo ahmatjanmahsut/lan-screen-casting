@@ -314,6 +314,17 @@ QByteArray encodeHello(const HelloInfo& h) {
     t.addBytes(Tag::IdentityPub, h.identityPub);
     // caps 在 HELLO 中是可选字段（协议 §5 / §12）：0 时不写，保持与旧端一致的字节布局
     if (h.caps != 0) t.addU64(Tag::Caps, h.caps);
+    // 显示模式（0x002B）同样可选：宽/高/刷新率任一非 0 才写（6B LE）
+    if (h.displayWidth != 0 || h.displayHeight != 0 || h.displayHz != 0) {
+        QByteArray mode;
+        mode.reserve(6);
+        const quint16 v[3] = {h.displayWidth, h.displayHeight, h.displayHz};
+        for (quint16 x : v) {
+            mode.append(char(x & 0xFF));
+            mode.append(char((x >> 8) & 0xFF));
+        }
+        t.addBytes(Tag::DisplayMode, mode);
+    }
     return t.take();
 }
 
@@ -328,6 +339,14 @@ bool decodeHello(const QByteArray& body, HelloInfo* out) {
     out->mediaPort = tlvU16(f, Tag::MediaPort, kVideoPort);
     out->identityPub = tlvBytes(f, Tag::IdentityPub);
     out->caps = tlvU64(f, Tag::Caps, 0);
+    // 显示模式（可选）：6B = u16 宽 || u16 高 || u16 刷新率；长度不符按缺省 0 处理
+    const QByteArray mode = tlvBytes(f, Tag::DisplayMode);
+    out->displayWidth = out->displayHeight = out->displayHz = 0;
+    if (mode.size() == 6) {
+        out->displayWidth = quint16(quint8(mode.at(0)) | (quint8(mode.at(1)) << 8));
+        out->displayHeight = quint16(quint8(mode.at(2)) | (quint8(mode.at(3)) << 8));
+        out->displayHz = quint16(quint8(mode.at(4)) | (quint8(mode.at(5)) << 8));
+    }
     // 必选字段校验
     if (out->deviceId.size() != 16 || out->ephPub.size() != 65 || out->nonce.size() != 16 ||
         out->identityPub.size() != 65) {

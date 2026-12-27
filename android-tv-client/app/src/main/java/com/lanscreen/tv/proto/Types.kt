@@ -117,8 +117,9 @@ data class DeviceInfo(
     override fun hashCode(): Int = id.hashCode()
 }
 
-/** TV 能力位计算（audio = 本机具备 audio/opus 解码器 → 通告 CAP_AUDIO_OPUS） */
-fun tvCaps(h265: Boolean, h264: Boolean, gamepad: Boolean, wideRes: Boolean, lowLatency: Boolean, mouse: Boolean, audio: Boolean = false): Long {
+/** TV 能力位计算（audio = 本机具备 audio/opus 解码器 → 通告 CAP_AUDIO_OPUS；
+ *  uhd/uhd60 = 硬解 3840x2160@30+/@60 → 通告 CAP_RES_2160P/CAP_UHD_60） */
+fun tvCaps(h265: Boolean, h264: Boolean, gamepad: Boolean, wideRes: Boolean, lowLatency: Boolean, mouse: Boolean, audio: Boolean = false, uhd: Boolean = false, uhd60: Boolean = false): Long {
     var caps = 0L
     if (h264) caps = caps or Protocol.CAP_H264_DEC
     if (h265) caps = caps or Protocol.CAP_H265_DEC
@@ -127,5 +128,7 @@ fun tvCaps(h265: Boolean, h264: Boolean, gamepad: Boolean, wideRes: Boolean, low
     if (wideRes) caps = caps or Protocol.CAP_RES_1440P
     if (lowLatency) caps = caps or Protocol.CAP_LOW_LATENCY_DEC
     if (mouse) caps = caps or Protocol.CAP_MOUSE_MODE
+    if (uhd) caps = caps or Protocol.CAP_RES_2160P
+    if (uhd60) caps = caps or Protocol.CAP_UHD_60
     return caps
 }

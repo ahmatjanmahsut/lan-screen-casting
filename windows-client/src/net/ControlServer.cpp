@@ -379,6 +379,10 @@ bool ControlSession::handleHello(const QByteArray& body) {
     // HELLO 里的 caps 是可选字段（协议 §5/§12）；PAIR_CONFIRM 会再次覆盖。
     // 流配置协商（H.265 可用性）依赖它，必须在这里存进会话。
     m_clientCaps = hello.caps;
+    // TV 显示模式（0x002B，可选）：副屏按 TV 最高支持分辨率设置时读取
+    m_displayWidth = hello.displayWidth;
+    m_displayHeight = hello.displayHeight;
+    m_displayHz = hello.displayHz;
     // 新的握手阶段从零计"本会话首次解密失败"（HELLO 前到达的垃圾帧不应影响恢复判定）
     m_decryptFailures = 0;
 

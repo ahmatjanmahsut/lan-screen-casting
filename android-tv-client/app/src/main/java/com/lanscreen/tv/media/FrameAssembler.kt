@@ -26,7 +26,9 @@ class FrameAssembler(private val fragSize: Int, private val callback: Callback) 
          */
         private const val LARGE_FRAME_FRAG_THRESHOLD = 100  // 超过此分片数视为大帧
         private const val LARGE_FRAME_TIMEOUT_MIN_MS = 500L  // 大帧超时下限
-        private const val LARGE_FRAME_TIMEOUT_MAX_MS = 1200L // 大帧超时上限
+        private const val LARGE_FRAME_TIMEOUT_MAX_MS = 1200L // 大帧超时基准上限（丢包高时）
+        private const val LARGE_FRAME_TIMEOUT_ABS_MAX_MS = 4000L // 4K 超大帧的绝对上限
+        private const val MAX_FRAG_COUNT = 8192              // 与 PC kMaxFragIndex 一致
     }
 
     interface Callback {
@@ -80,22 +82,28 @@ class FrameAssembler(private val fragSize: Int, private val callback: Callback) 
     /**
      * 按分片数算超时：大帧（关键帧/CONFIG）给足接收时间。
      * 小帧（< LARGE_FRAME_FRAG_THRESHOLD 分片）沿用自适应 timeoutMs。
+     * 4K IDR 可达 1800+ 分片：固定 1200ms 上限在低码率（ABR 地板）下不够传完，
+     * 会重演"关键帧必然超时→IDR 风暴"。大帧超时随分片数线性放大（3ms/片，
+     * 400 片≈1200ms 与旧行为衔接），上限 4000ms；丢包高时再放宽。
      */
     private fun timeoutFor(frame: PendingFrame): Long {
         if (frame.fragCount <= LARGE_FRAME_FRAG_THRESHOLD) return timeoutMs
-        // 大帧：按当前丢包率在 [500, 1200]ms 间取值（丢包越高越宽容）
+        val scaled = (frame.fragCount.toLong() * 3L)
+            .coerceIn(LARGE_FRAME_TIMEOUT_MIN_MS, LARGE_FRAME_TIMEOUT_ABS_MAX_MS)
         val adaptive = if (timeoutMs >= FRAME_TIMEOUT_MAX_MS) {
             LARGE_FRAME_TIMEOUT_MAX_MS
         } else {
             LARGE_FRAME_TIMEOUT_MIN_MS
         }
-        return adaptive
+        return maxOf(scaled, adaptive)
     }
 
     @Synchronized
     fun offer(frameId: Int, fragIndex: Int, fragCount: Int, payload: ByteArray,
               keyframe: Boolean, config: Boolean, marker: Boolean, sendTsUs: Long) {
         if (fragCount < 1 || fragIndex < 0 || fragIndex >= fragCount) return
+        // 与 PC 端 kMaxFragIndex 一致：超大 fragCount 视为畸形帧（防 OOM）
+        if (fragCount > MAX_FRAG_COUNT) return
         // 窗口外分片：
         // - 普通过期 P 帧 → 丢弃（真正的乱序旧包）
         // - 关键帧 / CONFIG 出现在窗口后方 → 新 epoch（编码器/采集组重建后 frameId

@@ -16,7 +16,8 @@ class SettingsStore(context: Context) {
         private const val K_AUDIO = "audio_enabled"
         private const val K_AUTO_CONNECT = "auto_connect"
         private const val K_SHOW_STATS = "show_stats"
-        private const val K_QUALITY_PRESET = "quality_preset"  // 档位 id
+        private const val K_QUALITY_PRESET = "quality_preset"  // 档位 id（auto=按能力自动）
+        private const val K_QUALITY_MIGRATED_4K = "quality_migrated_4k"  // hd→auto 一次性迁移标记
         private const val K_LAST_DEVICE_ID = "last_device_id"
         // 手动添加的电脑（issue #1 问题 2）：host:port → 展示名
         private const val K_MANUAL_PREFIX = "manual_host_"     // + host:port
@@ -48,7 +49,20 @@ class SettingsStore(context: Context) {
     fun showStats(): Boolean = prefs.getBoolean(K_SHOW_STATS, true)
     fun setShowStats(v: Boolean) = prefs.edit().putBoolean(K_SHOW_STATS, v).apply()
 
-    fun qualityPresetId(): String = prefs.getString(K_QUALITY_PRESET, "hd") ?: "hd"
+    /**
+     * 画质档 id。默认 "auto"（按本机屏幕+硬解能力自动选最高档，4K 屏→原画 4K60）。
+     * 一次性迁移：旧版本默认/推荐档是 "hd"，未显式选过其它档的老用户升级到 auto，
+     * 让 4K 电视自动吃到 4K 档；显式选过 fluent/balanced/uhd 等的用户不受影响。
+     */
+    fun qualityPresetId(): String {
+        val v = prefs.getString(K_QUALITY_PRESET, "auto") ?: "auto"
+        if (v == "hd" && !prefs.getBoolean(K_QUALITY_MIGRATED_4K, false)) {
+            prefs.edit().putString(K_QUALITY_PRESET, "auto")
+                .putBoolean(K_QUALITY_MIGRATED_4K, true).apply()
+            return "auto"
+        }
+        return v
+    }
     fun setQualityPresetId(id: String) = prefs.edit().putString(K_QUALITY_PRESET, id).apply()
 
     fun lastDeviceId(): String? = prefs.getString(K_LAST_DEVICE_ID, null)

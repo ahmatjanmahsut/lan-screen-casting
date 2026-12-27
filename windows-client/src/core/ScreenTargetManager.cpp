@@ -30,14 +30,14 @@ bool ScreenTargetManager::resolveCaptureConfig(const ScreenTarget& target,
 
     int outW = std::max(16, int(target.config.width) & ~1);
     int outH = std::max(16, int(target.config.height) & ~1);
-    // 上限约束（v1 最高 2560x1440）
-    if (outW > 2560) {
-        outH = outH * 2560 / outW;
-        outW = 2560;
+    // 上限约束（v1.7 起最高 3840x2160，与 VDD option.txt 最高档位一致）
+    if (outW > 3840) {
+        outH = outH * 3840 / outW;
+        outW = 3840;
     }
-    if (outH > 1440) {
-        outW = outW * 1440 / outH;
-        outH = 1440;
+    if (outH > 2160) {
+        outW = outW * 2160 / outH;
+        outH = 2160;
     }
 
     QRect relRect;

@@ -282,6 +282,10 @@ private:
     QSet<QString> m_audioDisabled;
     /** 是否有设备（含未持久化偏好）处于扩展模式；用于非扩展自动关闭判定 */
     bool anyDeviceExtend() const;
+    /** 已连接会话 + 已配对设备里 TV 上报的最高显示模式（上限 3840x2160；无上报返回无效 QSize） */
+    QSize bestTvDisplaySize() const;
+    /** 用户已开副屏且虚拟屏空闲时，把副屏升级到 TV 最高分辨率（不降级、不打断串流） */
+    void maybeUpgradeSecondaryForTv(const QSize& tvSize);
     QString m_alias;
 
     mutable QMutex m_groupsMutex;

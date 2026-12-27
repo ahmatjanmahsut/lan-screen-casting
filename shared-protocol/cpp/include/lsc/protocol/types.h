@@ -140,6 +140,7 @@ enum class Tag : std::uint16_t {
     Audio = 0x0028,
     ScaleMode = 0x0029,
     Rotation = 0x002A,
+    DisplayMode = 0x002B,   // HELLO 可选：u16 宽 || u16 高 || u16 刷新率（LE，6B）
 
     FrameId = 0x0030,
     FragBitmap = 0x0031,
@@ -261,10 +262,10 @@ inline constexpr std::uint64_t kCapInputGamepad = 1ull << 5;
 inline constexpr std::uint64_t kCapClipboard = 1ull << 6;
 inline constexpr std::uint64_t kCapStatsOverlay = 1ull << 7;
 inline constexpr std::uint64_t kCapRes1440p = 1ull << 8;
-inline constexpr std::uint64_t kCapRes4k = 1ull << 9;
+inline constexpr std::uint64_t kCapRes2160p = 1ull << 9;   // 硬解 3840x2160@30+（原预留 RES_4K）
 inline constexpr std::uint64_t kCapLowLatencyDec = 1ull << 10;
 inline constexpr std::uint64_t kCapMouseMode = 1ull << 11;
-inline constexpr std::uint64_t kCapWol = 1ull << 12;
+inline constexpr std::uint64_t kCapUhd60 = 1ull << 12;     // 硬解 3840x2160@60（原预留 WOL，未实现即复用）
 inline constexpr std::uint64_t kCapMultiTarget = 1ull << 13;
 inline constexpr std::uint64_t kCapHdr10 = 1ull << 14;
 inline constexpr std::uint64_t kCap10BitDec = 1ull << 15;

@@ -63,6 +63,9 @@ bool DeviceRegistry::load(const QString& path, QString* error) {
         r.state = stateFromString(o.value(QStringLiteral("state")).toString());
         r.autoAllow = o.value(QStringLiteral("auto_allow")).toBool(false);
         r.caps = quint64(o.value(QStringLiteral("caps")).toDouble());
+        r.displayWidth = quint16(o.value(QStringLiteral("display_w")).toInt());
+        r.displayHeight = quint16(o.value(QStringLiteral("display_h")).toInt());
+        r.displayHz = quint16(o.value(QStringLiteral("display_hz")).toInt());
         r.lastTargetId = o.value(QStringLiteral("last_target")).toString();
         if (o.contains(QStringLiteral("extend_mode"))) {
             const QString v = o.value(QStringLiteral("extend_mode")).toString();
@@ -89,6 +92,9 @@ bool DeviceRegistry::save(QString* error) const {
         o.insert(QStringLiteral("state"), QString::fromLatin1(deviceStateName(r.state)));
         o.insert(QStringLiteral("auto_allow"), r.autoAllow);
         o.insert(QStringLiteral("caps"), double(r.caps));
+        o.insert(QStringLiteral("display_w"), int(r.displayWidth));
+        o.insert(QStringLiteral("display_h"), int(r.displayHeight));
+        o.insert(QStringLiteral("display_hz"), int(r.displayHz));
         o.insert(QStringLiteral("last_target"), r.lastTargetId);
         o.insert(QStringLiteral("extend_mode"),
                  r.extendMode.has_value() ? (*r.extendMode ? QStringLiteral("extend")
@@ -190,6 +196,19 @@ bool DeviceRegistry::setExtendMode(const QString& id, std::optional<bool> extend
     DeviceRecord* r = findMutable(id);
     if (!r) return false;
     r->extendMode = extendMode;
+    save(nullptr);
+    emit changed();
+    return true;
+}
+
+bool DeviceRegistry::setDisplayMode(const QString& id, quint16 width, quint16 height, quint16 hz) {
+    if (width == 0 || height == 0) return false;
+    DeviceRecord* r = findMutable(id);
+    if (!r) return false;
+    if (r->displayWidth == width && r->displayHeight == height && r->displayHz == hz) return true;
+    r->displayWidth = width;
+    r->displayHeight = height;
+    r->displayHz = hz;
     save(nullptr);
     emit changed();
     return true;

@@ -335,7 +335,10 @@ class CodecTest {
             return w.toByteArray()
         }
         assertThrowsStatus(Status.OUT_OF_RANGE) { Codec.decodeStreamConfig(configBody(100, 1080, 60, 16000, 0)) }
-        assertThrowsStatus(Status.OUT_OF_RANGE) { Codec.decodeStreamConfig(configBody(1920, 2000, 60, 16000, 0)) }
+        // 4K 起 height 上限 2160：3840x2160 合法，4320/7680 越界
+        Codec.decodeStreamConfig(configBody(3840, 2160, 60, 50000, 0))
+        assertThrowsStatus(Status.OUT_OF_RANGE) { Codec.decodeStreamConfig(configBody(1920, 4320, 60, 16000, 0)) }
+        assertThrowsStatus(Status.OUT_OF_RANGE) { Codec.decodeStreamConfig(configBody(7680, 2160, 60, 16000, 0)) }
         assertThrowsStatus(Status.OUT_OF_RANGE) { Codec.decodeStreamConfig(configBody(1920, 1080, 120, 16000, 0)) }
         assertThrowsStatus(Status.OUT_OF_RANGE) { Codec.decodeStreamConfig(configBody(1920, 1080, 60, 100, 0)) }
         assertThrowsStatus(Status.OUT_OF_RANGE) { Codec.decodeStreamConfig(configBody(1920, 1080, 60, 16000, 45)) }

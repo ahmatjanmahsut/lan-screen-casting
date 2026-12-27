@@ -498,7 +498,11 @@ LST_TEST(codec_invalid_values) {
 
     LST_STATUS(decodeStreamConfig(ByteView(encodeConfigWith(100, 1080, 60, 16000, 0))).status(),
                Status::OutOfRange);
-    LST_STATUS(decodeStreamConfig(ByteView(encodeConfigWith(1920, 2000, 60, 16000, 0))).status(),
+    // 4K 起 height 上限 2160：2000 合法，4320 越界
+    LST_CHECK(decodeStreamConfig(ByteView(encodeConfigWith(3840, 2160, 60, 50000, 0))).ok());
+    LST_STATUS(decodeStreamConfig(ByteView(encodeConfigWith(1920, 4320, 60, 16000, 0))).status(),
+               Status::OutOfRange);
+    LST_STATUS(decodeStreamConfig(ByteView(encodeConfigWith(7680, 2160, 60, 16000, 0))).status(),
                Status::OutOfRange);
     LST_STATUS(decodeStreamConfig(ByteView(encodeConfigWith(1920, 1080, 120, 16000, 0))).status(),
                Status::OutOfRange);

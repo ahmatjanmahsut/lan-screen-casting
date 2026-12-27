@@ -129,6 +129,8 @@
     <string name="quality_applied_hint">以电脑端确认值为准</string>
     <string name="quality_not_supported">电脑端不支持该配置</string>
     <string name="quality_needs_h265">需要 H.265 硬解（本机不支持）</string>
+    <string name="quality_needs_uhd60">需要 4K60 硬解（本机不支持）</string>
+    <string name="quality_needs_uhd30">需要 4K 硬解（本机不支持）</string>
     <string name="quality_recommended">（推荐）</string>
     <string name="quality_current_suffix">✓ 当前</string>
     <string name="quality_applied_toast">已应用：%1$s</string>

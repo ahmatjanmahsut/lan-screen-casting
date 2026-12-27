@@ -20,8 +20,8 @@ struct ResolutionTier {
     int height;
 };
 
-constexpr ResolutionTier kResolutions[] = {{1920, 1080}, {1280, 720}, {2560, 1440}};
-constexpr quint32 kBitrates[] = {4000, 8000, 12000, 20000};
+constexpr ResolutionTier kResolutions[] = {{1920, 1080}, {1280, 720}, {2560, 1440}, {3840, 2160}};
+constexpr quint32 kBitrates[] = {4000, 8000, 12000, 20000, 30000, 50000};
 constexpr int kFpsOptions[] = {30, 60};
 
 QWidget* makeRow(const QString& title, QWidget* control, QWidget* parent) {
@@ -60,8 +60,8 @@ CastOptionsDialog::CastOptionsDialog(QWidget* parent, const QString& deviceName,
     QSettings settings;
     const int savedSource = qBound(0, settings.value(QStringLiteral("cast/source"), 0).toInt(), 1);
     const int savedResolution =
-        qBound(0, settings.value(QStringLiteral("cast/resolution"), 0).toInt(), 2);
-    const int savedBitrate = qBound(0, settings.value(QStringLiteral("cast/bitrate"), 2).toInt(), 3);
+        qBound(0, settings.value(QStringLiteral("cast/resolution"), 0).toInt(), 3);
+    const int savedBitrate = qBound(0, settings.value(QStringLiteral("cast/bitrate"), 2).toInt(), 5);
     const int savedFps = qBound(0, settings.value(QStringLiteral("cast/fps"), 0).toInt(), 1);
     const bool savedAudio = settings.value(QStringLiteral("cast/audio"), true).toBool();
 
@@ -76,14 +76,15 @@ CastOptionsDialog::CastOptionsDialog(QWidget* parent, const QString& deviceName,
     cardLayout()->addWidget(m_sourceHint);
 
     m_resolutionSeg = new SegmentedControl(
-        {QStringLiteral("1920×1080"), QStringLiteral("1280×720"), QStringLiteral("2560×1440")},
+        {QStringLiteral("1920×1080"), QStringLiteral("1280×720"), QStringLiteral("2560×1440"),
+         QStringLiteral("3840×2160")},
         this);
     m_resolutionSeg->setCurrent(savedResolution);
     cardLayout()->addWidget(makeRow(QStringLiteral("分辨率"), m_resolutionSeg, this));
 
     m_bitrateSeg = new SegmentedControl(
         {QStringLiteral("4 Mbps"), QStringLiteral("8 Mbps"), QStringLiteral("12 Mbps"),
-         QStringLiteral("20 Mbps")},
+         QStringLiteral("20 Mbps"), QStringLiteral("30 Mbps"), QStringLiteral("50 Mbps")},
         this);
     m_bitrateSeg->setCurrent(savedBitrate);
     cardLayout()->addWidget(makeRow(QStringLiteral("码率"), m_bitrateSeg, this));
@@ -154,10 +155,10 @@ CastOptionsDialog::CastOptionsDialog(QWidget* parent, const QString& deviceName,
 CastOptions CastOptionsDialog::options() const {
     CastOptions options;
     options.secondary = m_sourceSeg && m_sourceSeg->current() == 1;
-    const int res = m_resolutionSeg ? qBound(0, m_resolutionSeg->current(), 2) : 0;
+    const int res = m_resolutionSeg ? qBound(0, m_resolutionSeg->current(), 3) : 0;
     options.width = kResolutions[res].width;
     options.height = kResolutions[res].height;
-    const int bitrate = m_bitrateSeg ? qBound(0, m_bitrateSeg->current(), 3) : 2;
+    const int bitrate = m_bitrateSeg ? qBound(0, m_bitrateSeg->current(), 5) : 2;
     options.bitrateKbps = kBitrates[bitrate];
     const int fps = m_fpsSeg ? qBound(0, m_fpsSeg->current(), 1) : 0;
     options.fps = kFpsOptions[fps];

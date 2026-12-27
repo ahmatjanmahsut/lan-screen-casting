@@ -77,6 +77,10 @@ public:
     QString deviceName() const { return m_deviceName; }
     /// TV 能力位（HELLO 或 PAIR_CONFIRM 中最近一次声明，协议 §12）
     quint64 clientCaps() const { return m_clientCaps; }
+    /// TV 显示模式（HELLO 0x002B，可选；旧端为 0）：屏幕最高 宽x高@刷新率
+    quint16 displayWidth() const { return m_displayWidth; }
+    quint16 displayHeight() const { return m_displayHeight; }
+    quint16 displayHz() const { return m_displayHz; }
     int secondsSinceLastPacket() const;
     qint64 createdAtMs() const { return m_createdAtMs; }
 
@@ -163,6 +167,9 @@ private:
     QByteArray m_clientIdentityPub;
     quint16 m_mediaPort = proto::kVideoPort;
     quint64 m_clientCaps = 0;
+    quint16 m_displayWidth = 0;
+    quint16 m_displayHeight = 0;
+    quint16 m_displayHz = 0;
     ConsentDecision m_consent;
     InputGrant m_inputGrant = InputGrant::Remote;
     bool m_clipboard = false;

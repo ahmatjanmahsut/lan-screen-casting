@@ -177,8 +177,8 @@ bool isValidRect(const LayoutRect &rect) noexcept {
 }
 
 bool isValidStreamConfig(const StreamConfig &c) noexcept {
-    return static_cast<std::uint8_t>(c.codec) <= 2 && c.width >= 640 && c.width <= 2560 &&
-           c.height >= 360 && c.height <= 1440 && c.fps >= 24 && c.fps <= 60 &&
+    return static_cast<std::uint8_t>(c.codec) <= 2 && c.width >= 640 && c.width <= 3840 &&
+           c.height >= 360 && c.height <= 2160 && c.fps >= 24 && c.fps <= 60 &&
            c.bitrateKbps >= 1000 && c.bitrateKbps <= 50000 && c.gopMs <= 10000 &&
            static_cast<std::uint8_t>(c.rc) <= 1 && c.quality >= 1 && c.quality <= 5 &&
            static_cast<std::uint8_t>(c.scale) <= 2 && isValidRotation(c.rotation);

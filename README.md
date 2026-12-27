@@ -7,10 +7,11 @@
 
 | 端 | 已发布版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.6.0` | [`LanScreen-Setup-1.6.0.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.6.0) |
-| Android TV 客户端 | `1.3.2`（versionCode 30） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.3.2) |
+| Windows 服务端 | `1.7.0` | [`LanScreen-Setup-1.7.0.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.7.0) |
+| Android TV 客户端 | `1.4.0`（versionCode 31） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.4.0) |
 
-> main 分支 Windows 已 bump 到 `1.6.1`（设备二级菜单，见下文），尚未打 tag 发布；功能描述以 main 为准。
+> 1.7.0 / 1.4.0：**4K60 投屏**——TV 上报屏幕最高显示模式与硬解 4K 能力，副屏按 TV 最高分辨率自动设置（上限 3840×2160@60），
+> 新增「原画 4K60 / 4K30」画质档，高码率会话媒体明文传输（控制通道仍加密认证）。需双端同时升级。
 
 两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
 （不用跨平台共享的 `releases/latest`），更新包可覆盖安装，下载强制 SHA-256 + 签名校验（见下文「在线更新与信任闭环」）。
@@ -48,12 +49,18 @@
 - 旋转 0/90/180/270 的鼠标坐标逆变换，投屏后键鼠定位不会偏
 - **首页「局域网设备」卡片**（Win 1.6.0 起）：直接列出扫描到的 **Android（LanScreen TV App）与 DLNA 客户端**，
   卡片里带 **副屏开关**（默认关闭，只有你主动打开才启用虚拟显示器；投送/扩展模式都不会替你开屏）；
-  **点击设备**弹出投送参数对话框——投送源（主屏 / 副屏）、分辨率（1080p/720p/1440p）、码率（4/8/12/20 Mbps）、
+  **点击设备**弹出投送参数对话框——投送源（主屏 / 副屏）、分辨率（1080p/720p/1440p/**4K**）、码率（4/8/12/20/**30/50** Mbps）、
   帧率（30/60）、是否推送系统音频：
   - LanScreen TV App：PC 经 UDP 47825 发现并触发电视端前台接收服务，电视回连既有控制协议；对话框选的分辨率/码率/音频作为 PC 侧偏好钳制（副屏模式关闭遥控器/鼠标/剪贴板输入回传，保留 NACK/关键帧/码率统计）
   - DLNA MediaRenderer：SSDP 发现 + AVTransport 控制 + 本机 HTTP（TCP 47828–47830）MPEG-TS 实时流（H.264 + AAC），投送主屏不需要开启副屏
   - AirPlay / 多屏互动设备：仍可发现，但不进首页列表（本期仅发现，暂不支持投送）
-- **「副屏」页**：虚拟副屏的输出档位（720p/1080p/1440p）与旋转（0/90/180/270）、打开系统显示设置调位置（开关在首页）
+- **「副屏」页**：虚拟副屏的输出档位（**自动（跟随电视）**/720p/1080p/1440p/**4K**）与旋转（0/90/180/270）、打开系统显示设置调位置（开关在首页）
+- **4K60 投屏**（Win 1.7.0 / TV 1.4.0 起）：TV 在 HELLO 上报屏幕最高显示模式（`display_mode` TLV）与硬解能力位
+  （`RES_2160P`/`UHD_60`，按 `MediaCodecInfo.VideoCapabilities.areSizeAndRateSupported` 精确探测）；
+  打开副屏开关时虚拟显示器自动按 TV 支持的最高分辨率设置（上限 3840×2160@60，VDD 模式表已含该档位）；
+  TV 新增「原画 4K60」（50 Mbps）/「原画 4K30」（30 Mbps）画质档，4K 屏 + 硬解达标时默认选中；
+  PC 协商闸门：TV 未声明 4K 能力仍钳回 1440p，未声明 `UHD_60` 时 4K 限 30fps；
+  4K/≥30Mbps 会话关闭媒体加密（性能优先，控制通道仍加密+认证），IDR 突发限速与重传缓存随码率放大，ABR 4K 地板 8 Mbps
 - **设备二级菜单**（Win 1.6.1 起）：首页**单击已配对/已连接设备**即弹出——投屏开关（关 = 停止投屏并拒绝该设备再次起播）、
   显示模式（复制 / 扩展）、音频开关（在线会话即时生效）、画质（分辨率 / 码率上限 / 帧率，下次起播生效）、
   设备管理（信任 / 阻止 / 始终允许 / 断开连接 / 移除并忘记）；列表状态胶囊细化为
@@ -316,8 +323,8 @@ gap NACK + ABR 丢包自适应、DLNA 投送（免装 App 的电视/盒子）、
 推送 tag 触发 CI 构建并挂到 GitHub Release：
 
 ```bash
-git tag windows-v1.6.1 && git push origin windows-v1.6.1   # Windows 安装包
-git tag android-v1.3.3 && git push origin android-v1.3.3   # TV APK
+git tag windows-v1.7.0 && git push origin windows-v1.7.0   # Windows 安装包
+git tag android-v1.4.0 && git push origin android-v1.4.0   # TV APK
 ```
 
 Windows 发版必须同时改三处版本号（漏改会让 CI 因找不到对应安装包而失败）：

@@ -24,8 +24,8 @@ struct ResolutionTier {
     int height;
 };
 
-constexpr ResolutionTier kResolutions[] = {{1920, 1080}, {1280, 720}, {2560, 1440}};
-constexpr quint32 kBitrates[] = {4000, 8000, 12000, 20000};
+constexpr ResolutionTier kResolutions[] = {{1920, 1080}, {1280, 720}, {2560, 1440}, {3840, 2160}};
+constexpr quint32 kBitrates[] = {4000, 8000, 12000, 20000, 30000, 50000};
 constexpr int kFpsOptions[] = {30, 60};
 
 QWidget* makeRow(const QString& title, QWidget* control, QWidget* parent) {
@@ -105,17 +105,18 @@ DevicePanelDialog::DevicePanelDialog(QWidget* parent, SessionOrchestrator* orche
                                       QStringLiteral("Muted"), TypeToken::Caption, 600, this));
     QSettings settings;
     m_resolutionSeg = new SegmentedControl(
-        {QStringLiteral("1920×1080"), QStringLiteral("1280×720"), QStringLiteral("2560×1440")},
+        {QStringLiteral("1920×1080"), QStringLiteral("1280×720"), QStringLiteral("2560×1440"),
+         QStringLiteral("3840×2160")},
         this);
     m_resolutionSeg->setCurrent(
-        qBound(0, settings.value(QStringLiteral("cast/resolution"), 0).toInt(), 2));
+        qBound(0, settings.value(QStringLiteral("cast/resolution"), 0).toInt(), 3));
     cardLayout()->addWidget(makeRow(QStringLiteral("分辨率"), m_resolutionSeg, this));
 
     m_bitrateSeg = new SegmentedControl(
         {QStringLiteral("4 Mbps"), QStringLiteral("8 Mbps"), QStringLiteral("12 Mbps"),
-         QStringLiteral("20 Mbps")},
+         QStringLiteral("20 Mbps"), QStringLiteral("30 Mbps"), QStringLiteral("50 Mbps")},
         this);
-    m_bitrateSeg->setCurrent(qBound(0, settings.value(QStringLiteral("cast/bitrate"), 2).toInt(), 3));
+    m_bitrateSeg->setCurrent(qBound(0, settings.value(QStringLiteral("cast/bitrate"), 2).toInt(), 5));
     cardLayout()->addWidget(makeRow(QStringLiteral("码率上限"), m_bitrateSeg, this));
 
     m_fpsSeg = new SegmentedControl({QStringLiteral("30 帧"), QStringLiteral("60 帧")}, this);
@@ -284,8 +285,8 @@ void DevicePanelDialog::onAudioToggled(bool on) {
 
 void DevicePanelDialog::applyQuality() {
     if (m_syncing || !m_orchestrator) return;
-    const int res = qBound(0, m_resolutionSeg->current(), 2);
-    const int bitrate = qBound(0, m_bitrateSeg->current(), 3);
+    const int res = qBound(0, m_resolutionSeg->current(), 3);
+    const int bitrate = qBound(0, m_bitrateSeg->current(), 5);
     SessionOrchestrator::CastPreference preference;
     preference.valid = true;
     preference.width = quint16(kResolutions[res].width);

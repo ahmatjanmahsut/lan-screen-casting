@@ -132,6 +132,8 @@ enum class Tag : quint16 {
     Audio = 0x0028,
     ScaleMode = 0x0029,
     Rotation = 0x002A,
+    // TV 显示模式（HELLO 可选）：u16 宽 || u16 高 || u16 刷新率（LE，6B）
+    DisplayMode = 0x002B,
 
     FrameId = 0x0030,
     FragBitmap = 0x0031,
@@ -218,6 +220,9 @@ constexpr quint64 kH265Dec = 1ULL << 1;
 constexpr quint64 kH264Enc = 1ULL << 2;
 constexpr quint64 kH265Enc = 1ULL << 3;
 constexpr quint64 kCapAudioOpus = 1ULL << 4;
+constexpr quint64 kRes1440p = 1ULL << 8;    // 硬解 ≥2560x1440
+constexpr quint64 kRes2160p = 1ULL << 9;    // 硬解 3840x2160@30+
+constexpr quint64 kUhd60 = 1ULL << 12;      // 硬解 3840x2160@60
 constexpr quint64 kMultiTarget = 1ULL << 13;
 }  // namespace caps
 
@@ -460,6 +465,10 @@ struct HelloInfo {
     quint16 mediaPort = kVideoPort;
     // 能力位（协议 §12，HELLO 中为可选字段；旧端省略时为 0）
     quint64 caps = 0;
+    // TV 显示模式（0x002B，可选；旧端省略时为 0）：屏幕支持的最高 宽x高@刷新率
+    quint16 displayWidth = 0;
+    quint16 displayHeight = 0;
+    quint16 displayHz = 0;
 };
 
 QByteArray encodeHello(const HelloInfo& h);

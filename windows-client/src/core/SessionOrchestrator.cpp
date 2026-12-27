@@ -37,12 +37,18 @@ StreamConfig SessionOrchestrator::negotiateStreamConfig(const StreamConfig& requ
                                                         bool pcHasHardwareHevc, quint16* errorCode,
                                                         QString* errorText) {
     StreamConfig c = requested;
-    c.width = quint16(std::clamp<int>((int(c.width) & ~1), 640, 2560));
-    c.height = quint16(std::clamp<int>((int(c.height) & ~1), 360, 1440));
+    // 4K 闸门：TV 必须声明 RES_2160P（硬解 3840x2160@30+）才允许超过 1440p；
+    // 未声明 UHD_60 时 4K 只给 30fps。旧端 caps=0 → 维持 2560x1440 上限。
+    const bool tv4k = (tvCaps & quint64(proto::caps::kRes2160p)) != 0;
+    const bool tv4k60 = (tvCaps & quint64(proto::caps::kUhd60)) != 0;
+    const int maxW = tv4k ? 3840 : 2560;
+    const int maxH = tv4k ? 2160 : 1440;
+    c.width = quint16(std::clamp<int>((int(c.width) & ~1), 640, maxW));
+    c.height = quint16(std::clamp<int>((int(c.height) & ~1), 360, maxH));
     c.fps = quint8(std::clamp<int>(int(c.fps), 24, 60));
+    if (c.height > 1440 && !tv4k60) c.fps = quint8(std::min<int>(int(c.fps), 30));
     c.bitrateKbps = std::clamp<quint32>(c.bitrateKbps, 1000, maxBitrateKbps);
     c.gopMs = quint16(std::clamp<int>(int(c.gopMs), 500, 5000));
-    // 1080p 以上不允许 60fps 之外的组合问题由编码器校验；这里只做数值钳制
     if (errorCode) *errorCode = 0;
     if (errorText) errorText->clear();
 
@@ -754,9 +760,12 @@ bool SessionOrchestrator::setSecondaryDisplayEnabled(bool on, QString* error, co
             return fail(QStringLiteral("当前为远程桌面（RDP）会话：虚拟屏幕只在电脑本机控制台生效，"
                                       "请在电脑本地登录后再打开副屏开关。"));
         }
-        // 调用方给了明确档位/旋转（副屏页的选择）就用它，否则沿用上次配置或 1080p/0°。
+        // 调用方给了明确档位/旋转（副屏页的选择）就用它；否则按已连接/已配对 TV 上报的
+        // 最高显示模式自动设置（4K 电视 → 3840x2160），都没有时沿用上次配置或 1080p/0°。
         QSize want = m_secondaryConfigured ? m_secondaryDesiredSize : QSize(1920, 1080);
         quint16 rot = m_secondaryConfigured ? m_secondaryDesiredRotation : 0;
+        const QSize tvBest = bestTvDisplaySize();
+        if (tvBest.isValid()) want = tvBest;
         if (size.isValid() && size.width() >= 16 && size.height() >= 16) {
             want = size;
             rot = rotationDegrees;
@@ -782,6 +791,67 @@ void SessionOrchestrator::setCastPreference(const QString& deviceId,
 
 void SessionOrchestrator::clearCastPreference(const QString& deviceId) {
     m_castPrefs.remove(deviceId);
+}
+
+QSize SessionOrchestrator::bestTvDisplaySize() const {
+    QSize best;
+    auto consider = [&best](int w, int h) {
+        if (w < 16 || h < 16) return;
+        // 上限 4K：VDD option.txt 最高档位 3840x2160@60；超出时等比缩进 4K 框
+        if (w > 3840 || h > 2160) {
+            const double scale = std::min(3840.0 / w, 2160.0 / h);
+            w = int(w * scale) & ~1;
+            h = int(h * scale) & ~1;
+        }
+        if (qint64(w) * h > qint64(best.width()) * best.height()) best = QSize(w, h);
+    };
+    if (m_control) {
+        for (ControlSession* s : m_control->sessions()) {
+            if (s) consider(s->displayWidth(), s->displayHeight());
+        }
+    }
+    if (m_registry) {
+        for (const DeviceRecord& r : m_registry->devices()) {
+            if (r.blocked()) continue;
+            consider(r.displayWidth, r.displayHeight);
+        }
+    }
+    return best;
+}
+
+void SessionOrchestrator::maybeUpgradeSecondaryForTv(const QSize& tvSize) {
+    if (!m_secondaryUserEnabled || !m_virtualDisplay) return;
+    if (tvSize.width() < 16 || tvSize.height() < 16) return;
+    QSize want = tvSize;
+    if (want.width() > 3840 || want.height() > 2160) {
+        const double scale = std::min(3840.0 / want.width(), 2160.0 / want.height());
+        want = QSize(int(want.width() * scale) & ~1, int(want.height() * scale) & ~1);
+    }
+    const MonitorInfo vdd = m_virtualDisplay->virtualMonitor();
+    if (vdd.deviceName.isEmpty()) return;  // 副屏未启用：用户打开开关时再按 TV 档位设置
+    QSize desktop = vdd.geometry.size();
+    if (WindowsVirtualDisplayProvider::rotationSwapsAxes(
+            WindowsVirtualDisplayProvider::currentRotation(vdd.deviceName))) {
+        desktop.transpose();
+    }
+    // 只升不降：当前桌面已 ≥ TV 最高分辨率时不动
+    if (desktop.width() >= want.width() && desktop.height() >= want.height()) return;
+    // 串流占用虚拟屏期间不切模式（会打断采集）：等下次开关/重连再升级
+    {
+        QMutexLocker lock(&m_groupsMutex);
+        for (Group* g : m_groups) {
+            if (g && g->monitorPath.compare(vdd.deviceName, Qt::CaseInsensitive) == 0) return;
+        }
+    }
+    QString err;
+    if (ensureSecondaryDisplay(want, m_secondaryDesiredRotation, &err)) {
+        qCInfo(lcOrchestrator).noquote()
+            << QStringLiteral("副屏已按 TV 最高分辨率自动升级 %1x%2")
+                   .arg(want.width()).arg(want.height());
+    } else {
+        qCWarning(lcOrchestrator).noquote()
+            << QStringLiteral("副屏自动升级失败：%1").arg(err);
+    }
 }
 
 bool SessionOrchestrator::ensureSecondaryDisplay(const QSize& size, quint16 rotationDegrees,
@@ -1183,6 +1253,14 @@ void SessionOrchestrator::onSessionAuthenticated(ControlSession* session) {
         session->server()->closeOtherSessionsForDevice(session->deviceIdHex(), session);
     }
     if (m_registry) m_registry->touch(session->deviceIdHex(), session->peerAddress().toString());
+    // TV 上报的显示模式落盘（HELLO 0x002B）；用户已开副屏时按 TV 最高分辨率自动升级。
+    if (session->displayWidth() > 0 && session->displayHeight() > 0) {
+        if (m_registry) {
+            m_registry->setDisplayMode(session->deviceIdHex(), session->displayWidth(),
+                                       session->displayHeight(), session->displayHz());
+        }
+        maybeUpgradeSecondaryForTv(QSize(session->displayWidth(), session->displayHeight()));
+    }
     // 预绑定 Target：同一设备复用上次的布局
     if (session->layoutTarget().isEmpty()) {
         if (ScreenTarget* t = m_layout->findByDevice(session->deviceIdHex())) {
@@ -1619,7 +1697,11 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
 
     // 地板按分辨率：1080p 的一个 IDR 约 150-180KB（≈1.4Mbit），码率低于约 2000kbps 时
     // 单帧就会超过 TV 的大帧超时（500-1200ms）→ 关键帧永远凑不齐 → 画面永久冻结。
-    const quint32 floorKbps = cfg.height >= 1080 ? 2000u : (cfg.height >= 720 ? 1200u : 800u);
+    // 4K IDR 可达 1-3MB：地板必须同步抬高，否则重演 1080p 的死循环。
+    const quint32 floorKbps = cfg.height >= 2160 ? 8000u
+                            : cfg.height >= 1440 ? 4000u
+                            : cfg.height >= 1080 ? 2000u
+                            : (cfg.height >= 720 ? 1200u : 800u);
     current = std::max<quint32>(floorKbps, current);
 
     Group* g = groupOfSession(sid);
@@ -1945,6 +2027,18 @@ void SessionOrchestrator::attachSession(Group* group, ControlSession* session) {
     cfg.keys = session->keys();
     cfg.bitrateKbps = group->baseBitrate;
     cfg.payloadType = payloadFor(group->config.codec);
+    // 4K / ≥30Mbps 会话关闭媒体加密（用户拍板：画质/帧率/流畅度优先）：
+    // 控制通道仍加密+认证，媒体包不带加密标志，TV 端按标志直通。
+    // LSC_ENCRYPT_MEDIA=1/0 可强制覆盖（测试用）。
+    cfg.encrypt = !(group->config.height >= 2160 || group->baseBitrate >= 30000);
+    if (qEnvironmentVariableIsSet("LSC_ENCRYPT_MEDIA")) {
+        cfg.encrypt = qEnvironmentVariableIntValue("LSC_ENCRYPT_MEDIA") != 0;
+    }
+    if (!cfg.encrypt) {
+        qCInfo(lcOrchestrator).noquote()
+            << QStringLiteral("lsc.tx: 高码率会话媒体明文传输（%1x%2 %3kbps，控制通道仍加密）")
+                   .arg(group->config.width).arg(group->config.height).arg(group->baseBitrate);
+    }
 
     auto* sender = new StreamSender(cfg, this);
     connect(sender, &StreamSender::keyframeRequested, group->encoder,

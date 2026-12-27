@@ -37,14 +37,15 @@
 | 0x001D | identity_sig | bytes | 64 | | ECDSA `r||s` |
 | 0x001E | fingerprint | bytes | 32 | | SHA-256(identity_pub) |
 | 0x001F | feedback_port | u16 | 2 | | 服务端反馈 UDP 端口 |
+| 0x002B | display_mode | bytes | 6 | multi=否 | TV 显示模式（HELLO 可选）：u16 宽 \|\| u16 高 \|\| u16 刷新率（LE）；屏幕支持的最高档位，旧端省略 |
 
 ## 2. 流配置
 
 | tag | 名称 | 类型 | max | 取值 |
 |---|---|---|---|---|
 | 0x0020 | codec | u8 | 1 | 0 auto / 1 h264 / 2 hevc |
-| 0x0021 | width | u16 | 2 | 640-2560 |
-| 0x0022 | height | u16 | 2 | 360-1440 |
+| 0x0021 | width | u16 | 2 | 640-3840 |
+| 0x0022 | height | u16 | 2 | 360-2160 |
 | 0x0023 | fps | u8 | 1 | 24-60 |
 | 0x0024 | bitrate_kbps | u32 | 4 | 1000-50000 |
 | 0x0025 | gop_ms | u16 | 2 | 0-10000 |

@@ -24,7 +24,9 @@ constexpr int kMaxFragIndex = 8192;          // 与 fragmentAndSeal 的 fragCoun
 // 一帧的分片因此摊到帧间隔内发完，不会一帧 200KB 一次性灌进 WiFi 发送缓冲。
 constexpr double kRateHeadroom = 1.05;
 constexpr double kIdrRateMultiplier = 2.0;   // 仅 IDR：临时 2 倍速率
-constexpr double kIdrMaxBytesPerSec = 4.0 * 1024.0 * 1024.0;  // 且 ≤ 4MB/s
+// IDR 突发上限：必须高于高码率会话的基础速率，否则 4K60（50Mbps≈6.6MB/s）时
+// 挂上 IDR 反而被限到 4MB/s。16MB/s≈128Mbps，覆盖 50Mbps×2 的突发。
+constexpr double kIdrMaxBytesPerSec = 16.0 * 1024.0 * 1024.0;
 constexpr double kBurstWindowSeconds = 0.020;  // burst 不超过 20ms
 constexpr double kQueueWindowSeconds = 0.400;  // 发送队列积压上限 = 400ms 的码率
 constexpr qint64 kRetransWindowMs = 250;       // 重传预算刷新周期
@@ -342,7 +344,11 @@ void StreamSender::processNacks() {
 
 void StreamSender::pruneCache() {
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    // 环形淘汰：先超龄（1s），再超容量（4MB）；只从最老的开始丢
+    // 环形淘汰：先超龄（1s），再超容量；只从最老的开始丢。
+    // 容量随码率放大（1.2s 的字节数，下限 4MB）：50Mbps 时 1s 就有 6.25MB，
+    // 固定 4MB 会让 NACK 重传在 4K 高码率下大面积 nackMissed。
+    const qint64 cacheCap = std::max<qint64>(
+        kCacheMaxBytes, qint64(m_bitrateKbps) * 1000 / 8 * 6 / 5);
     while (!m_cacheOrder.empty()) {
         const quint32 seq = m_cacheOrder.front();
         auto it = m_cache.find(seq);
@@ -351,7 +357,7 @@ void StreamSender::pruneCache() {
             continue;
         }
         const bool expired = now - it.value().timestampMs > kCacheWindowMs;
-        const bool overCap = m_cacheBytes > kCacheMaxBytes;
+        const bool overCap = m_cacheBytes > cacheCap;
         if (!expired && !overCap) break;
         m_cacheBytes -= it.value().cost;
         m_cache.erase(it);
@@ -402,7 +408,8 @@ void StreamSender::refillTokens() {
 void StreamSender::run() {
     QUdpSocket socket;
     socket.setSocketOption(QAbstractSocket::LowDelayOption, 1);
-    socket.setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 1024 * 1024);
+    // 4K60 高码率：1MB 发送缓冲在 IDR 突发时容易溢出丢包，放大到 4MB
+    socket.setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 4 * 1024 * 1024);
 
     // STREAM_START 后 sender 才启动：启动即请求一个 IDR，保证新会话第一帧可解码
     // （attachSession 也会请求一次；这里保证 sender 自身启动路径也覆盖）
