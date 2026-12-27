@@ -1,0 +1,129 @@
+﻿{
+    "window":  {
+                   "start":  "2026-12-27 16:04:05",
+                   "end":  "2026-12-27 16:05:26",
+                   "seconds":  60,
+                   "tx_dur_s":  70.3,
+                   "rx_dur_s":  74
+               },
+    "pc_tx":  {
+                  "samples":  36,
+                  "kbps_avg":  1998.28,
+                  "kbps_min":  1152,
+                  "kbps_max":  2547,
+                  "fps_avg":  12.53,
+                  "fps_min":  10,
+                  "fps_max":  15,
+                  "frames_delta":  922,
+                  "pkts_delta":  12174,
+                  "bytes_delta":  17338378,
+                  "keyframes_delta":  71,
+                  "retrans_delta":  2059,
+                  "nackReq_delta":  1493,
+                  "queueMs_max":  1316,
+                  "dropQ_delta":  18187,
+                  "nackDrop_delta":  1851,
+                  "avg_mbps":  1.97,
+                  "fps_calc":  13.1,
+                  "pps_calc":  173.3,
+                  "kf_per_s":  1.01,
+                  "retrans_per_s":  29.3,
+                  "dropQ_per_s":  258.9
+              },
+    "pc_events":  {
+                      "keyframe_request_logs":  18,
+                      "time_driven_idr_logs":  0,
+                      "abr_changes":  0,
+                      "abr_lines":  [
+
+                                    ],
+                      "encoder_bitrate_warn":  0,
+                      "warn_lines":  [
+
+                                     ],
+                      "capture_lines":  [
+
+                                        ]
+                  },
+    "tv_rx":  {
+                  "samples":  38,
+                  "pkts_delta":  12910,
+                  "bytes_delta":  18382820,
+                  "frames_delta":  79,
+                  "lastSeq_delta":  29623,
+                  "seq_gap_delta":  16713,
+                  "decryptFail":  0,
+                  "audioPkts_delta":  3701,
+                  "audioFrames_delta":  3701,
+                  "audioFail":  0,
+                  "rx_mbps":  1.99,
+                  "rx_pps":  174.4,
+                  "rx_fps":  1.1,
+                  "audio_pps":  50,
+                  "audio_kbps":  384
+              },
+    "tv_app":  {
+                   "snapshots":  16,
+                   "pps_avg":  176.56,
+                   "fps_avg":  0.31,
+                   "fps_min":  0,
+                   "fps_max":  4
+               },
+    "tv_decoder":  {
+                       "samples":  30,
+                       "dq_rate_avg":  2.67,
+                       "dq_rate_min":  1,
+                       "dq_rate_max":  11,
+                       "rendered_drop_max":  0
+                   },
+    "tv_events":  {
+                      "keyframe_missing_events":  16,
+                      "missing_frag_sum":  1112,
+                      "missing_frag_max":  191,
+                      "consecutive_incomplete":  38,
+                      "config_frames_logged":  20
+                  },
+    "tv_udp_snmp":  {
+                        "before":  {
+                                       "inDatagrams":  5502290,
+                                       "inErrors":  2793,
+                                       "outDatagrams":  1217302,
+                                       "rcvbufErrors":  2793,
+                                       "inCsumErrors":  0
+                                   },
+                        "after":  {
+                                      "inDatagrams":  5519847,
+                                      "inErrors":  2793,
+                                      "outDatagrams":  1219486,
+                                      "rcvbufErrors":  2793,
+                                      "inCsumErrors":  0
+                                  },
+                        "inDatagrams_delta":  17557,
+                        "rcvbufErrors_delta":  0,
+                        "inErrors_delta":  0
+                    },
+    "tv_wifi":  {
+                    "before":  {
+                                   "ssid":  "MT-5G",
+                                   "bssid":  "f4:2d:06:4f:7d:50",
+                                   "state":  "COMPLETED",
+                                   "standard":  "6",
+                                   "rssi":  -57,
+                                   "linkMbps":  432,
+                                   "txLinkMbps":  432,
+                                   "rxLinkMbps":  -1,
+                                   "freqMHz":  5240
+                               },
+                    "after":  {
+                                  "ssid":  "MT-5G",
+                                  "bssid":  "f4:2d:06:4f:7d:50",
+                                  "state":  "COMPLETED",
+                                  "standard":  "6",
+                                  "rssi":  -58,
+                                  "linkMbps":  288,
+                                  "txLinkMbps":  288,
+                                  "rxLinkMbps":  -1,
+                                  "freqMHz":  5240
+                              }
+                }
+}

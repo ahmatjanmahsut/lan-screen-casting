@@ -1,0 +1,77 @@
+{
+  "window": {
+    "pcFirst": "2026-12-27T16:51:36.849",
+    "pcLast": "2026-12-27T16:52:45.061",
+    "pcDurS": 68.212,
+    "tvFirst": "16:51:37.276",
+    "tvLast": "16:52:41.294",
+    "tvDurS": 64.01800000000367
+  },
+  "pc_tx": {
+    "samples": 35,
+    "kbps_avg": 6557.51,
+    "kbps_min": 1651,
+    "kbps_max": 18516,
+    "fps_avg": 28.49,
+    "fps_min": 16,
+    "fps_max": 72,
+    "avg_mbps": 6.73,
+    "fps_calc": 29.3,
+    "pps_calc": 716.8,
+    "keyframes_delta": 102,
+    "kf_per_s": 1.5,
+    "retrans_delta": 5673,
+    "retrans_per_s": 83.2,
+    "nackReq_delta": 224,
+    "dropQ_delta": 83,
+    "dropQ_per_s": 1.2,
+    "nackDrop_delta": 379,
+    "queueMs_max": 145
+  },
+  "pc_events": {
+    "keyframeReq": 5,
+    "keyframeAbr": 1,
+    "timeIdr": 72,
+    "abr": [
+      "lsc.abr: 丢包 45‰(2s窗) → 码率 16000 → 14400 kbps（配置上限 16000，时间驱动 IDR 1000ms）",
+      "lsc.abr: 丢包 0‰(2s窗) → 码率 14400 → 16000 kbps（配置上限 16000，时间驱动 IDR 1000ms）",
+      "lsc.abr: 丢包 81‰(2s窗) → 码率 16000 → 12800 kbps（配置上限 16000，时间驱动 IDR 1000ms）",
+      "lsc.abr: 丢包 0‰(2s窗) → 码率 12800 → 16000 kbps（配置上限 16000，时间驱动 IDR 1000ms）"
+    ],
+    "dropFrames": 0,
+    "warn": []
+  },
+  "tv_rx": {
+    "samples": 33,
+    "rx_mbps": 6.72,
+    "rx_pps": 716.7,
+    "rx_fps": 29.5,
+    "lastSeq_delta": 42466,
+    "seq_gap_delta": -3414,
+    "decryptFail": 0,
+    "audio_pps": 48.8,
+    "audioFail": 0,
+    "tag": "00000002"
+  },
+  "tv_app": {
+    "snapshots": 13,
+    "pps_avg": 735.54,
+    "fps_avg": 28.77,
+    "fps_min": 12,
+    "fps_max": 64
+  },
+  "tv_decoder": {
+    "samples": 64,
+    "dq_rate_avg": 29.42,
+    "dq_rate_min": 15,
+    "dq_rate_max": 65,
+    "rendered_drop_max": 0
+  },
+  "tv_events": {
+    "keyframe_missing_events": 5,
+    "missing_frag_sum": 596,
+    "consecutive_incomplete": 1,
+    "config_frames": 5,
+    "audio_errors": 0
+  }
+}
