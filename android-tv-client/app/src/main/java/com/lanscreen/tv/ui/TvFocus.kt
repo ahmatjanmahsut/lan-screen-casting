@@ -35,11 +35,7 @@ object TvFocus {
     }
 
     private fun animateFocus(view: View, focused: Boolean) {
-        val scale = if (focused) {
-            view.resources.getDimension(R.dimen.tv_scale_active)
-        } else {
-            view.resources.getDimension(R.dimen.tv_scale_normal)
-        }
+        val scale = scaleOf(view, if (focused) R.dimen.tv_scale_active else R.dimen.tv_scale_normal)
         view.animate()
             .scaleX(scale)
             .scaleY(scale)
@@ -47,6 +43,18 @@ object TvFocus {
             .setDuration(150) // motion_quick
             .setInterpolator(MOTION_INTERPOLATOR)
             .start()
+    }
+
+    /**
+     * 读取无单位浮点 dimen（tv_scale_active=1.06 / tv_scale_normal=1.0）。
+     * 不能用 Resources.getDimension()：它只接受尺寸类型，对 TYPE_FLOAT 资源直接抛
+     * Resources$NotFoundException（1.3.0 真机启动闪退根因，TCL Android 11 实测堆栈）。
+     * 正确姿势是 getValue() 取 TypedValue.float。
+     */
+    private fun scaleOf(view: View, resId: Int): Float {
+        val tv = android.util.TypedValue()
+        view.resources.getValue(resId, tv, true)
+        return if (tv.type == android.util.TypedValue.TYPE_FLOAT) tv.float else 1f
     }
 
     /** 播放/OSD 等淡入淡出统一 250ms（motion_standard） */

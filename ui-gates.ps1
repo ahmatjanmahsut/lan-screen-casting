@@ -171,6 +171,15 @@ if (Test-Path $gradle) {
 }
 Show 'G16' 'missing Gradle UI dependencies' $g16 0
 
+# G17 unitless float dimens (tv_scale_*) must NOT be read via getDimension/getDimensionPixelSize
+# (Resources.getDimension throws NotFoundException on TYPE_FLOAT — TV 1.3.0 launch-crash regression;
+#  read them via Resources.getValue + TypedValue.float, see TvFocus.scaleOf)
+$g17 = @(Get-ChildItem $root -Recurse -Include *.kt -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '\\(build|vcpkg_installed|_dl|_run|_probe)\\' } |
+        Select-String -Pattern 'getDimension(PixelSize)?\(\s*R\.dimen\.tv_scale' |
+        ForEach-Object { "{0}:{1}" -f $_.Name, $_.LineNumber })
+Show 'G17' 'getDimension on unitless tv_scale_* dimens' $g17 0
+
 # X3 text with fixed dp height
 $x3 = @()
 Get-ChildItem (Join-Path $res 'layout') -Filter *.xml | ForEach-Object {
