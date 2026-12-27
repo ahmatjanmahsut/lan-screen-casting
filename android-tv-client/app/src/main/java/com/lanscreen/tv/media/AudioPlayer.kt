@@ -50,6 +50,26 @@ class AudioPlayer(context: Context) {
             opusProbe = ok
             return ok
         }
+
+        /**
+         * 候选 Opus 解码器：厂商/硬件解码器优先，AOSP 软件兜底 OMX.google.opus.decoder 放最后。
+         *
+         * 真机（TCL Android 11 / MT5879）：OMX.google.opus.decoder 喂入 PC 静音期发出的
+         * 3 字节 Opus DTX 包（F8 FF FE）后，原生 dequeueOutputBuffer 直接抛
+         * IllegalStateException；AudioPlayer 连续重建 4 次失败后停播音频。同机
+         * OMX.MS.OPUS.Decoder 解码同一包完全正常，而 createDecoderByType 默认选前者。
+         */
+        private fun opusDecoderNames(): List<String> = try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                .filter { info ->
+                    !info.isEncoder && info.supportedTypes.any { it.equals(MIME, ignoreCase = true) }
+                }
+                .map { it.name }
+                .distinct()
+                .sortedWith(compareBy({ it.contains("google", ignoreCase = true) }, { it }))
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     private val appContext = context.applicationContext
@@ -207,7 +227,7 @@ class AudioPlayer(context: Context) {
                     if (!running) break
                     errors.incrementAndGet()
                     rebuildAttempts++
-                    Log.w(TAG, "音频播放异常: ${e.javaClass.simpleName}: ${e.message}")
+                    Log.w(TAG, "音频播放异常: ${e.javaClass.simpleName}: ${e.message}", e)
                     AppLog.event("audio",
                         "音频播放异常（第 $rebuildAttempts 次）: ${e.javaClass.simpleName}: ${e.message}")
                     // 释放解码器/AudioTrack，下一轮自动重建（不拖累视频）
@@ -231,22 +251,34 @@ class AudioPlayer(context: Context) {
     }
 
     private fun openDecoder(): MediaCodec? {
-        return try {
-            val c = MediaCodec.createDecoderByType(MIME)
-            val fmt = MediaFormat.createAudioFormat(MIME, SAMPLE_RATE, CHANNELS)
-            c.configure(fmt, null, null, 0)
-            c.start()
-            decoder = c
-            AppLog.event("audio", "Opus 解码器就绪 ${c.name}")
-            c
-        } catch (e: Exception) {
+        val candidates = opusDecoderNames()
+        if (candidates.isEmpty()) {
             errors.incrementAndGet()
-            Log.e(TAG, "创建 Opus 解码器失败: ${e.message}")
-            AppLog.event("audio", "创建 Opus 解码器失败: ${e.javaClass.simpleName}: ${e.message}")
-            try { decoder?.release() } catch (_: Exception) {}
+            Log.e(TAG, "创建 Opus 解码器失败: 未找到 audio/opus 解码器")
+            AppLog.event("audio", "创建 Opus 解码器失败: 未找到 audio/opus 解码器")
             decoder = null
-            null
+            return null
         }
+        for (name in candidates) {
+            var c: MediaCodec? = null
+            try {
+                c = MediaCodec.createByCodecName(name)
+                val fmt = MediaFormat.createAudioFormat(MIME, SAMPLE_RATE, CHANNELS)
+                c.configure(fmt, null, null, 0)
+                c.start()
+                decoder = c
+                AppLog.event("audio", "Opus 解码器就绪 $name")
+                return c
+            } catch (e: Exception) {
+                errors.incrementAndGet()
+                Log.e(TAG, "创建 Opus 解码器失败 $name: ${e.javaClass.simpleName}: ${e.message}", e)
+                AppLog.event("audio",
+                    "创建 Opus 解码器失败 $name: ${e.javaClass.simpleName}: ${e.message}")
+                try { c?.release() } catch (_: Exception) {}
+            }
+        }
+        decoder = null
+        return null
     }
 
     private fun setupTrack(fmt: MediaFormat) {
