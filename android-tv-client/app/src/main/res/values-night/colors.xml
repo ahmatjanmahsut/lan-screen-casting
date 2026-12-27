@@ -1,24 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- LanScreen 语义色令牌（深色）—— 与 values/colors.xml 同名同序 19 键（门禁 G6）。
-     TV 强制深色：入口 Application 以 MODE_NIGHT_YES 固定本套（门禁 G14）。 -->
+<!-- LanScreen 语义色令牌（深色 · Daylight v3）—— 与 values/colors.xml 同名同序（门禁 G6）。
+     v3：深色不再是 TV 默认，仅手机/平板跟随系统夜间模式时使用；
+     底色从纯黑改为深蓝灰，降低 OLED 涂抹感与对比刺眼。 -->
 <resources>
-    <color name="bg_base">#000000</color>
-    <color name="bg_elevated">#1C1C1E</color>
-    <color name="bg_elevated_2">#2C2C2E</color>
-    <color name="bg_glass">#B81C1C1E</color>
-    <color name="bg_glass_solid">#141416</color>
-    <color name="text_primary">#FFFFFF</color>
-    <color name="text_secondary">#98989F</color>
-    <color name="text_tertiary">#8E8E93</color>
-    <color name="separator">#A6545458</color>
-    <color name="outline">#14FFFFFF</color>
-    <color name="accent">#0E74E0</color>
-    <color name="accent_pressed">#0A57AE</color>
-    <color name="accent_text">#64B5FF</color>
-    <color name="focus_ring">#64B5FF</color>
-    <color name="ok">#30D158</color>
-    <color name="warn">#FF9F0A</color>
-    <color name="error">#FF6961</color>
+    <color name="bg_base">#0F1520</color>
+    <color name="bg_elevated">#171F2D</color>
+    <color name="bg_elevated_2">#222D3F</color>
+    <color name="bg_glass">#E6171F2D</color>
+    <color name="bg_glass_solid">#131A26</color>
+    <color name="text_primary">#F2F5FA</color>
+    <color name="text_secondary">#A7B2C4</color>
+    <color name="text_tertiary">#7C8AA0</color>
+    <color name="separator">#2EA7B2C4</color>
+    <color name="outline">#1FF2F5FA</color>
+    <color name="accent">#5B8DEF</color>
+    <color name="accent_pressed">#7FA6F5</color>
+    <color name="accent_text">#9DBDF7</color>
+    <color name="focus_ring">#7FA6F5</color>
+    <color name="ok">#4ADE80</color>
+    <color name="warn">#FBBF24</color>
+    <color name="error">#F87171</color>
     <color name="scrim">#99000000</color>
     <color name="shadow">#99000000</color>
+    <!-- v3 新增令牌（浅/深同名同序） -->
+    <color name="accent_soft">#1E3A5F</color>
+    <color name="on_accent">#FFFFFF</color>
+    <color name="osd_bg">#D9101622</color>
+    <color name="osd_text">#F5F7FA</color>
 </resources>

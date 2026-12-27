@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">LanScreen 副屏</string>
 
@@ -14,10 +14,12 @@
     <string name="action_forget_pc">忘记此电脑</string>
     <string name="action_apply">应用</string>
 
-    <!-- 导航（规范 §7.3：一级 3 项） -->
+    <!-- 导航（一级 3 项） -->
     <string name="nav_devices">设备</string>
     <string name="nav_playback">画面</string>
     <string name="nav_settings">设置</string>
+    <string name="nav_brand">LanScreen</string>
+    <string name="nav_brand_sub">局域网副屏</string>
 
     <!-- 设备列表 -->
     <string name="title_devices">局域网设备</string>
@@ -30,8 +32,14 @@
     <string name="hint_manual_ip">手动输入 IP</string>
     <string name="net_error_hint">网络异常，请检查局域网连接</string>
 
-    <!-- 手动添加 + 网段扫描兜底（issue #1 问题 2） -->
-    <string name="action_scan_full">重新扫描（含网段）</string>
+    <!-- 副屏接收状态（v3 新增：设备页头部常驻提示） -->
+    <string name="receiver_ready">副屏接收已就绪</string>
+    <string name="receiver_ready_hint">电脑可直接投送画面，无需本机操作</string>
+    <string name="receiver_starting">副屏接收启动中…</string>
+    <string name="receiver_unavailable">副屏接收暂不可用，回前台自动重试</string>
+
+    <!-- 手动添加 + 网段扫描兜底 -->
+    <string name="action_scan_full">深度扫描</string>
     <string name="action_add_manual">手动添加</string>
     <string name="action_clear_pairing">清除配对</string>
     <string name="cleared_pairing_toast">已清除本机配对信息，下次连接需重新配对</string>
@@ -46,7 +54,7 @@
     <string name="subnet_done">扫描完成，发现 %1$d 台</string>
     <string name="subnet_failed">网段扫描失败：未获取本机网段</string>
 
-    <!-- C07 状态胶囊（7 态唯一枚举，§6.7） -->
+    <!-- 状态胶囊（7 态唯一枚举） -->
     <string name="pill_connected">已连接</string>
     <string name="pill_pending_confirm">待确认</string>
     <string name="pill_waiting_pc">等待电脑确认</string>
@@ -88,24 +96,24 @@
     <string name="playback_decoder_fail">解码器异常，已降级重试</string>
     <string name="playback_disconnected">已断开</string>
     <string name="playback_media_bind_fail">媒体端口绑定失败（可能被占用）</string>
-    <!-- C1(c)：TV 无硬解 HEVC 却收到 H.265 流（0x1008 UNSUPPORTED_CODEC 已上报 PC） -->
     <string name="playback_unsupported_codec">本机不支持 H.265 硬解，无法播放该画面（已通知电脑改用 H.264）</string>
 
-    <!-- C14 统计条（§6.14） -->
+    <!-- 统计条 -->
     <string name="stats_latency">延迟 %1$d ms</string>
     <string name="stats_fps">帧率 %1$d fps</string>
     <string name="stats_bitrate">码率 %1$s Mbps</string>
 
-    <!-- 顶部 lsc.rx 诊断状态条（issue #1 T1）：rx=UDP 包/秒，fps=解码帧/秒 -->
+    <!-- 顶部 lsc.rx 诊断状态条：rx=UDP 包/秒，fps=解码帧/秒 -->
     <string name="playback_rx_status">rx=%1$d fps=%2$d</string>
     <string name="playback_rx_status_idle">rx=0 fps=0</string>
 
-    <!-- C15 OSD 提示（§6.15）：副屏只显示，按键语义与 PlaybackActivity.onKeyDown 一致 -->
+    <!-- OSD 提示：副屏只显示，按键语义与 PlaybackActivity.onKeyDown 一致 -->
     <string name="osd_hint_playback">OK 统计 · 返回 退出</string>
     <string name="osd_hint_pairing">OK 继续 · 返回 取消</string>
 
     <!-- 画质 -->
     <string name="title_quality">画质设置</string>
+    <string name="quality_subtitle">选择预设，播放时自动应用</string>
     <string name="quality_fluent">流畅 720p30</string>
     <string name="quality_balanced">均衡 1080p30</string>
     <string name="quality_hd">高清 1080p60</string>
@@ -129,18 +137,20 @@
     <string name="quality_preset_desc_hd">观影/高帧率场景</string>
     <string name="quality_preset_desc_uhd">高分辨率高码率</string>
 
-    <!-- 设置（分组 §7.1 P-A5） -->
+    <!-- 设置 -->
     <string name="title_settings">设置</string>
+    <string name="settings_subtitle">连接、显示与隐私</string>
     <string name="settings_codec_pref">解码优先级</string>
+    <string name="settings_codec_pref_desc">自动时优先 H.265，点击切换</string>
     <string name="settings_codec_auto">自动（H.265 优先）</string>
     <string name="settings_codec_h264">仅 H.264</string>
     <string name="settings_codec_h265">仅 H.265</string>
     <string name="settings_audio">音频</string>
-    <!-- 副屏模式：音频恒开（跟随投送画面），本地开关已禁用 -->
     <string name="settings_audio_locked_desc">副屏模式下音频跟随画面始终开启，可用遥控器音量键静音</string>
     <string name="settings_auto_connect">自动连接上次电脑</string>
     <string name="settings_auto_connect_desc">仅指纹匹配时自动连接</string>
     <string name="settings_show_stats">显示统计浮层</string>
+    <string name="settings_show_stats_desc">播放时显示延迟 / 帧率 / 码率</string>
     <string name="settings_forget">忘记这台电脑</string>
     <string name="settings_clear_pairing">清除所有配对</string>
     <string name="settings_about">关于</string>
@@ -156,8 +166,9 @@
     <string name="settings_off">关</string>
     <string name="settings_phase2_suffix">（Phase 2）</string>
 
-    <!-- 在线更新（GitHub Releases）：设置页入口 + 确认对话框 + 下载/安装反馈 -->
+    <!-- 在线更新（GitHub Releases） -->
     <string name="settings_check_update">检查更新</string>
+    <string name="settings_check_update_desc">从 GitHub Releases 获取新版本</string>
     <string name="update_found_title">发现新版本 %1$s</string>
     <string name="update_found_body">发现新版本 %1$s（当前 %2$s），是否下载并安装？</string>
     <string name="update_now">立即更新</string>
@@ -171,7 +182,7 @@
     <string name="update_check_failed">检查失败，请稍后再试</string>
     <string name="update_need_unknown_source">请在系统设置中允许本应用"安装未知应用"后重试</string>
 
-    <!-- C17 危险确认（§6.17） -->
+    <!-- 危险确认 -->
     <string name="danger_forget_title">忘记这台电脑？</string>
     <string name="danger_forget_body">忘记后需要重新配对才能再次连接。此操作不可撤销。</string>
     <string name="danger_forget_confirm">忘记并重新配对</string>
@@ -179,6 +190,13 @@
     <string name="danger_clear_body">将清除本机保存的全部电脑配对记录。此操作不可撤销。</string>
     <string name="danger_clear_confirm">清空</string>
     <string name="danger_done_toast">已忘记，下次连接需重新配对</string>
+
+    <!-- 退出确认（v3 新增：返回键不再直接退出应用） -->
+    <string name="exit_title">退出 LanScreen？</string>
+    <string name="exit_body">退出后，副屏接收服务仍会保持就绪，电脑仍可随时投送画面。</string>
+    <string name="exit_confirm">退出</string>
+    <string name="exit_cast_title">结束投送并退出？</string>
+    <string name="exit_cast_body">将断开当前画面并退出应用。副屏接收服务仍会保持就绪。</string>
 
     <!-- 统计浮层（保留旧格式，供 Playback 使用） -->
     <string name="stats_format">fps:%1$d  码率:%2$d kbps  RTT:%3$d ms  丢包:%4$d‰  解码:%5$d ms  抖动:%6$d ms</string>

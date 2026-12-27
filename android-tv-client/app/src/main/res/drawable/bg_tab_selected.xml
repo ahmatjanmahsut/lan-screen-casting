@@ -1,8 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- C03 底部标签栏选中背景（§6.3）：
-     选中 = bg_elevated_2 圆角块，用 inset 让块与格子边缘留出间隙（圆角不被裁掉）。
-     此前导航选中仅改图标/文字颜色，无背景指示 —— 手机上几乎读不出"当前页"。
-     底部标签栏是横向 3 等分格，选中块上下留 space_1、左右留 space_2。 -->
+<!-- 底部标签选中（Daylight v3）：accent_soft 圆角块（inset 留边），图标/文字 accent。 -->
 <inset xmlns:android="http://schemas.android.com/apk/res/android"
     android:insetTop="@dimen/space_1"
     android:insetBottom="@dimen/space_1"
@@ -10,6 +7,6 @@
     android:insetRight="@dimen/space_2">
     <shape android:shape="rectangle">
         <corners android:radius="@dimen/radius_block" />
-        <solid android:color="@color/bg_elevated_2" />
+        <solid android:color="@color/accent_soft" />
     </shape>
 </inset>

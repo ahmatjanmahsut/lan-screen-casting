@@ -8,19 +8,19 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.content.ContextCompat
 import com.lanscreen.tv.R
 
 /**
- * C03 底部标签栏（仅 Compact，§6.3）：
- * 高 tab_h 56dp，bg_glass/bg_glass_solid + 顶部 1dp separator；
- * 3 项固定：设备/画面/设置；图标 24dp + 标签 font_tab；选中 accent_text，未选中 text_secondary；点击区域 ≥48dp。
- * TV 形态禁止出现（§7.3）——由页面布局按形态选择，本控件自身不做判定。
+ * 底部标签栏（Daylight v3，仅 Compact）：3 项固定（设备/画面/设置）。
+ * 选中 = accent_soft 圆角块 + accent 图标/文字（bg_tab_selected）；未选中 = 透明 + 涟漪。
+ * TV 形态禁止出现 —— 由页面布局按形态选择，本控件自身不做判定。
  */
 class BottomTabBar @JvmOverloads constructor(
     context: Context, attrs: AttributeSet? = null
 ) : FrameLayout(context, attrs) {
 
-    /** 一级 3 项（§7.3），index 对应 PAGE_DEVICES / PAGE_PLAYBACK / PAGE_SETTINGS */
+    /** 一级 3 项，index 对应 PAGE_DEVICES / PAGE_PLAYBACK / PAGE_SETTINGS */
     var onTabSelected: ((index: Int) -> Unit)? = null
     private val tabs = mutableListOf<TabHolder>()
     private var selected = 0
@@ -30,9 +30,8 @@ class BottomTabBar @JvmOverloads constructor(
     init {
         View.inflate(context, R.layout.view_bottom_tab_bar, this)
         val container = findViewById<LinearLayout>(R.id.tab_container)
+        // DuplicateIds 门禁（lintVitalRelease）：同一布局内 id 必须唯一，icon/label 按页命名。
         val entries = listOf(
-            // DuplicateIds 门禁（lintVitalRelease）：同一布局内 id 必须唯一，
-            // icon/label 按页命名（tab_devices 组保持通用 tab_icon/tab_label 命名会重复）。
             Triple(R.id.tab_devices, R.drawable.ic_nav_devices, R.string.nav_devices),
             Triple(R.id.tab_playback, R.drawable.ic_nav_playback, R.string.nav_playback),
             Triple(R.id.tab_settings, R.drawable.ic_nav_settings, R.string.nav_settings),
@@ -54,8 +53,7 @@ class BottomTabBar @JvmOverloads constructor(
             root.setOnClickListener { select(index, notify = true) }
             tabs.add(holder)
         }
-        // 确保填充（layout xml 中已按索引写好 3 个格子）
-        check(tabs.size == 3) { "BottomTabBar 必须恰好 3 项（§7.3）" }
+        check(tabs.size == 3) { "BottomTabBar 必须恰好 3 项（一级导航）" }
         container.minimumHeight = resources.getDimensionPixelSize(R.dimen.touch_target)
         select(0, notify = false)
     }
@@ -68,8 +66,6 @@ class BottomTabBar @JvmOverloads constructor(
                 getColor(if (active) R.color.accent_text else R.color.text_secondary)
             )
             t.label.setTextColor(getColor(if (active) R.color.accent_text else R.color.text_secondary))
-            // 选中背景指示（§6.3）：此前仅改图标/文字颜色，手机上读不出"当前页"。
-            // 选中 = bg_elevated_2 圆角块（inset 留边，不铺满整格）；未选中 = 透明 + 按下涟漪。
             t.root.setBackgroundResource(
                 if (active) R.drawable.bg_tab_selected else R.drawable.bg_nav_item
             )
@@ -79,11 +75,11 @@ class BottomTabBar @JvmOverloads constructor(
 
     fun selectedIndex(): Int = selected
 
-    private fun getColor(res: Int) = androidx.core.content.ContextCompat.getColor(context, res)
+    private fun getColor(res: Int) = ContextCompat.getColor(context, res)
 
     companion object {
         fun inflateInto(parent: FrameLayout, form: Form): BottomTabBar? {
-            if (form != Form.COMPACT) return null // TabBar 只存在于 Compact（§7.3）
+            if (form != Form.COMPACT) return null // TabBar 只存在于 Compact
             return LayoutInflater.from(parent.context)
                 .inflate(R.layout.view_bottom_tab_bar, parent, false) as BottomTabBar
         }

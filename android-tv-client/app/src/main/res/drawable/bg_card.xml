@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 卡片背景：圆角 20dp + 1dp outline 描边（§4.3）。按下变色由 res/color/card_bg.xml 状态色列表承担。 -->
+<!-- 静态卡片（Daylight v3）：bg_elevated 圆角 20dp + 1dp outline 发丝描边。 -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
     <corners android:radius="@dimen/radius_card" />
+    <solid android:color="@color/bg_elevated" />
     <stroke android:width="@dimen/stroke_1" android:color="@color/outline" />
 </shape>

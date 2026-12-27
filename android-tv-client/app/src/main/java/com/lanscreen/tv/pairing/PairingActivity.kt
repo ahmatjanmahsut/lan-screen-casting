@@ -58,7 +58,7 @@ class PairingActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // TV 强制深色由 LanApp（Application）统一处理（G14 收敛 1 处）
+        // Daylight v3：TV 强制浅色由 LanApp（Application）统一处理（G14 收敛 1 处）
         setContentView(FormResolver.layoutId(this, "page_pairing"))
 
         fingerprintText = findViewById(R.id.fingerprint_value)

@@ -1,11 +1,11 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
-<!-- P-A1 璁惧鍒楄〃 rail锛圡edium/Expanded 鍏辩敤锛屄?.1/搂5.4锛夛細C04 渚ф爮 + 鍐呭鍖猴紙鍒楁暟鐢变唬鐮佹寜 搂5.4 璁剧疆锛夈€?-->
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 设备列表 Rail（Medium/Expanded，Daylight v3）：侧栏 + 单列（Expanded 宽内容时代码切双列）。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="horizontal"
-    android:background="@color/bg_base">
+    android:background="@color/bg_base"
+    android:clipChildren="false">
 
     <com.lanscreen.tv.ui.SideRail
         android:id="@+id/side_rail"
@@ -18,7 +18,9 @@
         android:layout_weight="1"
         android:layout_height="match_parent"
         android:fillViewport="true"
-        android:scrollbars="none">
+        android:scrollbars="none"
+        android:clipToPadding="false"
+        android:paddingBottom="@dimen/page_margin_v">
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -27,25 +29,69 @@
             android:paddingStart="@dimen/page_margin_h"
             android:paddingEnd="@dimen/page_margin_h"
             android:paddingTop="@dimen/page_margin_v"
-            android:paddingBottom="@dimen/page_margin_v">
+            android:clipChildren="false">
 
-            <TextView
-                android:id="@+id/page_title"
-                android:layout_width="wrap_content"
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/title_devices"
-                android:textSize="@dimen/font_page_title"
-                android:textStyle="bold"
-                android:textColor="@color/text_primary" />
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
 
-            <TextView
-                android:id="@+id/status_text"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_2"
-                android:text="@string/status_idle"
-                android:textSize="@dimen/font_caption"
-                android:textColor="@color/text_secondary" />
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/page_title"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/title_devices"
+                        android:textSize="@dimen/font_page_title"
+                        android:textStyle="bold"
+                        android:textColor="@color/text_primary" />
+
+                    <TextView
+                        android:id="@+id/status_text"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/space_1"
+                        android:text="@string/status_idle"
+                        android:textSize="@dimen/font_caption"
+                        android:textColor="@color/text_secondary" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/receiver_chip"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:gravity="center_vertical"
+                    android:background="@drawable/bg_card"
+                    android:paddingStart="@dimen/pill_padding_h"
+                    android:paddingEnd="@dimen/pill_padding_h"
+                    android:paddingTop="@dimen/pill_padding_v"
+                    android:paddingBottom="@dimen/pill_padding_v"
+                    android:importantForAccessibility="no">
+
+                    <View
+                        android:id="@+id/receiver_chip_dot"
+                        android:layout_width="@dimen/dot_size"
+                        android:layout_height="@dimen/dot_size"
+                        android:background="@drawable/status_dot" />
+
+                    <TextView
+                        android:id="@+id/receiver_chip_text"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="@dimen/inline_gap"
+                        android:text="@string/receiver_starting"
+                        android:textSize="@dimen/font_caption"
+                        android:textColor="@color/text_secondary"
+                        android:maxLines="1" />
+                </LinearLayout>
+            </LinearLayout>
 
             <LinearLayout
                 android:id="@+id/scanning_row"
@@ -61,6 +107,7 @@
                     android:layout_width="@dimen/loader_size"
                     android:layout_height="@dimen/loader_size"
                     android:src="@drawable/ic_scan_ring"
+                    android:tint="@color/accent"
                     android:importantForAccessibility="no" />
 
                 <TextView
@@ -77,6 +124,8 @@
                     android:layout_width="wrap_content"
                     android:layout_height="@dimen/button_h"
                     android:minWidth="@dimen/touch_target"
+                    android:paddingStart="@dimen/inline_gap"
+                    android:paddingEnd="@dimen/inline_gap"
                     android:background="@android:color/transparent"
                     android:text="@string/action_stop_scan"
                     android:textColor="@color/accent_text"
@@ -85,7 +134,6 @@
                     android:focusable="true" />
             </LinearLayout>
 
-            <!-- 鎵弿杩涘害鑳跺泭锛坕ssue #1 闂 2锛夛細鏄剧ず缃戞鎵弿杩涘害/缁撴灉鏁?-->
             <com.lanscreen.tv.ui.PillView
                 android:id="@+id/scan_progress_pill"
                 android:layout_width="wrap_content"
@@ -97,18 +145,19 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/content_top"
-                android:orientation="horizontal">
+                android:orientation="horizontal"
+                android:clipChildren="false">
 
                 <Button
                     android:id="@+id/btn_scan"
                     android:layout_width="wrap_content"
                     android:layout_height="@dimen/button_h"
                     android:minWidth="@dimen/touch_target"
-                    android:paddingStart="@dimen/space_5"
-                    android:paddingEnd="@dimen/space_5"
+                    android:paddingStart="@dimen/card_padding"
+                    android:paddingEnd="@dimen/card_padding"
                     android:background="@drawable/bg_button"
                     android:text="@string/action_scan"
-                    android:textColor="@color/text_primary"
+                    android:textColor="@color/on_accent"
                     android:textSize="@dimen/font_button"
                     android:textStyle="bold"
                     android:focusable="true" />
@@ -118,13 +167,12 @@
                     android:layout_width="wrap_content"
                     android:layout_height="@dimen/button_h"
                     android:minWidth="@dimen/touch_target"
-                    android:paddingStart="@dimen/space_5"
-                    android:paddingEnd="@dimen/space_5"
+                    android:paddingStart="@dimen/card_padding"
+                    android:paddingEnd="@dimen/card_padding"
                     android:layout_marginStart="@dimen/inline_gap"
                     android:background="@drawable/bg_button_secondary"
-                    app:backgroundTint="@null"
                     android:text="@string/action_scan_full"
-                    android:textColor="@color/text_primary"
+                    android:textColor="@color/accent_text"
                     android:textSize="@dimen/font_button"
                     android:textStyle="bold"
                     android:focusable="true" />
@@ -134,32 +182,30 @@
                     android:layout_width="wrap_content"
                     android:layout_height="@dimen/button_h"
                     android:minWidth="@dimen/touch_target"
-                    android:paddingStart="@dimen/space_5"
-                    android:paddingEnd="@dimen/space_5"
+                    android:paddingStart="@dimen/card_padding"
+                    android:paddingEnd="@dimen/card_padding"
                     android:layout_marginStart="@dimen/inline_gap"
                     android:background="@drawable/bg_button_secondary"
-                    app:backgroundTint="@null"
                     android:text="@string/action_add_manual"
-                    android:textColor="@color/text_primary"
+                    android:textColor="@color/accent_text"
                     android:textSize="@dimen/font_button"
                     android:textStyle="bold"
                     android:focusable="true" />
 
-                    <Button
-                        android:id="@+id/btn_clear_pairing"
-                        android:layout_width="wrap_content"
-                        android:layout_height="@dimen/tv_button_h"
-                        android:minWidth="@dimen/tv_touch_target"
-                        android:paddingStart="@dimen/tv_inline_gap"
-                        android:paddingEnd="@dimen/tv_inline_gap"
-                        android:layout_marginStart="@dimen/tv_inline_gap"
-                        android:background="@drawable/bg_button_secondary"
-                        app:backgroundTint="@null"
-                        android:text="@string/action_clear_pairing"
-                        android:textColor="@color/accent_text"
-                        android:textSize="@dimen/tv_font_button"
-                        android:textStyle="bold"
-                        android:focusable="true" />
+                <Button
+                    android:id="@+id/btn_clear_pairing"
+                    android:layout_width="wrap_content"
+                    android:layout_height="@dimen/button_h"
+                    android:minWidth="@dimen/touch_target"
+                    android:paddingStart="@dimen/card_padding"
+                    android:paddingEnd="@dimen/card_padding"
+                    android:layout_marginStart="@dimen/inline_gap"
+                    android:background="@drawable/bg_button_secondary"
+                    android:text="@string/action_clear_pairing"
+                    android:textColor="@color/accent_text"
+                    android:textSize="@dimen/font_button"
+                    android:textStyle="bold"
+                    android:focusable="true" />
             </LinearLayout>
 
             <LinearLayout
@@ -180,7 +226,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_4"
+                    android:layout_marginTop="@dimen/space_3"
                     android:text="@string/empty_devices_title"
                     android:textSize="@dimen/font_section"
                     android:textStyle="bold"
@@ -189,7 +235,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/space_2"
+                    android:layout_marginTop="@dimen/space_1"
                     android:gravity="center"
                     android:text="@string/empty_devices_hint"
                     android:textSize="@dimen/font_caption"
@@ -201,7 +247,10 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/section_gap"
-                android:overScrollMode="never" />
+                android:overScrollMode="never"
+                android:nestedScrollingEnabled="false"
+                android:clipToPadding="false"
+                android:clipChildren="false" />
         </LinearLayout>
     </ScrollView>
 </LinearLayout>

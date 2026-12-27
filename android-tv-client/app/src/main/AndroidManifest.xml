@@ -42,7 +42,7 @@
         android:theme="@style/Theme.LanScreen"
         tools:targetApi="34">
 
-        <!-- TV 启动器 + 手机桌面入口（跟随系统深浅色；TV 由入口 Activity 强制深色） -->
+        <!-- TV 启动器 + 手机桌面入口（Daylight v3：TV 强制浅色，手机/平板跟随系统深浅色） -->
         <activity
             android:name=".ui.MainActivity"
             android:exported="true">
@@ -53,7 +53,7 @@
             </intent-filter>
         </activity>
 
-        <!-- 配对界面：跟随系统方向（§5.6 禁 configChanges） -->
+        <!-- 配对界面：跟随系统方向（§5.6 禁自处理声明） -->
         <activity
             android:name=".pairing.PairingActivity"
             android:exported="false"

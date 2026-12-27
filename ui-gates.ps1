@@ -1,5 +1,6 @@
 ﻿$ErrorActionPreference = 'Stop'
-$root = 'D:\本机项目\lan-screen-casting'
+# Daylight v3：根目录取脚本所在仓库根（不再硬编码旧机器路径）
+$root = $PSScriptRoot
 $res  = Join-Path $root 'android-tv-client\app\src\main\res'
 $win  = Join-Path $root 'windows-client\src'
 $man  = Join-Path $root 'android-tv-client\app\src\main\AndroidManifest.xml'
@@ -55,13 +56,13 @@ $g5 = @(Get-ChildItem $res -Recurse -Include *.xml | Select-String -Pattern 'Hor
         ForEach-Object { "{0}:{1}" -f (Split-Path $_.Path -Leaf), $_.LineNumber })
 Show 'G5' 'HorizontalScrollView usage' $g5 0
 
-# G6 light/dark semantic key set equality
+# G6 light/dark semantic key set equality (v3: 23 keys both)
 $nightColors = Join-Path $res 'values-night\colors.xml'
 if ((Test-Path $lightColors) -and (Test-Path $nightColors)) {
     $l = @([regex]::Matches((Get-Content $lightColors -Raw), '<color name="([^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
     $d = @([regex]::Matches((Get-Content $nightColors -Raw), '<color name="([^"]+)"') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
     $diff = @($l | Where-Object { $d -notcontains $_ }) + @($d | Where-Object { $l -notcontains $_ })
-    Show 'G6' ("light/dark key diff (L={0} D={1}, expect 19 both)" -f $l.Count,$d.Count) $diff 0
+    Show 'G6' ("light/dark key diff (L={0} D={1}, expect equal sets)" -f $l.Count,$d.Count) $diff 0
 } else {
     Write-Output '[G6] light/dark key set equality -> values-night\colors.xml MISSING => FAIL'
 }
@@ -70,20 +71,26 @@ if ((Test-Path $lightColors) -and (Test-Path $nightColors)) {
 $g7 = @(Select-String -Path $man -Pattern 'configChanges' | ForEach-Object { "Manifest:{0}" -f $_.LineNumber })
 Show 'G7' 'configChanges declarations' $g7 1
 
-# G8 icon resources must match the allowlist
+# G8 icon resources must match the allowlist (Daylight v3 set)
 $allow = @('ic_device_tv','ic_device_phone','ic_device_tablet','ic_device_pc','ic_nav_devices','ic_nav_playback','ic_nav_settings',
-           'ic_quality','ic_layout','ic_diagnostics','ic_scan','ic_refresh','ic_back','ic_check','ic_close','ic_warn','ic_error',
-           'ic_info','ic_delete','ic_copy','ic_power','ic_volume','ic_keyboard','ic_mouse','ic_more','ic_chevron_right',
-           'ic_window_min','ic_window_max','ic_window_close','ic_empty_devices','ic_empty_search','ic_launcher','ic_launcher_bg','ic_launcher_fg','app_banner','bg_button','bg_card','bg_code_box','bg_glass')
+           'ic_quality','ic_layout','ic_diagnostics','ic_scan','ic_scan_ring','ic_refresh','ic_back','ic_check','ic_close','ic_warn','ic_error',
+           'ic_info','ic_delete','ic_copy','ic_power','ic_volume','ic_keyboard','ic_mouse','ic_more','ic_chevron_right','ic_cast_receiver',
+           'ic_window_min','ic_window_max','ic_window_close','ic_empty_devices','ic_empty_search','ic_launcher','ic_launcher_bg','ic_launcher_fg','app_banner',
+           'bg_button','bg_button_secondary','bg_button_danger','bg_card','bg_card_focused','bg_row_focused','bg_code_box','bg_glass','bg_glass_solid',
+           'bg_block','bg_dialog','bg_osd','bg_avatar','bg_nav_bar','bg_nav_item','bg_rail_selected','bg_tab_selected',
+           'bg_segment_active','bg_segment_idle','switch_track','switch_thumb','status_dot',
+           'setting_row_separator','rail_right_separator','tab_top_separator')
 $g8 = @(); Get-ChildItem (Join-Path $res 'drawable') -Filter *.xml -ErrorAction SilentlyContinue |
     ForEach-Object { if ($allow -notcontains $_.BaseName) { $g8 += $_.Name } }
 Show 'G8' 'drawable not in icon allowlist' $g8 0
 
-# G9 animation duration literal > 250ms (animation APIs only)
+# G9 animation duration literal > 250ms (animation APIs only; Motion.kt exempt:
+# it carries infinite-loop process indicators (scan spinner), not transitions —
+# same exemption pattern as G11 for Theme.cpp)
 $animPat = 'setDuration\(\s*(\d+)|android:duration="(\d+)"|Duration\s*=\s*(\d+)|duration\s*:\s*(\d+)'
 $g9 = @()
 Get-ChildItem $root -Recurse -Include *.kt,*.xml,*.cpp -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -notmatch '\\(build|vcpkg_installed|_dl|_run|_probe)\\' } | ForEach-Object {
+    Where-Object { $_.FullName -notmatch '\\(build|vcpkg_installed|_dl|_run|_probe)\\' -and $_.Name -ne 'Motion.kt' } | ForEach-Object {
         $raw = Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue
         if ($null -eq $raw) { return }
         foreach ($m in [regex]::Matches($raw, $animPat)) {
@@ -136,11 +143,16 @@ foreach ($d in @('values-w600dp','values-w840dp')) {
 }
 Show 'G13b' 'tv_* keys inside size buckets' $badTvKeys 0
 
-# G14 TV forces dark mode
+# G14 TV forces LIGHT mode (Daylight v3: TV no longer forced dark; exactly 1 MODE_NIGHT_NO,
+# and no MODE_NIGHT_YES anywhere — phone/tablet still follow system via DayNight theme)
 $g14 = @(Get-ChildItem $root -Recurse -Include *.kt -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -notmatch '\\(build|vcpkg_installed|_dl|_run|_probe)\\' } |
+        Select-String -Pattern 'MODE_NIGHT_NO\b' | ForEach-Object { "{0}:{1}" -f $_.Name, $_.LineNumber })
+Show 'G14' 'MODE_NIGHT_NO declarations (expect exactly 1)' $g14 1
+$g14b = @(Get-ChildItem $root -Recurse -Include *.kt -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '\\(build|vcpkg_installed|_dl|_run|_probe)\\' } |
         Select-String -Pattern 'MODE_NIGHT_YES' | ForEach-Object { "{0}:{1}" -f $_.Name, $_.LineNumber })
-Show 'G14' 'MODE_NIGHT_YES declarations (expect >=1)' $g14 1
+Show 'G14b' 'MODE_NIGHT_YES declarations (expect 0, v3 removed TV forced dark)' $g14b 0
 
 # G15 press-scale ban
 $g15 = @(Get-ChildItem $root -Recurse -Include *.kt,*.cpp,*.xml -ErrorAction SilentlyContinue |

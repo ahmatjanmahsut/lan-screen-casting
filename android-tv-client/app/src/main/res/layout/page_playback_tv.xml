@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- P-A3 播放 TV（§7.1）：全部 tv_ 键（X5）。OK 切换 C14/C15；返回结束会话；C14 距顶 32dp 高 64dp、C15 距底 48dp（§6.14/§6.15）。 -->
+<!-- 播放 TV（Daylight v3）：全屏 Surface；浮层统一深色 OSD 胶囊（osd_* 令牌不随主题）。
+     连接/等待 overlay 为浅色卡片 + 旋转指示；全部 @dimen 走 tv_ 键（X5）。 -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@android:color/transparent"
+    android:background="@android:color/black"
     android:keepScreenOn="true">
 
     <SurfaceView
@@ -11,7 +12,7 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <!-- 顶部 lsc.rx 诊断状态条（issue #1 T1）：rx=UDP 包/秒 fps=解码帧/秒；黑屏时先看这里 -->
+    <!-- 顶部 lsc.rx 诊断状态条：rx=UDP 包/秒 fps=解码帧/秒 -->
     <TextView
         android:id="@+id/rx_status"
         android:layout_width="wrap_content"
@@ -25,10 +26,11 @@
         android:paddingBottom="@dimen/tv_pill_padding_v"
         android:text="@string/playback_rx_status_idle"
         android:textSize="@dimen/tv_font_caption"
-        android:textColor="@color/text_secondary"
+        android:textColor="@color/osd_text"
         android:focusable="false"
         android:importantForAccessibility="no" />
 
+    <!-- 连接/等待/断开提示卡片 -->
     <LinearLayout
         android:id="@+id/overlay"
         android:layout_width="wrap_content"
@@ -36,13 +38,24 @@
         android:layout_gravity="center"
         android:orientation="vertical"
         android:gravity="center"
-        android:background="@drawable/bg_block"
+        android:background="@drawable/bg_dialog"
+        android:elevation="@dimen/tv_header_after"
         android:padding="@dimen/tv_section_gap">
+
+        <ImageView
+            android:id="@+id/overlay_spinner"
+            android:layout_width="@dimen/tv_loader_size"
+            android:layout_height="@dimen/tv_loader_size"
+            android:padding="@dimen/tv_pill_padding_v"
+            android:src="@drawable/ic_scan_ring"
+            android:tint="@color/accent"
+            android:importantForAccessibility="no" />
 
         <TextView
             android:id="@+id/overlay_text"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/tv_inline_gap"
             android:gravity="center"
             android:text="@string/playback_connecting_short"
             android:textSize="@dimen/tv_font_body"
@@ -53,19 +66,19 @@
             android:layout_width="wrap_content"
             android:layout_height="@dimen/tv_button_h"
             android:minWidth="@dimen/tv_touch_target"
-            android:paddingStart="@dimen/tv_inline_gap"
-            android:paddingEnd="@dimen/tv_inline_gap"
+            android:paddingStart="@dimen/tv_card_gap"
+            android:paddingEnd="@dimen/tv_card_gap"
             android:layout_marginTop="@dimen/tv_inline_gap"
             android:background="@drawable/bg_button"
             android:text="@string/playback_retry_now"
-            android:textColor="@color/text_primary"
+            android:textColor="@color/on_accent"
             android:textSize="@dimen/tv_font_button"
             android:textStyle="bold"
             android:focusable="true"
             android:visibility="gone" />
     </LinearLayout>
 
-    <!-- C14 统计条 TV：距顶 32dp（tv_stats_top）、高 64dp（tv_stats_h）、bg_glass_solid（TV 禁实时模糊 §1.1） -->
+    <!-- 统计条：距顶 tv_stats_top、高 tv_stats_h、深色 OSD -->
     <LinearLayout
         android:id="@+id/stats_bar"
         android:layout_width="wrap_content"
@@ -86,7 +99,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:textSize="@dimen/tv_font_stat"
-            android:textColor="@color/text_secondary" />
+            android:textColor="@color/osd_text" />
 
         <TextView
             android:id="@+id/stat_fps"
@@ -94,7 +107,7 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="@dimen/tv_inline_gap"
             android:textSize="@dimen/tv_font_stat"
-            android:textColor="@color/text_secondary" />
+            android:textColor="@color/osd_text" />
 
         <TextView
             android:id="@+id/stat_bitrate"
@@ -102,10 +115,10 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="@dimen/tv_inline_gap"
             android:textSize="@dimen/tv_font_stat"
-            android:textColor="@color/text_secondary" />
+            android:textColor="@color/osd_text" />
     </LinearLayout>
 
-    <!-- C15 OSD TV：距底 48dp（tv_osd_margin_bottom） -->
+    <!-- OSD 按键提示：距底 tv_osd_margin_bottom -->
     <TextView
         android:id="@+id/osd_prompt"
         android:layout_width="wrap_content"
@@ -119,7 +132,7 @@
         android:paddingBottom="@dimen/tv_pill_padding_v"
         android:text="@string/osd_hint_playback"
         android:textSize="@dimen/tv_font_caption"
-        android:textColor="@color/text_secondary"
+        android:textColor="@color/osd_text"
         android:visibility="gone"
         android:focusable="false"
         android:importantForAccessibility="no" />

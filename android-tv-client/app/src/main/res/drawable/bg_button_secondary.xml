@@ -1,12 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- C08 secondary 次按钮背景：圆角 14dp + 1dp outline 描边（§6.8） -->
+<!-- 次按钮（Daylight v3）：tonal pill —— accent_soft 底 + accent_text 文字；
+     焦点 = 3dp focus_ring 描边；按下 = bg_elevated_2。 -->
 <ripple xmlns:android="http://schemas.android.com/apk/res/android"
-    android:color="@color/outline">
+    android:color="@color/accent">
     <item>
-        <shape android:shape="rectangle">
-            <corners android:radius="@dimen/radius_button" />
-            <solid android:color="@color/bg_elevated_2" />
-            <stroke android:width="@dimen/stroke_1" android:color="@color/outline" />
-        </shape>
+        <selector>
+            <item android:state_focused="true">
+                <shape android:shape="rectangle">
+                    <corners android:radius="@dimen/radius_button" />
+                    <solid android:color="@color/accent_soft" />
+                    <stroke android:width="@dimen/focus_ring_width" android:color="@color/focus_ring" />
+                </shape>
+            </item>
+            <item android:state_pressed="true">
+                <shape android:shape="rectangle">
+                    <corners android:radius="@dimen/radius_button" />
+                    <solid android:color="@color/bg_elevated_2" />
+                </shape>
+            </item>
+            <item>
+                <shape android:shape="rectangle">
+                    <corners android:radius="@dimen/radius_button" />
+                    <solid android:color="@color/accent_soft" />
+                </shape>
+            </item>
+        </selector>
     </item>
 </ripple>

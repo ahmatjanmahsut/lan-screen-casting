@@ -1,8 +1,6 @@
 package com.lanscreen.tv.ui
 
 import android.app.Dialog
-import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -10,15 +8,14 @@ import android.view.ViewGroup
 import android.view.Window
 import android.widget.Button
 import android.widget.TextView
-import androidx.core.content.ContextCompat
 import androidx.fragment.app.DialogFragment
 import com.lanscreen.tv.R
 
 /**
- * C17 危险确认对话框（§6.17，双端同构）：
- * 标题 font_section → 说明 2 行（不可逆后果）→ 按钮行（左 text「取消」/ 右 danger）。
+ * 危险确认对话框（Daylight v3，双端同构）：
+ * 标题 → 说明（不可逆后果）→ 按钮行（左 tonal「取消」/ 右 error 危险按钮）。
  * 模态 + scrim；默认焦点「取消」；返回键 = 取消；确认后由调用方执行并 Toast。
- * 宽 min(内容宽, 420dp)（TV 560dp tv_dialog_width）；圆角 20dp；内边距 24dp。
+ * 窗口规格统一走 Dialogs.applyWindow（含 API 28/29 宽度兼容与进出场动画）。
  */
 class DangerConfirmDialog : DialogFragment() {
 
@@ -39,16 +36,13 @@ class DangerConfirmDialog : DialogFragment() {
         inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?
     ): View {
         val tv = arguments?.getString(ARG_TAG) ?: ""
-        // C17 只有两套布局：基础 dialog_danger.xml 与 TV 宽版 dialog_danger_tv.xml（规范 §6.17）。
-        // 不能走 FormResolver.layoutId() 的 compact/rail/tv 三变体约定——手机端会去找
-        // dialog_danger_compact 并抛「布局变体缺失」崩溃。
+        // 只有两套布局：基础 dialog_danger.xml 与 TV 宽版 dialog_danger_tv.xml。
+        // 不走 FormResolver.layoutId() 的 compact/rail/tv 三变体约定（手机端会缺布局崩溃）。
         val ctx = requireContext()
-        val layoutId = if (FormResolver.resolve(ctx) == Form.TV) {
-            R.layout.dialog_danger_tv
-        } else {
-            R.layout.dialog_danger
-        }
-        val v = inflater.inflate(layoutId, container, false)
+        val isTv = FormResolver.resolve(ctx) == Form.TV
+        val v = inflater.inflate(
+            if (isTv) R.layout.dialog_danger_tv else R.layout.dialog_danger, container, false
+        )
         v.findViewById<TextView>(R.id.danger_title).text =
             arguments?.getString(ARG_TITLE).orEmpty()
         v.findViewById<TextView>(R.id.danger_body).text =
@@ -67,18 +61,8 @@ class DangerConfirmDialog : DialogFragment() {
 
     override fun onStart() {
         super.onStart()
-        // 宽度：min(内容宽, dialog_width)；TV 桶取 tv_dialog_width（§6.17）
-        val maxW = resources.getDimensionPixelSize(R.dimen.dialog_width)
-        val dm = requireActivity().windowManager.currentWindowMetrics.bounds
-        val w = minOf(maxW, dm.width())
-        dialog?.window?.apply {
-            setLayout(w, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            // scrim 令牌（§1.1）：取 alpha 通道换算遮罩透明度
-            val scrimColor = ContextCompat.getColor(requireContext(), R.color.scrim)
-            setDimAmount((scrimColor ushr 24) / 255f)
-        }
-        // 默认焦点 = 取消（§6.17）
+        Dialogs.applyWindow(requireDialog(), FormResolver.resolve(requireContext()) == Form.TV)
+        // 默认焦点 = 取消
         btnCancel.requestFocus()
         btnCancel.isFocusableInTouchMode = true
         btnCancel.post { btnCancel.requestFocus() }

@@ -47,7 +47,7 @@ import java.util.concurrent.Executors
  * 画面不可聚焦；OK 切换 C14/C15；返回结束会话（§7.1 TV 焦点）。
  * 保留 configChanges（§5.6/G7 恰好 1 处）；C14 显隐 5s 自动隐藏、任意按键切换（§6.14）。
  */
-class PlaybackActivity : AppCompatActivity() {
+class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Listener {
 
     companion object {
         private const val TAG = "PlaybackActivity"
@@ -80,6 +80,8 @@ class PlaybackActivity : AppCompatActivity() {
     private lateinit var overlay: View
     private lateinit var overlayText: TextView
     private lateinit var btnRetry: Button
+    /** v3：连接/等待时的旋转指示（busy 态才显示） */
+    private var overlaySpinner: View? = null
     private lateinit var statsBar: View
     private lateinit var statLatency: TextView
     private lateinit var statFps: TextView
@@ -180,9 +182,19 @@ class PlaybackActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // TV 强制深色由 LanApp（Application）统一处理（G14 收敛 1 处）
+        // Daylight v3：TV 强制浅色由 LanApp（Application）统一处理（G14 收敛 1 处）
         setContentView(FormResolver.layoutId(this, "page_playback"))
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        // v3 操作逻辑：返回键语义分两种 ——
+        // 从设备列表进入（非任务根）：断开会话返回列表；
+        // PC 投送直接拉起（任务根）：返回 = 退出应用，先弹退出确认。
+        // 手势返回（手机）走 dispatcher，遥控器 KEYCODE_BACK 走 onKeyDown，同一实现。
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                handleBackNavigation()
+            }
+        })
 
         // 副屏接收常驻监听（PC 主动投送）：播放页期间保持监听（幂等；FGS 失败自动兜底）
         com.lanscreen.tv.receiver.CastReceiverLauncher.ensureStarted(applicationContext)
@@ -198,6 +210,8 @@ class PlaybackActivity : AppCompatActivity() {
         overlay = findViewById(R.id.overlay)
         overlayText = findViewById(R.id.overlay_text)
         btnRetry = findViewById(R.id.btn_retry)
+        overlaySpinner = findViewById(R.id.overlay_spinner)
+        overlaySpinner?.let { com.lanscreen.tv.ui.Motion.spin(it) }
         statsBar = findViewById(R.id.stats_bar)
         statLatency = findViewById(R.id.stat_latency)
         statFps = findViewById(R.id.stat_fps)
@@ -523,7 +537,7 @@ class PlaybackActivity : AppCompatActivity() {
                 com.lanscreen.tv.diagnostics.AppLog.event("ui", "会话状态=${state}")
                 when (state) {
                     SessionState.CONNECTING -> showOverlay(
-                        getString(R.string.playback_connecting, intent.getStringExtra(EXTRA_DEVICE_NAME) ?: ""), false)
+                        getString(R.string.playback_connecting, intent.getStringExtra(EXTRA_DEVICE_NAME) ?: ""), false, busy = true)
                     SessionState.TRUST_PROMPT -> {
                         // C13 FP-FULL（§6.13）
                         showOverlay(
@@ -542,7 +556,7 @@ class PlaybackActivity : AppCompatActivity() {
                             false)
                         maybePromptPin(s)
                     }
-                    SessionState.AUTH -> showOverlay(getString(R.string.playback_wait_first_frame), false)
+                    SessionState.AUTH -> showOverlay(getString(R.string.playback_wait_first_frame), false, busy = true)
                     SessionState.STREAMING -> {
                         // 出帧后由 onFirstFrame 隐藏
                         jitter.onDegraded(false)
@@ -550,14 +564,14 @@ class PlaybackActivity : AppCompatActivity() {
                         // 配对/认证已完成但首帧还没出：必须把 overlay 从"请比对 6 位码"
                         // 换成"等待画面"，否则用户会误以为配对卡住（真机复现）。
                         if (!firstFrameShown) {
-                            showOverlay(getString(R.string.playback_wait_first_frame), false)
+                            showOverlay(getString(R.string.playback_wait_first_frame), false, busy = true)
                         }
                     }
                     SessionState.DEGRADED -> {
                         jitter.onDegraded(true)
                     }
                     SessionState.RECONNECTING -> showOverlay(
-                        getString(R.string.playback_reconnecting, (s.reconnectIn.value / 1000).toInt()), true)
+                        getString(R.string.playback_reconnecting, (s.reconnectIn.value / 1000).toInt()), true, busy = true)
                     SessionState.CLOSED -> showOverlay(getString(R.string.playback_disconnected), false)
                     else -> {}
                 }
@@ -711,16 +725,37 @@ class PlaybackActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun showOverlay(text: String, showRetry: Boolean) {
+    private fun showOverlay(text: String, showRetry: Boolean, busy: Boolean = false) {
         com.lanscreen.tv.diagnostics.AppLog.event("ui",
             "overlay: \"$text\" retry=$showRetry（用户当前看到的画面提示）")
         overlayText.text = text
+        overlaySpinner?.visibility = if (busy) View.VISIBLE else View.GONE
         if (!awaitingTrust) {
             btnRetry.text = getString(R.string.playback_retry_now)
             btnRetry.visibility = if (showRetry) View.VISIBLE else View.GONE
         }
         overlay.visibility = View.VISIBLE
         if (!showRetry) setStatsVisible(false)
+    }
+
+    /** v3：返回导航统一实现（遥控器 / 手势共用） */
+    private fun handleBackNavigation() {
+        if (isTaskRoot) {
+            if (supportFragmentManager.findFragmentByTag("exit_confirm") != null) return
+            com.lanscreen.tv.ui.ExitDialog.newInstance(
+                getString(R.string.exit_cast_title),
+                getString(R.string.exit_cast_body),
+            ).show(supportFragmentManager, "exit_confirm")
+        } else {
+            session?.disconnect()
+            finish()
+        }
+    }
+
+    /** v3：退出确认回调（任务根播放页）：断开当前投送并退出 */
+    override fun onExitConfirmed() {
+        session?.disconnect()
+        finish()
     }
 
     // ================= 统计 =================
@@ -882,6 +917,7 @@ class PlaybackActivity : AppCompatActivity() {
         rxLastSampleMs = 0L
         lastRxLogMs = 0L
         overlay.visibility = View.VISIBLE
+        overlaySpinner?.visibility = View.GONE
         btnRetry.visibility = View.GONE
         // 复核修复：隐藏统计条并取消其淡出动画、清空文案 —— 否则旧会话的统计数字会
         // 残留在新会话的连接/配对界面上且不再刷新
@@ -985,8 +1021,7 @@ class PlaybackActivity : AppCompatActivity() {
         if (osdPrompt.visibility == View.VISIBLE) hideOsd()
         when (keyCode) {
             KeyEvent.KEYCODE_BACK -> {
-                session?.disconnect()
-                finish()
+                handleBackNavigation()
                 return true
             }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {

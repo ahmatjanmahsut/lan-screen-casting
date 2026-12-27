@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- P-A2 配对 rail（Medium/Expanded 共用，§7.1） -->
+<!-- 配对 Rail（Medium/Expanded，Daylight v3）：与 Compact 同构，尺寸由宽度桶覆盖。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
@@ -9,7 +8,8 @@
 
     <ScrollView
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
         android:fillViewport="true"
         android:scrollbars="none">
 
@@ -21,7 +21,7 @@
             android:paddingStart="@dimen/page_margin_h"
             android:paddingEnd="@dimen/page_margin_h"
             android:paddingTop="@dimen/page_margin_v"
-            android:paddingBottom="@dimen/page_margin_v">
+            android:paddingBottom="@dimen/content_top">
 
             <TextView
                 android:id="@+id/page_title"
@@ -32,14 +32,20 @@
                 android:textStyle="bold"
                 android:textColor="@color/text_primary" />
 
+            <com.lanscreen.tv.ui.PillView
+                android:id="@+id/pairing_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/content_top" />
+
             <TextView
                 android:id="@+id/status_text"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_2"
+                android:layout_marginTop="@dimen/space_3"
                 android:gravity="center"
                 android:text="@string/pairing_waiting_pc"
-                android:textSize="@dimen/font_caption"
+                android:textSize="@dimen/font_body"
                 android:textColor="@color/text_secondary" />
 
             <TextView
@@ -57,24 +63,21 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/space_3"
                 android:background="@drawable/bg_code_box"
-                android:padding="@dimen/pairing_code_padding"
+                android:paddingStart="@dimen/pairing_code_padding"
+                android:paddingEnd="@dimen/pairing_code_padding"
+                android:paddingTop="@dimen/space_4"
+                android:paddingBottom="@dimen/space_4"
                 android:gravity="center"
                 android:fontFamily="monospace"
                 android:letterSpacing="0.2"
                 android:textSize="@dimen/font_code"
                 android:textStyle="bold"
-                android:textColor="@color/text_primary"
+                android:textColor="@color/accent_text"
                 android:maxLines="1"
                 android:importantForAccessibility="no"
                 android:focusable="false"
                 android:longClickable="false"
                 android:textIsSelectable="false" />
-
-            <com.lanscreen.tv.ui.PillView
-                android:id="@+id/pairing_pill"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/content_top" />
 
             <TextView
                 android:id="@+id/fingerprint_label"
@@ -89,41 +92,44 @@
                 android:id="@+id/fingerprint_value"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_2"
+                android:layout_marginTop="@dimen/space_1"
                 android:gravity="center" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/section_gap"
-                android:orientation="horizontal">
-
-                <Button
-                    android:id="@+id/btn_cancel"
-                    android:layout_width="0dp"
-                    android:layout_weight="1"
-                    android:layout_height="@dimen/button_h"
-                    android:background="@drawable/bg_button_secondary"
-                    app:backgroundTint="@null"
-                    android:text="@string/action_cancel"
-                    android:textColor="@color/accent_text"
-                    android:textSize="@dimen/font_button"
-                    android:textStyle="bold"
-                    android:focusable="true" />
-
-                <Button
-                    android:id="@+id/btn_confirm"
-                    android:layout_width="0dp"
-                    android:layout_weight="1.4"
-                    android:layout_height="@dimen/button_h"
-                    android:layout_marginStart="@dimen/inline_gap"
-                    android:background="@drawable/bg_button"
-                    android:text="@string/pairing_trust_confirm"
-                    android:textColor="@color/text_primary"
-                    android:textSize="@dimen/font_button"
-                    android:textStyle="bold"
-                    android:focusable="true" />
-            </LinearLayout>
         </LinearLayout>
     </ScrollView>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingStart="@dimen/page_margin_h"
+        android:paddingEnd="@dimen/page_margin_h"
+        android:paddingTop="@dimen/space_3"
+        android:paddingBottom="@dimen/page_margin_v"
+        android:background="@color/bg_base">
+
+        <Button
+            android:id="@+id/btn_cancel"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="@dimen/button_h"
+            android:background="@drawable/bg_button_secondary"
+            android:text="@string/action_cancel"
+            android:textColor="@color/accent_text"
+            android:textSize="@dimen/font_button"
+            android:textStyle="bold"
+            android:focusable="true" />
+
+        <Button
+            android:id="@+id/btn_confirm"
+            android:layout_width="0dp"
+            android:layout_weight="1.4"
+            android:layout_height="@dimen/button_h"
+            android:layout_marginStart="@dimen/space_3"
+            android:background="@drawable/bg_button"
+            android:text="@string/pairing_trust_confirm"
+            android:textColor="@color/on_accent"
+            android:textSize="@dimen/font_button"
+            android:textStyle="bold"
+            android:focusable="true" />
+    </LinearLayout>
 </LinearLayout>

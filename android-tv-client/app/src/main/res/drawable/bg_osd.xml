@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- C15 OSD 提示胶囊背景：bg_glass_solid、圆角 999dp（§6.15） -->
+<!-- 播放页 OSD/统计胶囊（Daylight v3）：osd_bg 深色半透明 pill。
+     视频画面上的浮层不随浅/深主题变化（osd_* 令牌两套 palette 同值），保证任何画面下可读。 -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <solid android:color="@color/bg_glass_solid" />
+    <solid android:color="@color/osd_bg" />
     <corners android:radius="@dimen/radius_pill" />
 </shape>

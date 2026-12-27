@@ -44,7 +44,7 @@ class SettingsActivity : AppCompatActivity(),
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // TV 强制深色由 LanApp（Application）统一处理（G14 收敛 1 处）
+        // Daylight v3：TV 强制浅色由 LanApp（Application）统一处理（G14 收敛 1 处）
         setContentView(FormResolver.layoutId(this, "page_settings"))
         settings = SettingsStore(this)
         pinStore = ServerPinStore(KeystoreAeadStore.getInstance(applicationContext))
@@ -106,7 +106,8 @@ class SettingsActivity : AppCompatActivity(),
             }
         }
         refreshCodec()
-        tvCodecPref?.setOnClickListener {
+        // v3：整行可点击/可聚焦（TV D-pad 焦点落在整行，而不是右侧小字）
+        findViewById<View?>(R.id.row_codec_pref)?.setOnClickListener {
             val next = when (settings.codecPref()) {
                 Codec.AUTO -> Codec.H265
                 Codec.H265 -> Codec.H264
@@ -139,6 +140,19 @@ class SettingsActivity : AppCompatActivity(),
         findViewById<View>(R.id.row_check_update)?.setOnClickListener {
             checkForUpdate(manual = true)
         }
+
+        // v3 TV 焦点：全部可交互行/开关挂焦点动效（背景焦点态由布局 selector 承担）；
+        // 初始焦点给第一个开关 —— 没有它 D-pad 首次按键不生效，用户看不出焦点在哪。
+        listOf<View?>(
+            findViewById(R.id.row_quality_entry),
+            findViewById(R.id.row_codec_pref),
+            findViewById(R.id.row_check_update),
+            findViewById(R.id.row_forget),
+            findViewById(R.id.row_clear_pairing),
+            swAuto,
+            swStats,
+        ).forEach { v -> v?.let { com.lanscreen.tv.ui.TvFocus.apply(it) } }
+        swAuto.requestFocus()
     }
 
     /**

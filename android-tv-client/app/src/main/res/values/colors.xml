@@ -1,26 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- LanScreen 语义色令牌（浅色）—— 唯一色值出处：docs/ui-design-spec.md §2.1，共 19 键。
+<!-- LanScreen 语义色令牌（浅色 · Daylight v3）—— 唯一色值出处：docs/ui-design-spec.md §2。
      键集合必须与 values-night/colors.xml 完全一致（门禁 G6）。
-     派生透明度（胶囊 @15%/@12%、danger @15%/30%）一律由 drawable 层 layer-list 的
-     android:alpha 承载（API23+），禁止 #AARRGGBB 字面色。 -->
+     v3 重设计：TV 不再强制深色，全端默认浅色；深色仅手机/平板跟随系统。
+     派生透明度一律由 drawable/color 层 android:alpha 承载，禁止 #AARRGGBB 字面色
+     （colors.xml 自身除外）。 -->
 <resources>
-    <color name="bg_base">#F2F2F7</color>
+    <color name="bg_base">#F3F5F9</color>
     <color name="bg_elevated">#FFFFFF</color>
-    <color name="bg_elevated_2">#F2F2F7</color>
-    <color name="bg_glass">#B8FFFFFF</color>
-    <color name="bg_glass_solid">#FBFBFD</color>
-    <color name="text_primary">#000000</color>
-    <color name="text_secondary">#6C6C70</color>
-    <color name="text_tertiary">#8A8A90</color>
-    <color name="separator">#4A3C3C43</color>
-    <color name="outline">#0F000000</color>
-    <color name="accent">#0071E3</color>
-    <color name="accent_pressed">#00508F</color>
-    <color name="accent_text">#0A5FA8</color>
-    <color name="focus_ring">#0071E3</color>
-    <color name="ok">#166B2C</color>
-    <color name="warn">#B3400B</color>
-    <color name="error">#B3261E</color>
-    <color name="scrim">#66000000</color>
-    <color name="shadow">#1A000000</color>
+    <color name="bg_elevated_2">#E9EDF4</color>
+    <color name="bg_glass">#E6FFFFFF</color>
+    <color name="bg_glass_solid">#FBFCFE</color>
+    <color name="text_primary">#121926</color>
+    <color name="text_secondary">#4A5568</color>
+    <color name="text_tertiary">#8B96A8</color>
+    <color name="separator">#244A5568</color>
+    <color name="outline">#14121926</color>
+    <color name="accent">#2563EB</color>
+    <color name="accent_pressed">#1D4ED8</color>
+    <color name="accent_text">#1D4ED8</color>
+    <color name="focus_ring">#2563EB</color>
+    <color name="ok">#15803D</color>
+    <color name="warn">#B45309</color>
+    <color name="error">#B91C1C</color>
+    <color name="scrim">#66121926</color>
+    <color name="shadow">#29121926</color>
+    <!-- v3 新增令牌（浅/深同名同序） -->
+    <color name="accent_soft">#E4ECFD</color>
+    <color name="on_accent">#FFFFFF</color>
+    <color name="osd_bg">#D9101622</color>
+    <color name="osd_text">#F5F7FA</color>
 </resources>

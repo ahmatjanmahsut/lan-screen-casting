@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 退出确认对话框（Daylight v3 新增）：返回键不再直接退出应用。
+     默认焦点「取消」；确认按钮 accent（退出非破坏性操作，接收服务仍在后台）。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:background="@drawable/bg_dialog"
+    android:padding="@dimen/space_6">
+
+    <TextView
+        android:id="@+id/exit_title"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:textSize="@dimen/font_section"
+        android:textStyle="bold"
+        android:textColor="@color/text_primary" />
+
+    <TextView
+        android:id="@+id/exit_body"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/space_3"
+        android:textSize="@dimen/font_body"
+        android:textColor="@color/text_secondary"
+        android:lineSpacingExtra="@dimen/space_1" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/space_6"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/exit_cancel"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="@dimen/button_h"
+            android:background="@drawable/bg_button_secondary"
+            android:text="@string/action_cancel"
+            android:textColor="@color/accent_text"
+            android:textSize="@dimen/font_button"
+            android:textStyle="bold"
+            android:focusable="true" />
+
+        <Button
+            android:id="@+id/exit_confirm"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="@dimen/button_h"
+            android:layout_marginStart="@dimen/space_3"
+            android:background="@drawable/bg_button"
+            android:text="@string/exit_confirm"
+            android:textColor="@color/on_accent"
+            android:textSize="@dimen/font_button"
+            android:textStyle="bold"
+            android:focusable="true" />
+    </LinearLayout>
+</LinearLayout>

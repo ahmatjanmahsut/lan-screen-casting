@@ -1,11 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- C08 primary 主按钮背景：圆角 14dp（§6.8）；填充走状态色列表 btn_primary_bg（按下 accent_pressed） -->
+<!-- 主按钮（Daylight v3）：全圆角 pill，accent 填充；
+     焦点 = accent_pressed + 3dp focus_ring 描边（TV 遥控器清晰可见）；按下涟漪。 -->
 <ripple xmlns:android="http://schemas.android.com/apk/res/android"
     android:color="@color/accent_pressed">
     <item>
-        <shape android:shape="rectangle">
-            <corners android:radius="@dimen/radius_button" />
-            <solid android:color="@color/accent" />
-        </shape>
+        <selector>
+            <item android:state_focused="true">
+                <shape android:shape="rectangle">
+                    <corners android:radius="@dimen/radius_button" />
+                    <solid android:color="@color/accent_pressed" />
+                    <stroke android:width="@dimen/focus_ring_width" android:color="@color/focus_ring" />
+                </shape>
+            </item>
+            <item android:state_pressed="true">
+                <shape android:shape="rectangle">
+                    <corners android:radius="@dimen/radius_button" />
+                    <solid android:color="@color/accent_pressed" />
+                </shape>
+            </item>
+            <item>
+                <shape android:shape="rectangle">
+                    <corners android:radius="@dimen/radius_button" />
+                    <solid android:color="@color/accent" />
+                </shape>
+            </item>
+        </selector>
     </item>
 </ripple>

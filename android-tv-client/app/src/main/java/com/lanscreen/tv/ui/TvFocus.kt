@@ -3,15 +3,17 @@ package com.lanscreen.tv.ui
 import android.view.View
 import android.view.animation.AnimationUtils
 import android.view.animation.Interpolator
-import androidx.core.view.ViewCompat
 import androidx.interpolator.view.animation.FastOutSlowInInterpolator
 import com.lanscreen.tv.R
 
 /**
- * TV 焦点/按压表现（规范 §1.3）：
- * - TV 焦点：外扩 3dp focus_ring 描边（foreground=tv_focus_glow）+ 中心锚点缩放 1.04，150ms。
+ * TV 焦点/按压表现（Daylight v3）：
+ * - 焦点视觉主体由背景 selector 承担（bg_card_focused / bg_button / bg_button_secondary /
+ *   bg_row_focused 的 state_focused 项：accent_soft 底 + 3dp focus_ring 描边）——
+ *   即使动画被系统关闭，焦点态依然清晰可见（v2 的前景光圈方案在部分 TV 上不生效）。
+ * - 本类只叠加动效：中心锚点缩放 tv_scale_active(1.06) + 抬升阴影，150ms。
  * - 按压：只变色不缩放（G15 禁 0.98）。
- * - 缓动统一 cubic-bezier(0.2,0,0,1)。
+ * - 缓动统一 FastOutSlowIn（cubic-bezier(0.2,0,0,1)）。
  */
 object TvFocus {
 
@@ -21,8 +23,8 @@ object TvFocus {
     fun isTv(view: View): Boolean = FormResolver.resolve(view.context) == Form.TV
 
     /**
-     * 给 TV 上可聚焦控件挂焦点表现：focus_ring 前景 + 1.04 缩放。
-     * 非 TV 形态不做任何事。
+     * 给 TV 上可聚焦控件挂焦点动效。非 TV 形态不做任何事。
+     * 背景焦点态由布局 selector 提供，这里不再设置 foreground（避免圆角不匹配/不生效）。
      */
     fun apply(view: View) {
         if (!isTv(view)) return
@@ -33,20 +35,18 @@ object TvFocus {
     }
 
     private fun animateFocus(view: View, focused: Boolean) {
-        val target = if (focused) 1.04f else 1f
+        val scale = if (focused) {
+            view.resources.getDimension(R.dimen.tv_scale_active)
+        } else {
+            view.resources.getDimension(R.dimen.tv_scale_normal)
+        }
         view.animate()
-            .scaleX(target)
-            .scaleY(target)
-            .setDuration(150) // motion_quick（§1.4）
+            .scaleX(scale)
+            .scaleY(scale)
+            .translationZ(if (focused) view.resources.getDimension(R.dimen.space_2) else 0f)
+            .setDuration(150) // motion_quick
             .setInterpolator(MOTION_INTERPOLATOR)
             .start()
-        // 3dp focus_ring 描边以前景层叠加，父容器 clipChildren=false（§4.4）
-        if (focused) {
-            view.foreground = androidx.core.content.ContextCompat.getDrawable(view.context, R.drawable.tv_focus_glow)
-        } else {
-            view.foreground = null
-        }
-        ViewCompat.animate(view).withLayer().startDelay = 0
     }
 
     /** 播放/OSD 等淡入淡出统一 250ms（motion_standard） */

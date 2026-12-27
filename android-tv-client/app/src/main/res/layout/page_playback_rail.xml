@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- P-A3 播放 rail（Medium/Expanded）：同 compact 结构，尺寸走通用桶 -->
+<!-- 播放 Rail（Medium/Expanded，Daylight v3）：与 Compact 同构，尺寸由宽度桶覆盖。 -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@android:color/transparent"
+    android:background="@android:color/black"
     android:keepScreenOn="true">
 
     <SurfaceView
@@ -11,21 +11,20 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <!-- 顶部 lsc.rx 诊断状态条（issue #1 T1）：rx=UDP 包/秒 fps=解码帧/秒；黑屏时先看这里 -->
     <TextView
         android:id="@+id/rx_status"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|start"
-        android:layout_margin="@dimen/space_2"
+        android:layout_margin="@dimen/inline_gap"
         android:background="@drawable/bg_osd"
-        android:paddingStart="@dimen/space_2"
-        android:paddingEnd="@dimen/space_2"
-        android:paddingTop="@dimen/space_1"
-        android:paddingBottom="@dimen/space_1"
+        android:paddingStart="@dimen/pill_padding_h"
+        android:paddingEnd="@dimen/pill_padding_h"
+        android:paddingTop="@dimen/pill_padding_v"
+        android:paddingBottom="@dimen/pill_padding_v"
         android:text="@string/playback_rx_status_idle"
         android:textSize="@dimen/font_caption"
-        android:textColor="@color/text_secondary"
+        android:textColor="@color/osd_text"
         android:focusable="false"
         android:importantForAccessibility="no" />
 
@@ -36,13 +35,24 @@
         android:layout_gravity="center"
         android:orientation="vertical"
         android:gravity="center"
-        android:background="@drawable/bg_block"
-        android:padding="@dimen/space_6">
+        android:background="@drawable/bg_dialog"
+        android:elevation="@dimen/space_2"
+        android:padding="@dimen/section_gap">
+
+        <ImageView
+            android:id="@+id/overlay_spinner"
+            android:layout_width="@dimen/touch_target"
+            android:layout_height="@dimen/touch_target"
+            android:padding="@dimen/space_3"
+            android:src="@drawable/ic_scan_ring"
+            android:tint="@color/accent"
+            android:importantForAccessibility="no" />
 
         <TextView
             android:id="@+id/overlay_text"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/space_3"
             android:gravity="center"
             android:text="@string/playback_connecting_short"
             android:textSize="@dimen/font_body"
@@ -53,12 +63,12 @@
             android:layout_width="wrap_content"
             android:layout_height="@dimen/button_h"
             android:minWidth="@dimen/touch_target"
-            android:paddingStart="@dimen/space_5"
-            android:paddingEnd="@dimen/space_5"
-            android:layout_marginTop="@dimen/space_4"
+            android:paddingStart="@dimen/card_padding"
+            android:paddingEnd="@dimen/card_padding"
+            android:layout_marginTop="@dimen/space_3"
             android:background="@drawable/bg_button"
             android:text="@string/playback_retry_now"
-            android:textColor="@color/text_primary"
+            android:textColor="@color/on_accent"
             android:textSize="@dimen/font_button"
             android:textStyle="bold"
             android:focusable="true"
@@ -70,12 +80,12 @@
         android:layout_width="wrap_content"
         android:layout_height="@dimen/stats_h"
         android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="@dimen/space_6"
+        android:layout_marginTop="@dimen/content_top"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:background="@drawable/bg_glass"
-        android:paddingStart="@dimen/space_5"
-        android:paddingEnd="@dimen/space_5"
+        android:background="@drawable/bg_osd"
+        android:paddingStart="@dimen/card_padding"
+        android:paddingEnd="@dimen/card_padding"
         android:visibility="gone"
         android:importantForAccessibility="no"
         android:focusable="false">
@@ -85,23 +95,23 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:textSize="@dimen/font_stat"
-            android:textColor="@color/text_secondary" />
+            android:textColor="@color/osd_text" />
 
         <TextView
             android:id="@+id/stat_fps"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginStart="@dimen/inline_gap"
+            android:layout_marginStart="@dimen/space_3"
             android:textSize="@dimen/font_stat"
-            android:textColor="@color/text_secondary" />
+            android:textColor="@color/osd_text" />
 
         <TextView
             android:id="@+id/stat_bitrate"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginStart="@dimen/inline_gap"
+            android:layout_marginStart="@dimen/space_3"
             android:textSize="@dimen/font_stat"
-            android:textColor="@color/text_secondary" />
+            android:textColor="@color/osd_text" />
     </LinearLayout>
 
     <TextView
@@ -111,13 +121,13 @@
         android:layout_gravity="bottom|center_horizontal"
         android:layout_marginBottom="@dimen/osd_margin_bottom"
         android:background="@drawable/bg_osd"
-        android:paddingStart="@dimen/space_4"
-        android:paddingEnd="@dimen/space_4"
-        android:paddingTop="@dimen/space_2"
-        android:paddingBottom="@dimen/space_2"
+        android:paddingStart="@dimen/pill_padding_h"
+        android:paddingEnd="@dimen/pill_padding_h"
+        android:paddingTop="@dimen/pill_padding_v"
+        android:paddingBottom="@dimen/pill_padding_v"
         android:text="@string/osd_hint_playback"
         android:textSize="@dimen/font_caption"
-        android:textColor="@color/text_secondary"
+        android:textColor="@color/osd_text"
         android:visibility="gone"
         android:focusable="false"
         android:importantForAccessibility="no" />

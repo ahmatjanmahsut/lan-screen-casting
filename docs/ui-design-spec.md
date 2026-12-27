@@ -1,4 +1,4 @@
-# LanScreen UI 设计规范 v2.0（Apple 风格 · 深浅双色 · 三形态 + TV）
+# LanScreen UI 设计规范 v3.0（Daylight · 浅色优先 · 三形态 + TV）
 
 > **本文件是 UI 的唯一定义源**。Android 与 Windows 子代理只实现本文件已定义的内容；本文件未定义的数值、格式、流程，一律先提问，不得自行取值。
 > 与仓库现有实现冲突时以本文件为准，代码按下表 §11 迁移。
@@ -6,7 +6,24 @@
 | 版本 | 日期 | 性质 |
 | --- | --- | --- |
 | 1.0 | — | 初版 |
-| **2.0** | 2026-12-08 | 30 条评审问题裁决；补全 Windows 语义色/窗口壳/设置页；统一页面清单、状态枚举、指纹格式；全部禁止事项改为可执行门禁 |
+| 2.0 | 2026-12-08 | 30 条评审问题裁决；补全 Windows 语义色/窗口壳/设置页；统一页面清单、状态枚举、指纹格式；全部禁止事项改为可执行门禁 |
+| **3.0** | 2026-12-27 | **Android 端界面完整重写（用户指令）**：TV 不再强制深色，全端浅色优先；新调色板（23 令牌）；焦点态改由背景 selector 承担 + 1.06 缩放；按钮全圆角；新增退出确认对话框（返回键不再直接退出应用）；列表入场/对话框缩放/扫描旋转动效；设置页分组卡片化。Windows 端未改动，v2 的 Windows 条款继续有效 |
+
+### v3 覆盖表（Android；与 v2 正文冲突时以本表为准）
+
+| v2 条款 | v3 裁决 |
+| --- | --- |
+| §2.6 / G14：TV 强制深色 `MODE_NIGHT_YES` | **TV 强制浅色**：`LanApp` 唯一一处 `MODE_NIGHT_NO`；手机/平板仍跟随系统。G14 改为「恰好 1 处夜间关闭声明 + 0 处夜间强制开启」 |
+| §2.1：19 令牌（Apple 灰 + `#0071E3`） | **23 令牌**（新增 `accent_soft` / `on_accent` / `osd_bg` / `osd_text`），取值见 §2.1 v3 表；浅/深键集合仍必须相等（G6） |
+| §1.3：焦点 = 前景 3dp 光圈 + 1.04 缩放 | 焦点视觉主体 = **背景 selector 的 `state_focused` 项**（`accent_soft` 底 + 3dp `focus_ring` 描边），`TvFocus` 只叠加 **1.06** 缩放 + 抬升阴影（150ms）。前景光圈方案废止（部分 TV 上不生效，用户投诉"看不到光标"） |
+| §1.1：按钮圆角 14dp、弹窗 20dp | 按钮 **999dp（pill）**、内嵌块 14dp、码块 20dp、弹窗 **24dp** |
+| §1.4：仅 150/250ms 两档 | 保留两档硬上限（G9）；新增：列表入场阶梯 220ms+40ms/项、对话框缩放 200ms、页面滑入转场 250ms；**无限循环过程指示（扫描环 900ms）集中在 `Motion.kt`，G9 对该文件豁免**（同 G11 豁免 Theme.cpp 模式） |
+| §6.4：TV 侧栏 176dp、灰底+竖条选中 | TV 侧栏 **200dp** + 品牌区；选中 = **整块 accent 填充 + 反白**（`bg_rail_selected`） |
+| §7.1：返回键语义 | **MainActivity 返回 = 弹 `ExitDialog` 确认后才 `finishAffinity()`**；播放页非任务根返回 = 断开返回列表，任务根（PC 投送拉起）返回 = 弹「结束投送并退出」确认；配对/设置/画质返回 = 正常返回上一页。副屏接收前台服务不受退出影响 |
+| §6.10/§6.11：画质页分段/步进器 | 画质页死控件（无代码接线的 seg_codec/stepper_bitrate 等）**移除**；页面 = 预设卡片列表 + 应用说明。`SegmentedControl`/`Stepper` 类保留备用 |
+| §6.9：设置行平铺 | 设置页 **分组卡片**（连接/显示/音频/隐私/关于），行背景 `bg_row_focused`（焦点 = accent_soft 圆角块）；解码优先级整行可点（`row_codec_pref`） |
+| 设备页头部 | 新增 **副屏接收状态提示**（`receiver_chip`：绿点就绪/黄点启动中），数据源 `CastReceiverService.listenerRunning / fallbackListener` |
+| 播放页 overlay | 浅色卡片 + 旋转指示（`overlay_spinner`，busy 态才显示）；OSD/统计条用 `osd_bg/osd_text`（两套 palette 同值，不随主题） |
 
 ---
 
@@ -86,7 +103,7 @@
 
 | 状态 | 规则 |
 | --- | --- |
-| TV 焦点 | 元素**外扩** 3dp `focus_ring` 描边 + 中心锚点缩放 1.04；`focus` 动画 150ms |
+| TV 焦点 | 背景 selector `state_focused` = `accent_soft` 底 + 3dp `focus_ring` 描边（v3：不再用前景光圈）；`TvFocus` 叠加中心锚点缩放 **1.06** + 抬升阴影；`focus` 动画 150ms |
 | 按压 | **只变色**：填充/底色切到 `bg_elevated_2`（卡片）或 `accent_pressed`（主按钮），150ms 回弹；**禁止缩放**（G15） |
 | 禁用 | 文字 `text_tertiary`，背景 `bg_elevated_2`，不响应焦点与点击 |
 | 悬停（Windows） | 亮色提亮 4%，暗色提亮 6%；不改变尺寸 |
@@ -106,31 +123,35 @@
 
 ## 2 配色
 
-### 2.1 语义令牌（19 个，浅/深**同名**）
+### 2.1 语义令牌（v3：23 个，浅/深**同名**）
 
 | 令牌 | 亮色 | 暗色 | 用途 |
 | --- | --- | --- | --- |
-| `bg_base` | `#F2F2F7` | `#000000` | 页面底色 |
-| `bg_elevated` | `#FFFFFF` | `#1C1C1E` | 卡片、弹窗、Windows 侧栏 |
-| `bg_elevated_2` | `#F2F2F7` | `#2C2C2E` | 卡内嵌块、次按钮填充、按下态 |
-| `bg_glass` | `rgba(255,255,255,0.72)` | `rgba(28,28,30,0.72)` | 毛玻璃层（配 24dp blur） |
-| `bg_glass_solid` | `#FBFBFD` | `#141416` | 毛玻璃退化（= `bg_glass` 叠在 `bg_base` 上的实测合成色） |
-| `text_primary` | `#000000` | `#FFFFFF` | 主文本 |
-| `text_secondary` | `#6C6C70` | `#98989F` | 次要文本（**实色，不用透明度**，保证可核算） |
-| `text_tertiary` | `#8A8A90` | `#8E8E93` | 占位、禁用（对比度豁免，但 ≥3:1） |
-| `separator` | `rgba(60,60,67,0.29)` | `rgba(84,84,88,0.65)` | 分割线 |
-| `outline` | `rgba(0,0,0,0.06)` | `rgba(255,255,255,0.08)` | 1dp 描边 |
-| `accent` | `#0071E3` | `#0E74E0` | 实心填充（主按钮底、进度条、选中底） |
-| `accent_pressed` | `#00508F` | `#0A57AE` | 主按钮按下 |
-| `accent_text` | `#0A5FA8` | `#64B5FF` | 图标、链接、`accent` 色文字、胶囊文字 |
-| `focus_ring` | `#0071E3` | `#64B5FF` | TV 焦点 3dp 描边 |
-| `ok` | `#166B2C` | `#30D158` | 已连接、成功 |
-| `warn` | `#B3400B` | `#FF9F0A` | 待确认、降级 |
-| `error` | `#B3261E` | `#FF6961` | 失败、断开、危险 |
-| `scrim` | `rgba(0,0,0,0.40)` | `rgba(0,0,0,0.60)` | 弹窗遮罩 |
-| `shadow` | `rgba(0,0,0,0.10)` | `rgba(0,0,0,0.60)` | 阴影色（暗色不使用，仅占位保持同名） |
+| `bg_base` | `#F3F5F9` | `#0F1520` | 页面底色 |
+| `bg_elevated` | `#FFFFFF` | `#171F2D` | 卡片、弹窗 |
+| `bg_elevated_2` | `#E9EDF4` | `#222D3F` | 卡内嵌块、按下态 |
+| `bg_glass` | `#E6FFFFFF` | `#E6171F2D` | 半透明层（不做实时模糊） |
+| `bg_glass_solid` | `#FBFCFE` | `#131A26` | 导航栏实色底 |
+| `text_primary` | `#121926` | `#F2F5FA` | 主文本 |
+| `text_secondary` | `#4A5568` | `#A7B2C4` | 次要文本（实色，保证可核算） |
+| `text_tertiary` | `#8B96A8` | `#7C8AA0` | 占位、禁用（对比度豁免，但 ≥3:1） |
+| `separator` | `#244A5568` | `#2EA7B2C4` | 分割线 |
+| `outline` | `#14121926` | `#1FF2F5FA` | 1dp 描边 |
+| `accent` | `#2563EB` | `#5B8DEF` | 实心填充（主按钮底、选中导航底） |
+| `accent_pressed` | `#1D4ED8` | `#7FA6F5` | 主按钮按下/焦点填充 |
+| `accent_text` | `#1D4ED8` | `#9DBDF7` | 图标、链接、次按钮文字、配对码 |
+| `focus_ring` | `#2563EB` | `#7FA6F5` | TV 焦点 3dp 描边 |
+| `ok` | `#15803D` | `#4ADE80` | 已连接、成功、接收就绪 |
+| `warn` | `#B45309` | `#FBBF24` | 待确认、降级、启动中 |
+| `error` | `#B91C1C` | `#F87171` | 失败、断开、危险 |
+| `scrim` | `#66121926` | `#99000000` | 弹窗遮罩 |
+| `shadow` | `#29121926` | `#99000000` | 阴影色 |
+| `accent_soft` | `#E4ECFD` | `#1E3A5F` | tonal 容器（次按钮底、焦点底、码块、头像底、选中 Tab） |
+| `on_accent` | `#FFFFFF` | `#FFFFFF` | accent/error 填充上的文字与图标 |
+| `osd_bg` | `#D9101622` | `#D9101622` | 播放页 OSD/统计胶囊底（不随主题） |
+| `osd_text` | `#F5F7FA` | `#F5F7FA` | 播放页 OSD 文字（不随主题） |
 
-> 亮色 `ok/warn/error/accent_text` 比 Apple 原色更深：原色 `#34C759`/`#FF9500` 在白底只有 2.2:1，无法满足 13sp 文本 4.5:1。色相保留，明度按 §2.2 实测校正。
+> v3 对比度复算（WCAG 2.1 相对亮度，关键对）：`text_secondary`/`bg_base` 亮 6.90；`#FFFFFF`/`accent` 亮 5.12；`accent_text`/`bg_elevated` 亮 6.70；`focus_ring`/`bg_base` 亮 4.69；`ok`/白 5.01、`warn`/白 5.02、`error`/白 6.48 —— 正文 ≥4.5、非文本 ≥3.0 全部满足。v2 §2.2 的 Apple 色实测表随调色板替换作废，复算方法不变。
 
 ### 2.2 对比度实测（WCAG 2.1 相对亮度；半透明按其声明的底色合成）
 
@@ -190,7 +211,7 @@
 
 ### 2.4 Android 实现
 
-- `res/values/colors.xml` 放亮色 19 键；`res/values-night/colors.xml` 放暗色 19 键；**键集合必须完全相等**（门禁 G6，期望各 19 个）。
+- `res/values/colors.xml` 放亮色 23 键；`res/values-night/colors.xml` 放暗色 23 键；**键集合必须完全相等**（门禁 G6，v3 期望各 23 个）。
 - `values/themes.xml`：`Theme.LanScreen` **沿用名字**，`parent` 改为 `Theme.Material3.DayNight.NoActionBar`（`AndroidManifest.xml` 全部 Activity 已引用该名，避免改名扩散），删除 `android:colorBackground=#101014` 等硬编码。
 - 新增依赖（当前 `app/build.gradle.kts` 的 dependencies 中**均缺失**，门禁 G16）：`com.google.android.material:material:1.11.0`、`androidx.recyclerview:recyclerview:1.3.2`。
 - **禁止** `DynamicColors.applyToActivitiesIfAvailable`：动态取色会绕开语义令牌（G3 已列入禁用模式）。
@@ -246,7 +267,7 @@ namespace Theme {
 | 场景 | 规则 |
 | --- | --- |
 | Android 手机/平板 | 跟随系统（`Theme.Material3.DayNight`），实时切换，无闪烁、不重建 |
-| Android TV | **强制深色**：入口 Activity 在 `setContentView` 之前调用 `AppCompatDelegate.setDefaultNightMode(MODE_NIGHT_YES)`（门禁 G14 ≥1 处）；不提供亮色；不响应系统浅色 |
+| Android TV | **强制浅色（v3）**：`LanApp.onCreate` 唯一一处 `AppCompatDelegate.setDefaultNightMode(MODE_NIGHT_NO)`（门禁 G14 = 恰好 1 处，且全仓 0 处 `MODE_NIGHT_YES`）；不响应系统深色 |
 | Windows 首次启动 | **深色**（投屏长时间观看） |
 | Windows 主题设置 | 设置页三段：深色 / 浅色 / 跟随系统；键 `ui/theme` ∈ {dark, light, system}，QSettings 持久化 |
 | 跟随系统实现 | `QGuiApplication::styleHints()->colorScheme()` + `colorSchemeChanged`；**Qt ≥ 6.5 硬约束**（`CMakeLists.txt:26` 已 `find_package(Qt6 6.5 …)`，安装版本 6.7.2 见 `README.md:37`）；低于 6.5 直接构建失败，禁止降级 API |

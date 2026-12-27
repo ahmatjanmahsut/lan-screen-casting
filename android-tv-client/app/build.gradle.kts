@@ -16,8 +16,8 @@ android {
         applicationId = "com.lanscreen.tv"
         minSdk = 28
         targetSdk = 35
-        versionCode = 27
-        versionName = "1.2.3"
+        versionCode = 28
+        versionName = "1.3.0"
     }
 
     buildTypes {

@@ -1,16 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- P-A4 画质 rail（Medium/Expanded 共用） -->
+<!-- 画质 Rail（Medium/Expanded，Daylight v3）：侧栏 + 预设卡片列表。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:background="@color/bg_base">
+    android:orientation="horizontal"
+    android:background="@color/bg_base"
+    android:clipChildren="false">
+
+    <com.lanscreen.tv.ui.SideRail
+        android:id="@+id/side_rail"
+        android:layout_width="@dimen/rail_width"
+        android:layout_height="match_parent" />
 
     <ScrollView
-        android:layout_width="match_parent"
+        android:layout_width="0dp"
+        android:layout_weight="1"
         android:layout_height="match_parent"
         android:fillViewport="true"
-        android:scrollbars="none">
+        android:scrollbars="none"
+        android:clipToPadding="false"
+        android:paddingBottom="@dimen/page_margin_v">
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -19,7 +28,7 @@
             android:paddingStart="@dimen/page_margin_h"
             android:paddingEnd="@dimen/page_margin_h"
             android:paddingTop="@dimen/page_margin_v"
-            android:paddingBottom="@dimen/page_margin_v">
+            android:clipChildren="false">
 
             <TextView
                 android:id="@+id/page_title"
@@ -30,194 +39,36 @@
                 android:textStyle="bold"
                 android:textColor="@color/text_primary" />
 
-            <com.google.android.material.card.MaterialCardView
-                android:id="@+id/card_preset"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/content_top"
-                app:cardBackgroundColor="@color/bg_elevated"
-                app:cardCornerRadius="@dimen/radius_card"
-                app:cardElevation="0dp"
-                app:strokeWidth="@dimen/stroke_1"
-                app:strokeColor="@color/outline"
-                xmlns:app="http://schemas.android.com/apk/res-auto">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:padding="@dimen/card_padding">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/quality_preset"
-                        android:textSize="@dimen/font_section"
-                        android:textStyle="bold"
-                        android:textColor="@color/text_primary" />
-
-                    <androidx.recyclerview.widget.RecyclerView
-                        android:id="@+id/preset_list"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="@dimen/inline_gap"
-                        android:overScrollMode="never" />
-                </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
-
-            <com.google.android.material.card.MaterialCardView
-                android:id="@+id/card_codec"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/card_gap"
-                app:cardBackgroundColor="@color/bg_elevated"
-                app:cardCornerRadius="@dimen/radius_card"
-                app:cardElevation="0dp"
-                app:strokeWidth="@dimen/stroke_1"
-                app:strokeColor="@color/outline"
-                xmlns:app="http://schemas.android.com/apk/res-auto">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:padding="@dimen/card_padding">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/quality_codec"
-                        android:textSize="@dimen/font_section"
-                        android:textStyle="bold"
-                        android:textColor="@color/text_primary" />
-
-                    <com.lanscreen.tv.ui.SegmentedControl
-                        android:id="@+id/seg_codec"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="@dimen/inline_gap" />
-                </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
-
-            <com.google.android.material.card.MaterialCardView
-                android:id="@+id/card_resolution"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/card_gap"
-                app:cardBackgroundColor="@color/bg_elevated"
-                app:cardCornerRadius="@dimen/radius_card"
-                app:cardElevation="0dp"
-                app:strokeWidth="@dimen/stroke_1"
-                app:strokeColor="@color/outline"
-                xmlns:app="http://schemas.android.com/apk/res-auto">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:padding="@dimen/card_padding">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/quality_resolution"
-                        android:textSize="@dimen/font_section"
-                        android:textStyle="bold"
-                        android:textColor="@color/text_primary" />
-
-                    <com.lanscreen.tv.ui.SegmentedControl
-                        android:id="@+id/seg_resolution"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="@dimen/inline_gap" />
-                </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
-
-            <com.google.android.material.card.MaterialCardView
-                android:id="@+id/card_fps"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/card_gap"
-                app:cardBackgroundColor="@color/bg_elevated"
-                app:cardCornerRadius="@dimen/radius_card"
-                app:cardElevation="0dp"
-                app:strokeWidth="@dimen/stroke_1"
-                app:strokeColor="@color/outline"
-                xmlns:app="http://schemas.android.com/apk/res-auto">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:padding="@dimen/card_padding">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/quality_fps"
-                        android:textSize="@dimen/font_section"
-                        android:textStyle="bold"
-                        android:textColor="@color/text_primary" />
-
-                    <com.lanscreen.tv.ui.SegmentedControl
-                        android:id="@+id/seg_fps"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="@dimen/inline_gap" />
-                </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
-
-            <com.google.android.material.card.MaterialCardView
-                android:id="@+id/card_bitrate"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/card_gap"
-                app:cardBackgroundColor="@color/bg_elevated"
-                app:cardCornerRadius="@dimen/radius_card"
-                app:cardElevation="0dp"
-                app:strokeWidth="@dimen/stroke_1"
-                app:strokeColor="@color/outline"
-                xmlns:app="http://schemas.android.com/apk/res-auto">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:padding="@dimen/card_padding">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/quality_bitrate"
-                        android:textSize="@dimen/font_section"
-                        android:textStyle="bold"
-                        android:textColor="@color/text_primary" />
-
-                    <com.lanscreen.tv.ui.Stepper
-                        android:id="@+id/stepper_bitrate"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="@dimen/inline_gap" />
-                </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
-
             <TextView
                 android:id="@+id/quality_hint"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/inline_gap"
-                android:text="@string/quality_applied_hint"
+                android:layout_marginTop="@dimen/space_1"
+                android:text="@string/quality_subtitle"
                 android:textSize="@dimen/font_caption"
                 android:textColor="@color/text_secondary" />
 
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/preset_list"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/section_gap"
+                android:overScrollMode="never"
+                android:nestedScrollingEnabled="false"
+                android:clipToPadding="false"
+                android:clipChildren="false" />
+
             <Button
                 android:id="@+id/btn_apply"
-                android:layout_width="match_parent"
+                android:layout_width="wrap_content"
                 android:layout_height="@dimen/button_h"
-                android:layout_marginTop="@dimen/section_gap"
-                android:background="@drawable/bg_button"
+                android:minWidth="@dimen/touch_target"
+                android:paddingStart="@dimen/card_padding"
+                android:paddingEnd="@dimen/card_padding"
+                android:layout_marginTop="@dimen/content_top"
+                android:background="@drawable/bg_button_secondary"
                 android:text="@string/quality_apply"
-                android:textColor="@color/text_primary"
+                android:textColor="@color/accent_text"
                 android:textSize="@dimen/font_button"
                 android:textStyle="bold"
                 android:focusable="true" />

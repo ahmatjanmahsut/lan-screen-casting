@@ -1,18 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- C06 设备行 compact（§6.6）：minHeight row_height(72)、40dp 圆形底 + 24dp 图标、
-     设备名 font_body/600 1 行省略、副标题 font_caption（IP · 延迟 · 分辨率）、右侧胶囊 + chevron 20dp。
-     点击整行命中 ≥ touch_target；按下 bg_elevated_2（card_bg 状态色）。 -->
+<!-- 设备行 Compact（Daylight v3）：白色圆角卡片，焦点/按下变色。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:minHeight="@dimen/row_height"
+    android:layout_marginBottom="@dimen/card_gap"
     android:orientation="horizontal"
     android:gravity="center_vertical"
-    android:background="@drawable/bg_card"
+    android:background="@drawable/bg_card_focused"
     android:paddingStart="@dimen/card_padding"
     android:paddingEnd="@dimen/card_padding"
-    android:paddingTop="@dimen/space_4"
-    android:paddingBottom="@dimen/space_4"
+    android:paddingTop="@dimen/space_3"
+    android:paddingBottom="@dimen/space_3"
     android:clickable="true"
     android:focusable="true">
 
@@ -26,6 +25,7 @@
             android:layout_width="@dimen/device_icon"
             android:layout_height="@dimen/device_icon"
             android:layout_gravity="center"
+            android:tint="@color/accent_text"
             android:importantForAccessibility="no" />
     </FrameLayout>
 
@@ -33,8 +33,8 @@
         android:layout_width="0dp"
         android:layout_weight="1"
         android:layout_height="wrap_content"
-        android:layout_marginStart="@dimen/inline_gap"
-        android:layout_marginEnd="@dimen/inline_gap"
+        android:layout_marginStart="@dimen/space_3"
+        android:layout_marginEnd="@dimen/space_3"
         android:orientation="vertical">
 
         <TextView
@@ -51,6 +51,7 @@
             android:id="@+id/device_info"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/space_1"
             android:textSize="@dimen/font_caption"
             android:textColor="@color/text_secondary"
             android:maxLines="1"
@@ -68,5 +69,6 @@
         android:layout_height="@dimen/chevron"
         android:layout_marginStart="@dimen/inline_gap"
         android:src="@drawable/ic_chevron_right"
+        android:tint="@color/text_tertiary"
         android:importantForAccessibility="no" />
 </LinearLayout>

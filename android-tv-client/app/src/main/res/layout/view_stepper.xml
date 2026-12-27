@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- C11 步进器内部布局（§6.11）：[−] 值 [+] -->
+<!-- 步进器内部布局（Daylight v3）：[−] 值 [+]，方形 tonal 按钮。 -->
 <merge xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     tools:parentTag="android.widget.LinearLayout">
@@ -8,13 +8,14 @@
         android:id="@+id/stepper_minus"
         android:layout_width="@dimen/stepper_btn"
         android:layout_height="@dimen/stepper_btn"
-        android:background="@drawable/bg_block"
         android:gravity="center"
         android:text="−"
         android:textSize="@dimen/font_section"
+        android:textStyle="bold"
         android:textColor="@color/accent_text"
-        android:clickable="true"
-        android:focusable="true" />
+        android:background="@drawable/bg_block"
+        android:focusable="true"
+        android:clickable="true" />
 
     <TextView
         android:id="@+id/stepper_value"
@@ -30,11 +31,12 @@
         android:id="@+id/stepper_plus"
         android:layout_width="@dimen/stepper_btn"
         android:layout_height="@dimen/stepper_btn"
-        android:background="@drawable/bg_block"
         android:gravity="center"
-        android:text="+"
+        android:text="＋"
         android:textSize="@dimen/font_section"
+        android:textStyle="bold"
         android:textColor="@color/accent_text"
-        android:clickable="true"
-        android:focusable="true" />
+        android:background="@drawable/bg_block"
+        android:focusable="true"
+        android:clickable="true" />
 </merge>

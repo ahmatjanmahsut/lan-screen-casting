@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- C06 设备行 TV（§6.6）：minHeight tv_row_height(88)；焦点态整行 bg_elevated_2 + 3dp focus_ring + 1.04 缩放；
-     行内不可再放独立可聚焦控件；全部 @dimen 走 tv_ 键（X5）。 -->
+<!-- 设备行 TV（Daylight v3）：白色圆角卡片，焦点 = accent_soft + 3dp 焦点环 + 1.06 缩放。
+     全部 @dimen 走 tv_ 键（X5）。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:minHeight="@dimen/tv_row_height"
+    android:layout_marginBottom="@dimen/tv_card_gap"
     android:orientation="horizontal"
     android:gravity="center_vertical"
     android:background="@drawable/bg_card_focused"
@@ -25,6 +26,7 @@
             android:layout_width="@dimen/tv_device_icon"
             android:layout_height="@dimen/tv_device_icon"
             android:layout_gravity="center"
+            android:tint="@color/accent_text"
             android:importantForAccessibility="no" />
     </FrameLayout>
 
@@ -50,6 +52,7 @@
             android:id="@+id/device_info"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/tv_header_after"
             android:textSize="@dimen/tv_font_caption"
             android:textColor="@color/text_secondary"
             android:maxLines="1"
@@ -67,5 +70,6 @@
         android:layout_height="@dimen/tv_inline_gap"
         android:layout_marginStart="@dimen/tv_inline_gap"
         android:src="@drawable/ic_chevron_right"
+        android:tint="@color/text_tertiary"
         android:importantForAccessibility="no" />
 </LinearLayout>

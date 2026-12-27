@@ -40,7 +40,7 @@ class QualityActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // TV 强制深色由 LanApp（Application）统一处理（G14 收敛 1 处）
+        // Daylight v3：TV 强制浅色由 LanApp（Application）统一处理（G14 收敛 1 处）
         setContentView(FormResolver.layoutId(this, "page_quality"))
         settings = SettingsStore(this)
 
@@ -52,6 +52,17 @@ class QualityActivity : AppCompatActivity() {
 
         findViewById<View>(R.id.btn_apply)?.setOnClickListener {
             Toast.makeText(this, getString(R.string.quality_applied_hint), Toast.LENGTH_SHORT).show()
+        }
+        // v3 TV 焦点：应用按钮挂焦点动效；初始焦点给首个可用预设
+        findViewById<View>(R.id.btn_apply)?.let { com.lanscreen.tv.ui.TvFocus.apply(it) }
+        list.post {
+            for (i in 0 until list.childCount) {
+                val child = list.getChildAt(i) ?: continue
+                if (child.isEnabled) {
+                    child.requestFocus()
+                    break
+                }
+            }
         }
     }
 

@@ -5,8 +5,9 @@ import android.util.Log
 import androidx.appcompat.app.AppCompatDelegate
 
 /**
- * 应用入口：TV 强制深色的唯一声明处（§2.6/G14 —— 门禁要求恰好 ≥1 处，收敛在此避免扩散）。
- * 手机/平板跟随系统（DayNight），TV 不提供亮色。
+ * 应用入口：TV 强制浅色的唯一声明处（Daylight v3 —— 门禁 G14 要求恰好 1 处夜间模式关闭声明）。
+ * v3 重设计：TV 不再强制深色（v2 的纯黑界面是用户投诉的"暗黑"根源）；
+ * 手机/平板跟随系统（DayNight），TV 固定浅色 Daylight 主题。
  */
 class LanApp : Application() {
     override fun onCreate() {
@@ -21,7 +22,7 @@ class LanApp : Application() {
         val isTv = uiMode == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
             packageManager.hasSystemFeature("android.software.leanback")
         if (isTv) {
-            AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES)
+            AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_NO)
         }
     }
 

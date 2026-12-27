@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- C04 侧边栏内部布局（§6.4）：rail_width 宽、右缘 1dp separator、3 行（图标 + 标签）。
-     行高/缩进/图标尺寸按形态取自尺寸桶（rail_row_h / rail_indent / tv_rail_row / tv_nav_icon）。
-     TV 变体整行可聚焦（bg_card_focused + TvFocus 3dp ring + 1.04 缩放）。 -->
+<!-- 侧边栏内部布局（Daylight v3）：品牌区 + 3 个一级导航项。
+     选中项 = 整块 accent 填充（代码切换 bg_rail_selected），图标/文字反白；
+     未选中 = 透明 + 涟漪。行高/缩进按形态取自尺寸桶。 -->
 <merge xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     tools:parentTag="android.widget.FrameLayout">
@@ -18,17 +18,65 @@
         android:clipChildren="false"
         android:clipToPadding="false">
 
+        <!-- 品牌区 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:paddingStart="@dimen/rail_indent"
+            android:paddingEnd="@dimen/rail_indent"
+            android:paddingBottom="@dimen/content_top"
+            android:importantForAccessibility="no">
+
+            <ImageView
+                android:id="@+id/rail_brand_icon"
+                android:layout_width="@dimen/rail_icon_size"
+                android:layout_height="@dimen/rail_icon_size"
+                android:src="@drawable/ic_launcher_fg"
+                android:importantForAccessibility="no" />
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="@dimen/inline_gap"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/rail_brand_label"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/nav_brand"
+                    android:textSize="@dimen/font_body"
+                    android:textStyle="bold"
+                    android:textColor="@color/text_primary"
+                    android:maxLines="1" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="@string/nav_brand_sub"
+                    android:textSize="@dimen/font_caption"
+                    android:textColor="@color/text_tertiary"
+                    android:maxLines="1" />
+            </LinearLayout>
+        </LinearLayout>
+
         <LinearLayout
             android:id="@+id/rail_devices"
             android:layout_width="match_parent"
             android:layout_height="@dimen/rail_row_h"
+            android:layout_marginStart="@dimen/space_2"
+            android:layout_marginEnd="@dimen/space_2"
+            android:layout_marginBottom="@dimen/space_1"
             android:orientation="horizontal"
             android:gravity="center_vertical"
             android:paddingStart="@dimen/rail_indent"
             android:paddingEnd="@dimen/rail_indent"
             android:clickable="true"
             android:focusable="true"
-            android:background="?attr/selectableItemBackground">
+            android:background="@drawable/bg_nav_item">
 
             <ImageView
                 android:id="@+id/rail_icon"
@@ -42,6 +90,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="@dimen/inline_gap"
                 android:textSize="@dimen/font_body"
+                android:textStyle="bold"
                 android:textColor="@color/text_secondary"
                 android:maxLines="1" />
         </LinearLayout>
@@ -50,13 +99,16 @@
             android:id="@+id/rail_playback"
             android:layout_width="match_parent"
             android:layout_height="@dimen/rail_row_h"
+            android:layout_marginStart="@dimen/space_2"
+            android:layout_marginEnd="@dimen/space_2"
+            android:layout_marginBottom="@dimen/space_1"
             android:orientation="horizontal"
             android:gravity="center_vertical"
             android:paddingStart="@dimen/rail_indent"
             android:paddingEnd="@dimen/rail_indent"
             android:clickable="true"
             android:focusable="true"
-            android:background="?attr/selectableItemBackground">
+            android:background="@drawable/bg_nav_item">
 
             <ImageView
                 android:id="@+id/rail_icon_playback"
@@ -70,6 +122,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="@dimen/inline_gap"
                 android:textSize="@dimen/font_body"
+                android:textStyle="bold"
                 android:textColor="@color/text_secondary"
                 android:maxLines="1" />
         </LinearLayout>
@@ -78,13 +131,15 @@
             android:id="@+id/rail_settings"
             android:layout_width="match_parent"
             android:layout_height="@dimen/rail_row_h"
+            android:layout_marginStart="@dimen/space_2"
+            android:layout_marginEnd="@dimen/space_2"
             android:orientation="horizontal"
             android:gravity="center_vertical"
             android:paddingStart="@dimen/rail_indent"
             android:paddingEnd="@dimen/rail_indent"
             android:clickable="true"
             android:focusable="true"
-            android:background="?attr/selectableItemBackground">
+            android:background="@drawable/bg_nav_item">
 
             <ImageView
                 android:id="@+id/rail_icon_settings"
@@ -98,6 +153,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="@dimen/inline_gap"
                 android:textSize="@dimen/font_body"
+                android:textStyle="bold"
                 android:textColor="@color/text_secondary"
                 android:maxLines="1" />
         </LinearLayout>

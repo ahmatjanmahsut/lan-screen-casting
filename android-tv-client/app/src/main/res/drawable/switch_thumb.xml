@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- C09 开关滑块：16dp 圆点（§6.9） -->
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-    <corners android:radius="@dimen/radius_pill" />
-    <solid android:color="@color/text_primary" />
+<!-- 开关滑块（Daylight v3）：白色圆点 + 发丝描边（浅色轨道上也有清晰边界）。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+    <solid android:color="@color/on_accent" />
+    <stroke android:width="@dimen/stroke_1" android:color="@color/outline" />
     <size android:width="@dimen/switch_thumb" android:height="@dimen/switch_thumb" />
 </shape>

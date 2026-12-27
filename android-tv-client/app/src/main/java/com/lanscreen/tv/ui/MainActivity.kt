@@ -41,6 +41,7 @@ import kotlinx.coroutines.launch
  */
 class MainActivity : AppCompatActivity(),
     com.lanscreen.tv.ui.DangerConfirmDialog.Listener,
+    com.lanscreen.tv.ui.ExitDialog.Listener,
     com.lanscreen.tv.update.UpdateDialog.Listener,
     com.lanscreen.tv.update.UpdateFlow.Host {
 
@@ -65,6 +66,8 @@ class MainActivity : AppCompatActivity(),
     private var btnStopScan: View? = null
     private var scanProgressPill: PillView? = null
     private var subnetJob: kotlinx.coroutines.Job? = null
+    /** v3：首批设备入场动画只播一次 */
+    private var listAnimated = false
 
     /** 首次配对：先走 PairingActivity，成功后进入播放页 */
     private val pairLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -77,9 +80,20 @@ class MainActivity : AppCompatActivity(),
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // TV 强制深色（§2.6/G14）：setContentView 之前
-        // TV 强制深色由 LanApp（Application）统一处理（G14 收敛 1 处）
+        // Daylight v3：TV 强制浅色由 LanApp（Application）统一处理（G14 收敛 1 处）
         setContentView(FormResolver.layoutId(this, "page_devices"))
+
+        // v3 操作逻辑：返回键先弹退出确认，不再一按就退出整个应用。
+        // 确认后 finishAffinity()；副屏接收前台服务不受影响，电脑仍可投送。
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (supportFragmentManager.findFragmentByTag("exit_confirm") != null) return
+                ExitDialog.newInstance(
+                    getString(R.string.exit_title),
+                    getString(R.string.exit_body),
+                ).show(supportFragmentManager, "exit_confirm")
+            }
+        })
 
         // 副屏接收常驻监听（PC 主动投送）：幂等；FGS 失败自动 Application 兜底，不崩溃
         com.lanscreen.tv.receiver.CastReceiverLauncher.ensureStarted(applicationContext)
@@ -125,6 +139,11 @@ class MainActivity : AppCompatActivity(),
         scanningRow = findViewById(R.id.scanning_row)
         btnStopScan = findViewById(R.id.btn_stop_scan)
         scanProgressPill = findViewById(R.id.scan_progress_pill)
+
+        // v3：扫描指示环旋转（可见时转、不可见自动暂停）
+        findViewById<View?>(R.id.scanning_loader)?.let { Motion.spin(it) }
+        // v3：副屏接收状态提示（设备页头部常驻）
+        updateReceiverChip()
 
         val form = FormResolver.resolve(this)
         deviceList?.apply {
@@ -182,6 +201,11 @@ class MainActivity : AppCompatActivity(),
                 adapter.submitList(list)
                 val empty = list.isEmpty()
                 emptyState?.visibility = if (empty && !discovery.scanningFlow.value) View.VISIBLE else View.GONE
+                // v3：首批设备入场阶梯动画（只播一次，后续 DiffUtil 增删自带项动画）
+                if (!list.isEmpty() && !listAnimated) {
+                    listAnimated = true
+                    deviceList?.let { Motion.staggerIn(it) }
+                }
                 maybeAutoConnect(list)
             }
         }
@@ -272,6 +296,26 @@ class MainActivity : AppCompatActivity(),
     override fun onResume() {
         super.onResume()
         com.lanscreen.tv.receiver.CastReceiverLauncher.ensureStarted(applicationContext)
+        // v3：回前台刷新副屏接收状态；服务启动是异步的，1.5s 后再核对一次
+        updateReceiverChip()
+        deviceList?.postDelayed({ updateReceiverChip() }, 1500)
+    }
+
+    /** v3：副屏接收状态提示 —— 就绪（绿点）/ 启动中（黄点）。服务/兜底监听任一在跑即就绪。 */
+    private fun updateReceiverChip() {
+        val text = findViewById<TextView?>(R.id.receiver_chip_text) ?: return
+        val dot = findViewById<View?>(R.id.receiver_chip_dot)
+        val ready = com.lanscreen.tv.receiver.CastReceiverService.listenerRunning ||
+            com.lanscreen.tv.receiver.CastReceiverService.fallbackListener != null
+        text.setText(if (ready) R.string.receiver_ready else R.string.receiver_starting)
+        dot?.backgroundTintList = android.content.res.ColorStateList.valueOf(
+            ContextCompat.getColor(this, if (ready) R.color.ok else R.color.warn)
+        )
+    }
+
+    /** v3：退出确认回调 —— 确认后才真正退出（副屏接收前台服务继续运行） */
+    override fun onExitConfirmed() {
+        finishAffinity()
     }
 
     /** 一级导航跳转（§7.3）：设备/画面/设置 */

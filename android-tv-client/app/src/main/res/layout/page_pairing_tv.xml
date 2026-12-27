@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- P-A2 配对 TV（§7.1）：font_code 64sp 验算 315dp ≤ 672dp 内容宽（§5.4）；全部 tv_ 键。
-     TV 焦点顺序（§7.1）：C12（只读，不可聚焦）→ C08 取消/信任 → 返回。 -->
+<!-- 配对 TV（Daylight v3）：居中大码块 + 指纹；按钮固定底部（任何分辨率可见可聚焦）。
+     全部 @dimen 走 tv_ 键（X5）。 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
@@ -23,7 +22,7 @@
             android:paddingStart="@dimen/tv_page_margin_h"
             android:paddingEnd="@dimen/tv_page_margin_h"
             android:paddingTop="@dimen/tv_page_margin_v"
-            android:paddingBottom="@dimen/tv_page_margin_v">
+            android:paddingBottom="@dimen/tv_content_top">
 
             <TextView
                 android:id="@+id/page_title"
@@ -34,14 +33,20 @@
                 android:textStyle="bold"
                 android:textColor="@color/text_primary" />
 
+            <com.lanscreen.tv.ui.PillView
+                android:id="@+id/pairing_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/tv_content_top" />
+
             <TextView
                 android:id="@+id/status_text"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/tv_header_after"
+                android:layout_marginTop="@dimen/tv_inline_gap"
                 android:gravity="center"
                 android:text="@string/pairing_waiting_pc"
-                android:textSize="@dimen/tv_font_caption"
+                android:textSize="@dimen/tv_font_body"
                 android:textColor="@color/text_secondary" />
 
             <TextView
@@ -59,24 +64,21 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="@dimen/tv_inline_gap"
                 android:background="@drawable/bg_code_box"
-                android:padding="@dimen/tv_pill_padding_h"
+                android:paddingStart="@dimen/tv_section_gap"
+                android:paddingEnd="@dimen/tv_section_gap"
+                android:paddingTop="@dimen/tv_card_gap"
+                android:paddingBottom="@dimen/tv_card_gap"
                 android:gravity="center"
                 android:fontFamily="monospace"
                 android:letterSpacing="0.2"
                 android:textSize="@dimen/tv_font_code"
                 android:textStyle="bold"
-                android:textColor="@color/text_primary"
+                android:textColor="@color/accent_text"
                 android:maxLines="1"
                 android:importantForAccessibility="no"
                 android:focusable="false"
                 android:longClickable="false"
                 android:textIsSelectable="false" />
-
-            <com.lanscreen.tv.ui.PillView
-                android:id="@+id/pairing_pill"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/tv_content_top" />
 
             <TextView
                 android:id="@+id/fingerprint_label"
@@ -94,7 +96,6 @@
                 android:layout_marginTop="@dimen/tv_header_after"
                 android:gravity="center" />
 
-            <!-- C15 OSD 提示（§6.15 配对页文案，代码控制显隐 5s） -->
             <TextView
                 android:id="@+id/osd_prompt"
                 android:layout_width="wrap_content"
@@ -107,18 +108,14 @@
                 android:paddingBottom="@dimen/tv_pill_padding_v"
                 android:text="@string/osd_hint_pairing"
                 android:textSize="@dimen/tv_font_caption"
-                android:textColor="@color/text_secondary"
+                android:textColor="@color/osd_text"
                 android:visibility="gone"
                 android:focusable="false"
                 android:importantForAccessibility="no" />
         </LinearLayout>
     </ScrollView>
 
-    <!-- 按钮区固定在滚动区之外（自适应修复）：
-         TV 960x540dp 面板可用高 444dp，而本页内容累计约 659dp（标题 48 + 状态 30 + 码提示 54
-         + 配对码 121 + 胶囊 60 + 指纹标签 54 + 指纹 32 + OSD 68 + 按钮 96），溢出约 215dp。
-         按钮原在 ScrollView 内，1080p 下被推到屏幕外不可见（必须滚动才能看到）。
-         现固定在底部，任何分辨率下取消/信任都可见可聚焦；中间内容仍可滚动。 -->
+    <!-- 按钮区固定在滚动区之外：任何分辨率下取消/信任都可见可聚焦 -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -136,7 +133,6 @@
             android:layout_weight="1"
             android:layout_height="@dimen/tv_button_h"
             android:background="@drawable/bg_button_secondary"
-            app:backgroundTint="@null"
             android:text="@string/action_cancel"
             android:textColor="@color/accent_text"
             android:textSize="@dimen/tv_font_button"
@@ -151,7 +147,7 @@
             android:layout_marginStart="@dimen/tv_inline_gap"
             android:background="@drawable/bg_button"
             android:text="@string/pairing_trust_confirm"
-            android:textColor="?attr/colorOnPrimary"
+            android:textColor="@color/on_accent"
             android:textSize="@dimen/tv_font_button"
             android:textStyle="bold"
             android:focusable="true" />
