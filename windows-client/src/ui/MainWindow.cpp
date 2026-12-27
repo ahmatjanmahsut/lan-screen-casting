@@ -928,7 +928,7 @@ QWidget* MainWindow::buildSettingsPage() {
 #ifdef LSC_APP_VERSION
     const QString appVersion = QStringLiteral(LSC_APP_VERSION);
 #else
-    const QString appVersion = QStringLiteral("1.5.5");
+    const QString appVersion = QStringLiteral("1.5.6");
 #endif
     auto* versionValue =
         makeLabel(appVersion, QStringLiteral("Value"), TypeToken::Body, 600);
