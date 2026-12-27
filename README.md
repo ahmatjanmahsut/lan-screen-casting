@@ -8,7 +8,7 @@
 | 端 | 版本 | 产物 |
 |---|---|---|
 | Windows 服务端 | `1.5.6` | [`LanScreen-Setup-1.5.6.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.6) |
-| Android TV 客户端 | `1.3.0`（versionCode 28） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.3.0) |
+| Android TV 客户端 | `1.3.1`（versionCode 29） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.3.1) |
 
 两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
 （不用跨平台共享的 `releases/latest`），更新包可覆盖安装。**国内网络无法直连 GitHub 时**，两端检查更新与下载
@@ -240,16 +240,19 @@ gradle -p shared-protocol/kotlin test
 | 多块独立系统级扩展屏 | IddCx VDD 已随安装包提供，但当前只创建 1 块虚拟显示器；多台 TV 选「扩展」共享该屏 |
 | 输入注入（键鼠控制） | TV 端遥控器/手柄事件已接线并通过授权链路，Windows 端当前丢弃事件（`SendInput` 未实现） |
 | 剪贴板同步 | 未实现（消息/权限管线存在，处理端默认关闭） |
-| 动态码率下调（MF/H.265） | 部分硬件 MFT（如微软 HEVCVideoExtensionEncoder）在 `BeginStreaming` 后拒绝/忽略新的 MeanBitRate，ABR 目标已降但实际出码率可能不变（日志会告警）；未实现重建编码器适配 |
+| 动态码率下调（MF/H.265） | 部分硬件 MFT（如微软 HEVCVideoExtensionEncoder）在 `BeginStreaming` 后拒绝/忽略新的 MeanBitRate，ABR 目标已降但实际出码率可能不变（日志会告警）；未实现重建编码器适配。**2026-12-27 真机实测复现**：ABR 降到 1200 kbps 地板后编码器仍出 ~2 Mbps，发送端 `dropQ` ~259/s、TV 掉到 0–4 fps 且不自动恢复（需重连），见 [docs/real-device-test-2026-12-27.md](docs/real-device-test-2026-12-27.md) |
 
 **已知问题 / 待验证**：
 
-- **电视端帧率**：历史上 WiFi 丢包严重时可掉到 ~8fps。后续已加入 gap NACK、真实丢包统计（不再把发送端本地丢弃当网络丢包）与 ABR 假丢包/锯齿修复（Win 1.3.7/1.3.9 + TV 1.1.5），需要先在真机复测确认改善幅度。
-- **重连/编码组变更后的组帧窗口**：TV 1.1.5 修复了 `FrameAssembler` 不复位导致的「已连接但永久无画面」，PC 1.3.8/1.3.9 配套修复了 CONFIG 与 IDR 合并。仍需真机长时间切屏/重连验证。
+- **电视端帧率**：历史上 WiFi 丢包严重时可掉到 ~8fps。后续已加入 gap NACK、真实丢包统计（不再把发送端本地丢弃当网络丢包）与 ABR 假丢包/锯齿修复（Win 1.3.7/1.3.9 + TV 1.1.5）。**2026-12-27 真机复测**（Win 1.5.5 + TV 1.2.3，TCL 75QI0G）：RDP 720p30 下健康链路 TV 30–38 fps（桌面活跃）/ 15–16 fps（静止），0 丢包、0 重传、0 解密失败，但 ABR 地板上仍会跌到 0–4 fps 不恢复；非 RDP 控制台 1080p60/16 Mbps 下实际 6.73 Mbps、TV 29.5 fps（与 PC 发送一致）、0 解密失败、ABR 16M↔12.8M 回调后恢复。详见 [docs/real-device-test-2026-12-27.md](docs/real-device-test-2026-12-27.md)。
+- **1080p60 实际输出帧率**：非 RDP 控制台 1920×1080@60 配置下 DXGI 采集 59–75 fps，但编码发送平均仅 ~29–33 fps（TV 解码 26–43 fps），未达 P-2 ≥58 fps；`EncoderWorker` 帧队列深度 3 且丢帧无日志，疑似 `HEVCVideoExtensionEncoder` 1080p60 吞吐不足导致采集帧在编码前被丢弃（2026-12-27 实测，待加计数确认）。
+- **重连/编码组变更后的组帧窗口**：TV 1.1.5 修复了 `FrameAssembler` 不复位导致的「已连接但永久无画面」，PC 1.3.8/1.3.9 配套修复了 CONFIG 与 IDR 合并。2026-12-27 实测 Wi‑Fi 断 6 s 恢复后 0.83 s 自动重连并出帧（需确认时选「始终允许」），未复现永久无画面；但重连瞬间会并发多条 TCP 连接、旧会话约 10 s 后才清理。仍需真机长时间切屏/重连验证。
+- **确认弹窗超时**：60 s 未确认后 10 分钟拒绝冷却会静默拒绝同一设备重连（无弹窗），需重启 PC 端或等冷却结束（2026-12-27 实测）。
+- **会话切换音频**：快速重连/新会话切换时 TV 端 `AudioTrack` 可能 `IllegalStateException` 连续 4 次后停音（视频不受影响），下一会话恢复（2026-12-27 实测）。
 - **媒体重传的 GCM nonce 复用**：协议规范要求重传保持同一 `packetSeq` 并置 `RETRANSMIT`，
   而 AAD 包含整个 24 B 头（含该标志），只能同 nonce 重新加密。建议后续把 `RETRANSMIT` 移出 AAD。
 - **mDNS 名称冲突探测**：未实现 RFC 6762 probing，同名实例靠 id 后缀区分。
-- **虚拟显示模式抖动**：有实机日志显示「复制→扩展→复制」在数秒内多次切换并重建编码组；原因待查。
+- **虚拟显示模式抖动**：有实机日志显示「复制→扩展→复制」在数秒内多次切换并重建编码组；原因待查；2026-12-27 真机测试因虚拟屏幕关闭 + RDP 会话未覆盖。
 
 ---
 
@@ -278,6 +281,7 @@ CI 用固定 keystore 签 release APK（配置见 `android-ci.yml`，密码见 `
 |---|---|
 | [docs/design-specification.md](docs/design-specification.md) | 架构与设计规范 |
 | [docs/TESTING-GUIDE.md](docs/TESTING-GUIDE.md) | 测试指南 |
+| [docs/real-device-test-2026-12-27.md](docs/real-device-test-2026-12-27.md) | 真机实测报告（帧率/码率/ABR/重连，含证据） |
 | [docs/tv-install-guide.md](docs/tv-install-guide.md) | Android TV 安装指南 |
 | [docs/ui-design-spec.md](docs/ui-design-spec.md) | UI 设计规范（Apple 风格） |
 | [shared-protocol/spec/protocol.md](shared-protocol/spec/protocol.md) | 协议规范 |
