@@ -5,14 +5,17 @@
 
 > 定位：局域网内的一台 PC → N 台 Android TV 的投屏系统，功能对标 UU 远程桌面一类的局域网副屏工具。
 
-| 端 | 版本 | 产物 |
+| 端 | 已发布版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.6.1` | [`LanScreen-Setup-1.6.1.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.6.1) |
+| Windows 服务端 | `1.6.0` | [`LanScreen-Setup-1.6.0.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.6.0) |
 | Android TV 客户端 | `1.3.2`（versionCode 30） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.3.2) |
 
+> main 分支 Windows 已 bump 到 `1.6.1`（设备二级菜单，见下文），尚未打 tag 发布；功能描述以 main 为准。
+
 两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
-（不用跨平台共享的 `releases/latest`），更新包可覆盖安装。**国内网络无法直连 GitHub 时**，两端检查更新与下载
-安装包都会自动回退 ghproxy 风格镜像（Windows 端可用环境变量 `LSC_GH_PROXY` 前置自定义镜像前缀，逗号/分号分隔）。两端独立发布，但涉及跨端协议/解码修复时需配对升级，
+（不用跨平台共享的 `releases/latest`），更新包可覆盖安装，下载强制 SHA-256 + 签名校验（见下文「在线更新与信任闭环」）。
+**国内网络无法直连 GitHub 时**，检查更新与下载都会自动回退 ghproxy 风格镜像。
+两端独立发布，但涉及跨端协议/解码修复时需配对升级，
 例如黑屏修复链 TV ≥ 1.1.4 + PC ≥ 1.3.6、重连与 ABR 修复链 TV ≥ 1.1.5 + PC ≥ 1.3.7/1.3.9。
 
 ---
@@ -32,6 +35,9 @@
 - 系统默认输出设备 WASAPI 环回采集 → 48 kHz 立体声 → FFmpeg 原生 Opus（20 ms/包，约 128 kbps）
 - 与视频同格式媒体包走 UDP 47823（`payloadType=3`、独立 `audioKey/audioSalt`、AES-256-GCM、无重传），每 20 ms 一包，静音时补静音保持时间线连续
 - TV 端 MediaCodec `audio/opus` 解码 + AudioTrack 流式播放；能力位 `CAP_AUDIO_OPUS` + `STREAM_CONFIG.audio` 协商，副屏模式强制请求音频（TV 设置页音频开关锁定开启）
+- 解码器按「厂商/硬件优先、AOSP 软件兜底」排序：TCL 等机型的 `OMX.google.opus.decoder` 对静音期
+  3 字节 Opus 包（DTX）会抛 `IllegalStateException` 导致全程无声，优先选 `OMX.MS.OPUS.Decoder`
+  等厂商解码器后真机恢复出声（TV 1.3.2 修复）
 
 **多屏**
 
@@ -68,6 +74,20 @@
 - 丢包自适应（ABR）：TV 按 `packetSeq` 跨度统计真实丢包（扣除发送端本地丢弃），PC 用 2 s 评估窗 + 升档迟滞调码率；假丢包修复防止乱序回退被当成计数器重置
 - TV 端诊断日志落盘 + logcat 采集，可定时上传到 PC 侧的日志接收脚本（开发/排障工具，见 `scripts/log-receiver.js`）
 
+**在线更新与信任闭环**
+
+- CI 发布 Release 时随安装包/APK 一起上传 `SHA256SUMS.txt`；两端更新器下载落盘后强制 SHA-256 比对：
+  哈希不符 / sums 缺本产物条目 / sums 获取失败（非 404）即拒装删包；旧 release 无 sums 时降级为大小校验并告警
+- Windows 端 Authenticode 验签三态：有效放行 / 无效拒装 / **未签名暂放行**（正式签名证书尚未配置，
+  配置后 CI 自动签名，见 [docs/code-signing.md](docs/code-signing.md)）
+- TV 端安装前校验 APK 签名证书与已装版本一致（`GET_SIGNING_CERTIFICATES`），镜像即使替换 APK 也过不了这一关
+- Windows 端可用环境变量 `LSC_GH_PROXY` 前置自定义镜像前缀（逗号/分号分隔）
+
+**TV 端界面（Daylight v3，TV 1.3.0 起）**
+
+- 强制浅色主题 + 焦点高亮（`TvFocus`：背景 selector + 1.06 缩放），遥控器方向键全程可操作
+- 底部标签栏 / 侧边栏导航、统一动效（`Motion.kt`）、退出与危险操作二次确认
+
 **托盘**
 
 - 允许/禁止被发现、一键暂停输入、设备管理、诊断日志
@@ -85,12 +105,15 @@ LanScreen 通过专用网络——否则电视端扫描不到电脑。
 
 下载 `app-release.apk`，用 U 盘或电视上的应用市场（如当贝市场）安装。
 TCL 等品牌电视的安装限制处理见 [`docs/tv-install-guide.md`](docs/tv-install-guide.md)。
+APK 未强制 leanback，手机/平板同样可安装（竖屏可用）。
 
 ### 3. 连接
 
 1. TV 端打开 LanScreen，点「扫描设备」
 2. 选中电脑，两端显示同一个 6 位配对码 → 确认
 3. Windows 端弹出确认框，点「始终允许」后 TV 开始出画面
+
+> 电视装不了 App？只要它支持 DLNA，Windows 首页「局域网设备」卡片扫到后可直接投送，无需配对。
 
 ---
 
@@ -116,6 +139,15 @@ TCL 等品牌电视的安装限制处理见 [`docs/tv-install-guide.md`](docs/tv
 │                    └── 反馈通道 ───┘  NACK / 关键帧请求 / 丢包统计     │
 └──────────────────────────────────────────────────────────────────────┘
 ```
+
+Windows 端实际有**两条投送协议栈**：
+
+- **LanScreen 私有协议**（上图）：面向装了 LanScreen TV App 的设备，UDP 发现触发电视端前台接收服务
+  （`CastReceiverService`）回连，配对 + 全链路加密 + NACK/ABR 反馈闭环。
+- **DLNA / UPnP**（`src/dlna`）：面向不支持安装 App 的电视/盒子。SSDP 发现 MediaRenderer →
+  AVTransport `SetAVTransportURI / Play` 控制 → 本机 HTTP 直播服务（`HttpLiveServer`，TCP 47828–47830）
+  输出 MPEG-TS 实时流（`MpegTsMuxer`：H.264 + AAC）。走明文 HTTP，无配对/加密/重传反馈，
+  画质与延迟受渲染器自身缓冲策略影响。
 
 关键设计决策见 [`docs/design-specification.md`](docs/design-specification.md)。
 
@@ -151,21 +183,26 @@ lan-screen-casting/
 ├─ windows-client/          Windows 服务端（Qt 6 + C++ + CMake + vcpkg）
 │   ├─ src/capture/         DXGI 采集、帧处理
 │   ├─ src/encode/          MediaFoundation / FFmpeg 编码器
-│   ├─ src/net/             控制服务器、视频发送、反馈接收、设备发现
+│   ├─ src/audio/           WASAPI 环回采集、Opus / AAC 编码、DLNA 音频流
+│   ├─ src/net/             控制服务器、视频/音频发送、反馈接收、设备发现
+│   ├─ src/dlna/            DLNA 投送：AVTransport 控制、HTTP 直播、MPEG-TS 复用
 │   ├─ src/core/            会话编排、布局模型、屏幕目标管理、设备注册
-│   ├─ src/ui/              主窗口、配对确认框
+│   ├─ src/ui/              主窗口、配对确认框、投送参数对话框、设备二级菜单
 │   ├─ src/security/        ECDH / AES-GCM / HKDF / DPAPI
-│   ├─ src/update/          在线更新检查
-│   ├─ tests/               lsc_selftest 自测程序
+│   ├─ src/update/          在线更新检查、下载与 SHA-256 / Authenticode 校验
+│   ├─ src/vdd_helper/      虚拟显示开关辅助服务（LocalSystem + 命名管道）
+│   ├─ tests/               lsc_selftest 自测程序（含 --ui-smoke UI 冒烟）
 │   └─ installer/           NSIS 安装包脚本
 ├─ android-tv-client/       Android TV 客户端（Kotlin + Gradle）
 │   └─ app/src/main/java/com/lanscreen/tv/
 │       ├─ control/         控制连接、配对握手、加密
 │       ├─ discovery/       mDNS + 网段扫描
-│       ├─ media/           解码、渲染、分片重组、gap NACK
-│       ├─ diagnostics/      TV 端日志落盘 / logcat 采集 / 上传
-│       ├─ update/          在线更新检查
-│       └─ ui/              设备页、画面页、设置页
+│       ├─ media/           视频/音频解码、渲染、分片重组、gap NACK
+│       ├─ input/           遥控器/手柄事件映射与回传
+│       ├─ receiver/        前台接收服务（PC 发现触发回连）
+│       ├─ diagnostics/     TV 端日志落盘 / logcat 采集 / 上传
+│       ├─ update/          在线更新检查、SHA-256 / APK 签名校验
+│       └─ ui/              Daylight 浅色主题：设备页、画面页、设置页
 ├─ shared-protocol/         双端共用的协议实现与测试向量
 │   ├─ spec/                协议规范（唯一事实来源）
 │   ├─ vectors/             十六进制字节锁定的跨端一致性向量
@@ -243,7 +280,9 @@ gradle -p shared-protocol/kotlin test
 
 ## 现状与已知限制
 
-**可用**：投屏闭环、配对握手、多屏布局（含系统级扩展）、系统音频同步推送（WASAPI→Opus→TV 播放）、gap NACK + ABR 丢包自适应、在线更新、双端 CI。
+**可用**：投屏闭环、配对握手、多屏布局（含系统级扩展）、系统音频同步推送（WASAPI→Opus→TV 播放）、
+gap NACK + ABR 丢包自适应、DLNA 投送（免装 App 的电视/盒子）、首页设备卡片 + 投送参数对话框 + 设备二级菜单、
+在线更新（SHA-256 + 签名信任闭环）、双端 CI 与协议一致性门禁。
 
 **未实现 / 受限**：
 
@@ -255,6 +294,8 @@ gradle -p shared-protocol/kotlin test
 | 输入注入（键鼠控制） | TV 端遥控器/手柄事件已接线并通过授权链路，Windows 端当前丢弃事件（`SendInput` 未实现） |
 | 剪贴板同步 | 未实现（消息/权限管线存在，处理端默认关闭） |
 | 动态码率下调（MF/H.265） | 部分硬件 MFT（如微软 HEVCVideoExtensionEncoder）在 `BeginStreaming` 后拒绝/忽略新的 MeanBitRate，ABR 目标已降但实际出码率可能不变（日志会告警）；未实现重建编码器适配。**2026-12-27 真机实测复现**：ABR 降到 1200 kbps 地板后编码器仍出 ~2 Mbps，发送端 `dropQ` ~259/s、TV 掉到 0–4 fps 且不自动恢复（需重连），见 [docs/real-device-test-2026-12-27.md](docs/real-device-test-2026-12-27.md) |
+| Windows 代码签名 | 正式 Authenticode 证书尚未购买/配置，安装包未签名（SmartScreen 可能提示）；更新器对「未签名」暂放行，配置后 CI 自动签名，见 [docs/code-signing.md](docs/code-signing.md) |
+| 设备开关持久化 | 二级菜单的投屏/音频开关仅本进程内有效，重启软件回到默认「开」；布局已持久化（`layout.json`）但开关未纳入 |
 
 **已知问题 / 待验证**：
 
@@ -275,8 +316,8 @@ gradle -p shared-protocol/kotlin test
 推送 tag 触发 CI 构建并挂到 GitHub Release：
 
 ```bash
-git tag windows-v1.4.0 && git push origin windows-v1.4.0   # Windows 安装包
-git tag android-v1.1.6  && git push origin android-v1.1.6    # TV APK
+git tag windows-v1.6.1 && git push origin windows-v1.6.1   # Windows 安装包
+git tag android-v1.3.3 && git push origin android-v1.3.3   # TV APK
 ```
 
 Windows 发版必须同时改三处版本号（漏改会让 CI 因找不到对应安装包而失败）：
@@ -286,6 +327,13 @@ Windows 发版必须同时改三处版本号（漏改会让 CI 因找不到对�
 Android 改 `android-tv-client/app/build.gradle.kts` 的 `versionCode` / `versionName`。
 CI 用固定 keystore 签 release APK（配置见 `android-ci.yml`，密码见 `RELEASE-KEYSTORE.txt`），
 保证覆盖安装时证书一致。
+
+**CI 门禁与信任锚**：
+
+- 协议一致性门禁：shared-protocol C++ `ctest`（含 `protocol_vectors`）与 Android `VectorsTest`
+  读**同一份** `shared-protocol/vectors/*.json`，双端逐字节对齐；Windows 另跑 `lsc_selftest`
+  （CI 加 `--skip-capture --skip-encode`，另有 `--ui-smoke` UI 冒烟）。任一门禁失败即终止发布。
+- 发布时 CI 自动计算并随产物上传 `SHA256SUMS.txt`，作为两端更新器的完整性信任锚（见上文「在线更新与信任闭环」）。
 
 ---
 
@@ -297,6 +345,7 @@ CI 用固定 keystore 签 release APK（配置见 `android-ci.yml`，密码见 `
 | [docs/TESTING-GUIDE.md](docs/TESTING-GUIDE.md) | 测试指南 |
 | [docs/real-device-test-2026-12-27.md](docs/real-device-test-2026-12-27.md) | 真机实测报告（帧率/码率/ABR/重连，含证据） |
 | [docs/tv-install-guide.md](docs/tv-install-guide.md) | Android TV 安装指南 |
+| [docs/code-signing.md](docs/code-signing.md) | 代码签名与更新包信任闭环 |
 | [docs/ui-design-spec.md](docs/ui-design-spec.md) | UI 设计规范（Apple 风格） |
 | [shared-protocol/spec/protocol.md](shared-protocol/spec/protocol.md) | 协议规范 |
 | [shared-protocol/spec/ports.md](shared-protocol/spec/ports.md) | 端口与回退清单 |
