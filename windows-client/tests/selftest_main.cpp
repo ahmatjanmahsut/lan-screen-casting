@@ -1394,6 +1394,163 @@ void testEncoderKeyframeSchedule(bool skip) {
 }
 
 // ---------------------------------------------------------------- 编码
+// --encode-bench=WxH@fps/kbps[/h264|h265][/mf|ffmpeg][/tex]：合成 NV12 编码吞吐采样，
+// 回答"本机能否实时编 4K60"。/tex = GPU NV12 纹理输入（与真实采集链路同路径）。
+// 诊断用，不参与默认门禁计数。
+void testEncodeBench(const QString& spec) {
+    const QRegularExpression re(QStringLiteral("^(\\d+)x(\\d+)@(\\d+)/(\\d+)(?:/(h264|h265))?(?:/(mf|ffmpeg))?(?:/(tex))?$"));
+    const auto m = re.match(spec);
+    if (!m.hasMatch()) {
+        std::printf("用法: --encode-bench=3840x2160@60/50000[/h264|h265][/mf|ffmpeg][/tex]\n");
+        return;
+    }
+    const int w = m.captured(1).toInt(), h = m.captured(2).toInt();
+    const int fps = m.captured(3).toInt(), kbps = m.captured(4).toInt();
+    const Codec codec = m.captured(5) == QLatin1String("h264") ? Codec::H264 : Codec::H265;
+    const bool useFfmpeg = m.captured(6) == QLatin1String("ffmpeg");
+    const bool useTex = m.captured(7) == QLatin1String("tex");
+    std::printf("== 编码吞吐采样 %dx%d@%d/%dkbps %s %s %s ==\n", w, h, fps, kbps,
+                codec == Codec::H265 ? "H.265" : "H.264", useFfmpeg ? "FFmpeg" : "MF",
+                useTex ? "GPU纹理" : "CPU内存");
+
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
+        std::printf("DXGI 工厂创建失败\n");
+        return;
+    }
+    IDXGIAdapter1* adapter = nullptr;
+    factory->EnumAdapters1(0, &adapter);
+    ID3D11Device* device = nullptr;
+    D3D_FEATURE_LEVEL level{};
+    const HRESULT hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                         D3D11_CREATE_DEVICE_BGRA_SUPPORT |
+                                             D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                         nullptr, 0, D3D11_SDK_VERSION, &device, &level, nullptr);
+    if (adapter) adapter->Release();
+    factory->Release();
+    if (FAILED(hr) || !device) {
+        std::printf("D3D11 设备创建失败 hr=0x%lx\n", long(hr));
+        return;
+    }
+
+    EncoderConfig cfg;
+    cfg.codec = codec;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.fps = fps;
+    cfg.bitrateKbps = quint32(kbps);
+    cfg.gopMs = 2000;
+
+    std::unique_ptr<IEncoder> encPtr = useFfmpeg ? std::unique_ptr<IEncoder>(new FfmpegEncoder())
+                                               : std::unique_ptr<IEncoder>(new MfEncoder());
+    IEncoder& enc = *encPtr;
+    int outFrames = 0, idrs = 0;
+    quint64 outBytes = 0;
+    quint32 maxEncodeMs = 0;
+    enc.setOutput([&](const EncodedPacket& p) {
+        if (p.configPacket) return;
+        ++outFrames;
+        outBytes += quint64(p.data.size());
+        if (p.keyframe) ++idrs;
+        maxEncodeMs = std::max(maxEncodeMs, p.encodeMs);
+    });
+    if (!enc.open(cfg, device)) {
+        std::printf("编码器打开失败：%s\n", enc.lastError().toUtf8().constData());
+        device->Release();
+        return;
+    }
+    std::printf("编码器：%s [%s] hardware=%d\n", enc.info().name.toUtf8().constData(),
+                enc.info().backend.toUtf8().constData(), int(enc.info().hardware));
+
+    // 合成 NV12：逐行变化的灰度带（有运动，避免静止检测干扰），UV 恒定 128
+    QByteArray nv12(w * h * 3 / 2, 0);
+    std::memset(nv12.data() + w * h, 128, size_t(w * h / 2));
+    // GPU 纹理输入路径：与 FramePipeline 相同的 NV12 RENDER_TARGET 纹理 + staging 上传
+    ID3D11Texture2D* nv12Tex = nullptr;
+    ID3D11Texture2D* stagingTex = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    if (useTex) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = UINT(w);
+        td.Height = UINT(h);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_NV12;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &nv12Tex)) || !nv12Tex) {
+            std::printf("NV12 纹理创建失败\n");
+            enc.close();
+            device->Release();
+            return;
+        }
+        td.Usage = D3D11_USAGE_STAGING;
+        td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &stagingTex)) || !stagingTex) {
+            std::printf("staging 纹理创建失败\n");
+            nv12Tex->Release();
+            enc.close();
+            device->Release();
+            return;
+        }
+        device->GetImmediateContext(&ctx);
+    }
+    const int N = fps * 3;  // 3 秒
+    QElapsedTimer timer;
+    timer.start();
+    for (int i = 0; i < N; ++i) {
+        for (int y = 0; y < h; ++y) {
+            std::memset(nv12.data() + y * w, (y + i * 7) & 0xFF, size_t(w));
+        }
+        CapturedFrame f;
+        f.width = w;
+        f.height = h;
+        f.ptsUs = qint64(i) * 1000000 / fps;
+        f.frameId = quint64(i + 1);
+        if (useTex) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(ctx->Map(stagingTex, 0, D3D11_MAP_WRITE, 0, &mapped))) {
+                auto* dst = static_cast<char*>(mapped.pData);
+                for (int y = 0; y < h; ++y) {
+                    std::memcpy(dst + size_t(y) * mapped.RowPitch,
+                                nv12.constData() + size_t(y) * w, size_t(w));
+                }
+                std::memset(dst + size_t(h) * mapped.RowPitch, 128, size_t(w * h / 2));
+                ctx->Unmap(stagingTex, 0);
+            }
+            ctx->CopyResource(nv12Tex, stagingTex);
+            f.texture = makeTexturePtr(nv12Tex);
+            f.device = makeDevicePtr(device);
+            // makeTexturePtr/makeDevicePtr 会 Release，补 AddRef 保持裸指针所有权
+            nv12Tex->AddRef();
+            device->AddRef();
+        } else {
+            f.cpuNv12 = true;
+            f.nv12 = nv12;
+        }
+        enc.submit(f, i % (fps * 2) == 0);
+        enc.pump();
+    }
+    for (int i = 0; i < 120; ++i) {  // 排空输出
+        enc.pump();
+        QThread::msleep(5);
+    }
+    const qint64 ms = timer.elapsed();
+    const double encodeFps = ms > 0 ? double(outFrames) * 1000.0 / double(ms) : 0;
+    const quint64 outKbps = ms > 0 ? outBytes * 8 / quint64(ms) : 0;
+    std::printf("结果：喂入 %d 帧 / 输出 %d 帧（IDR %d）/ 墙钟 %lldms → 编码吞吐 %.1f fps，"
+                "输出 %llu kbps，单帧最大 %ums\n",
+                N, outFrames, idrs, ms, encodeFps, outKbps, maxEncodeMs);
+    std::printf("判定：%s\n", encodeFps >= fps * 0.9 ? "可实时" : "不足实时（需降档或换后端）");
+    enc.close();
+    if (nv12Tex) nv12Tex->Release();
+    if (stagingTex) stagingTex->Release();
+    if (ctx) ctx->Release();
+    device->Release();
+}
+
 void testEncode(bool skip) {
     std::printf("\n== 硬件编码 ==\n");
     if (skip) {
@@ -5238,6 +5395,13 @@ int main(int argc, char* argv[]) {
     if (args.contains(QStringLiteral("--probe-mf"))) {
         probeMf();
         return 0;
+    }
+    // --encode-bench=3840x2160@60/50000：合成 NV12 编码吞吐采样（诊断用，不进默认门禁）
+    for (const QString& a : args) {
+        if (a.startsWith(QStringLiteral("--encode-bench="))) {
+            testEncodeBench(a.mid(15));
+            return 0;
+        }
     }
     const bool skipCapture = args.contains(QStringLiteral("--skip-capture"));
     const bool skipEncode = args.contains(QStringLiteral("--skip-encode"));
