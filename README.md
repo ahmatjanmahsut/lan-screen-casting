@@ -55,7 +55,8 @@
   - DLNA MediaRenderer：SSDP 发现 + AVTransport 控制 + 本机 HTTP（TCP 47828–47830）MPEG-TS 实时流（H.264 + AAC），投送主屏不需要开启副屏
   - AirPlay / 多屏互动设备：仍可发现，但不进首页列表（本期仅发现，暂不支持投送）
 - **「副屏」页**：虚拟副屏的输出档位（**自动（跟随电视）**/720p/1080p/1440p/**4K**）与旋转（0/90/180/270）、打开系统显示设置调位置（开关在首页）
-- **4K60 投屏**（Win 1.7.0 / TV 1.4.0 起）：TV 在 HELLO 上报屏幕最高显示模式（`display_mode` TLV）与硬解能力位
+- **4K60 投屏**（Win 1.7.0 / TV 1.4.0 起）：TV 在 HELLO 上报最高可投屏输出模式（`display_mode` TLV，硬解 4K 能力优先——
+  Android TV 的 UI 帧缓冲常固定 1080p，视频 overlay 平面可独立输出 4K）与硬解能力位
   （`RES_2160P`/`UHD_60`，按 `MediaCodecInfo.VideoCapabilities.areSizeAndRateSupported` 精确探测）；
   打开副屏开关时虚拟显示器自动按 TV 支持的最高分辨率设置（上限 3840×2160@60，VDD 模式表已含该档位）；
   TV 新增「原画 4K60」（50 Mbps）/「原画 4K30」（30 Mbps）画质档，4K 屏 + 硬解达标时默认选中；

@@ -337,7 +337,7 @@ body TLV：`0x0003` server_id、`0x0004` alias、`0x0001`/`0x0002` proto、`0x00
 - `HELLO` 带 `proto_min`/`proto_max`；服务端选最高共同版本；无交集 → `0x1001`。
 - 能力位（u64）：
   - bit0 H264_DEC，bit1 H265_DEC，bit2 H264_ENC，bit3 H265_ENC，bit4 AUDIO_OPUS，bit5 INPUT_GAMEPAD，bit6 CLIPBOARD，bit7 STATS_OVERLAY，bit8 RES_1440P，bit9 RES_2160P（硬解 3840x2160@30+，原预留名 RES_4K），bit10 LOW_LATENCY_DEC，bit11 MOUSE_MODE，bit12 UHD_60（硬解 3840x2160@60；原预留 WOL 从未实现，复用该位），bit13 MULTI_TARGET，bit14 HDR10，bit15 10BIT_DEC，bit16 PIN_PAIRING。
-- HELLO 可选携带 `display_mode`（0x002B，6B：u16 宽 || u16 高 || u16 刷新率）：TV 屏幕支持的最高显示模式。Windows 据此在用户开启副屏时把虚拟显示器设置为 TV 支持的最高分辨率（上限 3840x2160@60）。
+- HELLO 可选携带 `display_mode`（0x002B，6B：u16 宽 || u16 高 || u16 刷新率）：TV 最高可投屏输出模式——硬解支持 3840x2160@60/@30 时优先上报 4K（Android TV 的 UI 帧缓冲常固定 1080p，视频 overlay 平面可独立输出 4K），否则取屏幕支持模式最高档。Windows 据此在用户开启副屏时把虚拟显示器设置为 TV 支持的最高分辨率（上限 3840x2160@60）。
 - 未知 TLV 必须跳过；新增字段必须可选，旧端忽略后仍可工作。
 
 ## 13. 错误码
