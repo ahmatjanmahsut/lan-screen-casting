@@ -75,18 +75,15 @@ class QualityActivity : AppCompatActivity() {
     /** 惰性构建：避免在字段初始化阶段（主线程）枚举 MediaCodecList */
     private fun buildRows(): List<PresetRow> {
         val h265 = supportsH265()
+        // 4K 闸门只看硬解能力：TV UI 帧缓冲常 1080p，视频 overlay 平面仍可输出 4K
         val uhd60 = com.lanscreen.tv.media.DisplayCaps.hardwareSupports(3840, 2160, 60)
         val uhd30 = com.lanscreen.tv.media.DisplayCaps.hardwareSupports(3840, 2160, 30)
-        val display = com.lanscreen.tv.media.DisplayCaps.displayMode()
-        val display4k = display != null && display.width >= 3840 && display.height >= 2160
-        val recommendedId = QualityPresets.defaultPreset(h265,
-            uhd60 = display4k && uhd60, uhd30 = display4k && uhd30).id
+        val recommendedId = QualityPresets.defaultPreset(h265, uhd60 = uhd60, uhd30 = uhd30).id
         return buildList {
             for (p in QualityPresets.ALL) {
                 if (p.id == QualityPresets.AUTO.id) {
                     // 自动档：副标题展示当前能力解析出的实际档位
-                    val resolved = QualityPresets.defaultPreset(h265,
-                        uhd60 = display4k && uhd60, uhd30 = display4k && uhd30)
+                    val resolved = QualityPresets.defaultPreset(h265, uhd60 = uhd60, uhd30 = uhd30)
                     val rc = resolved.config
                     add(PresetRow(p.id, p.title,
                         "当前：${rc.width}×${rc.height} ${rc.fps}fps ${rc.bitrateKbps / 1000}Mbps" +

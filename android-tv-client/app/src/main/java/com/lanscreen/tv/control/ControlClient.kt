@@ -113,9 +113,9 @@ class ControlClient(
         )
     }
 
-    /** 屏幕最高显示模式（HELLO 0x002B 上报；探测失败为 null，省略该 TLV） */
+    /** 最高可投屏输出模式（HELLO 0x002B 上报；硬解 4K 优先于 UI 帧缓冲模式） */
     private val displayMode: com.lanscreen.tv.media.DisplayCaps.Mode? by lazy {
-        com.lanscreen.tv.media.DisplayCaps.displayMode()
+        com.lanscreen.tv.media.DisplayCaps.castMode()
     }
 
     private fun hwH264Supported(): Boolean = probeHardware("video/avc")

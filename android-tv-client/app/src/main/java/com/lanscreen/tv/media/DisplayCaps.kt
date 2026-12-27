@@ -54,6 +54,19 @@ object DisplayCaps {
     }
 
     /**
+     * 最高**可投屏输出**模式（HELLO 0x002B 上报，Windows 据此设置副屏分辨率）。
+     * Android TV 的 UI 帧缓冲常固定 1080p（Display.getSupportedModes 只返回 1080p），
+     * 但视频 overlay 平面可独立输出 4K——YouTube/Netflix 4K 即此路径。
+     * 因此以硬解能力为准：硬解 4K60 → 3840x2160@60；硬解 4K30 → @30；
+     * 都不支持才退回屏幕 UI 模式列表的最高档。
+     */
+    fun castMode(): Mode? {
+        if (hardwareSupports(3840, 2160, 60)) return Mode(3840, 2160, 60)
+        if (hardwareSupports(3840, 2160, 30)) return Mode(3840, 2160, 30)
+        return displayMode()
+    }
+
+    /**
      * 是否有**硬件**解码器支持 width x height @ fps（HEVC 优先，AVC 兜底）。
      * 用 MediaCodecInfo.VideoCapabilities.areSizeAndRateSupported 精确判定，
      * 而不是只看 supportedTypes（旧 probeHardwareDecoder 的粒度不足以判 4K60）。

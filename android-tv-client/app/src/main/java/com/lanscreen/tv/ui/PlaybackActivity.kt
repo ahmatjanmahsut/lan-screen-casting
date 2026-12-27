@@ -139,16 +139,13 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
     /** H.265 能力只探测一次（避免每 500ms 在主线程枚举 MediaCodecList） */
     private val supportsHevc: Boolean by lazy { VideoDecoder.probeHardwareDecoder("video/hevc") }
 
-    /** 4K 硬解能力与屏幕档位也只探测一次（默认画质档选择用） */
+    /** 4K 硬解能力只探测一次（默认画质档选择用）。
+     *  注意：不以 Display 模式闸门——TV UI 帧缓冲常 1080p，视频 overlay 平面仍可输出 4K。 */
     private val uhd60Cap: Boolean by lazy {
         com.lanscreen.tv.media.DisplayCaps.hardwareSupports(3840, 2160, 60)
     }
     private val uhd30Cap: Boolean by lazy {
         com.lanscreen.tv.media.DisplayCaps.hardwareSupports(3840, 2160, 30)
-    }
-    private val displayIs4k: Boolean by lazy {
-        val m = com.lanscreen.tv.media.DisplayCaps.displayMode()
-        m != null && m.width >= 3840 && m.height >= 2160
     }
 
     // 统计
@@ -489,12 +486,10 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
         val presetId = settings.qualityPresetId()
         // auto（默认）：按本机屏幕+硬解能力解析最高档（4K 屏+硬解 4K60 → 原画 4K60）
         val preset = if (presetId == QualityPresets.AUTO.id) {
-            QualityPresets.defaultPreset(supportsHevc,
-                uhd60 = displayIs4k && uhd60Cap, uhd30 = displayIs4k && uhd30Cap)
+            QualityPresets.defaultPreset(supportsHevc, uhd60 = uhd60Cap, uhd30 = uhd30Cap)
         } else {
             QualityPresets.ALL.firstOrNull { it.id == presetId }
-                ?: QualityPresets.defaultPreset(supportsHevc,
-                    uhd60 = displayIs4k && uhd60Cap, uhd30 = displayIs4k && uhd30Cap)
+                ?: QualityPresets.defaultPreset(supportsHevc, uhd60 = uhd60Cap, uhd30 = uhd30Cap)
         }
         var cfg = preset.config
         // 设置项"解码优先级"生效：非自动时覆盖预设 codec
