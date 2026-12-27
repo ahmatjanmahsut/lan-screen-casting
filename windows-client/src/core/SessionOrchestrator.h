@@ -103,14 +103,41 @@ public:
     bool releaseSecondaryDisplay(QString* error = nullptr);
     /** 非扩展状态自动关闭：没有设备处于扩展模式且虚拟屏空闲时释放虚拟屏 */
     bool autoReleaseSecondaryIfIdle(QString* error = nullptr);
-    /** 触发 LanScreen TV App 接收端：确保副屏启用 + 设备设扩展模式 + 发 tv-cast */
-    bool startLanScreenCast(const CastDevice& receiver, QString* error = nullptr);
-    /** 启动 DLNA 实时流投送（虚拟屏采集 + H264/TS/HTTP + AAC 音频 + AVTransport） */
-    bool startDlnaCast(const CastDevice& device, const StreamConfig& config,
+    /**
+     * 用户主动开关副屏（唯一的启用入口）：on=true 启用虚拟屏并记住用户意图；
+     * on=false 关闭并清除意图。投送/扩展模式都不会替用户开启副屏。
+     * size/rotationDegrees 有效时按它创建虚拟屏（副屏页选的输出档位/旋转）。
+     */
+    bool setSecondaryDisplayEnabled(bool on, QString* error = nullptr, const QSize& size = QSize(),
+                                    quint16 rotationDegrees = 0);
+    /** 用户是否主动开启了副屏（自动回收逻辑不会关闭用户开启的副屏） */
+    bool secondaryDisplayUserEnabled() const { return m_secondaryUserEnabled; }
+
+    /** 投送源：主屏（镜像本机主显示器）或 副屏（用户已开启的虚拟显示器） */
+    enum class CastSource { Primary, Secondary };
+    /** 触发 LanScreen TV App 接收端：按投送源设置设备模式（主屏=复制 / 副屏=扩展）+ 发 tv-cast */
+    bool startLanScreenCast(const CastDevice& receiver, CastSource source,
+                            QString* error = nullptr);
+    /** 启动 DLNA 实时流投送（主屏或副屏采集 + H264/TS/HTTP + AAC 音频 + AVTransport） */
+    bool startDlnaCast(const CastDevice& device, const StreamConfig& config, CastSource source,
                        QString* error = nullptr);
     void stopDlnaCast();
     bool isDlnaCasting() const;
     QString dlnaCastStatus() const;
+
+    /**
+     * PC 侧投送参数偏好：TV App 回连时按此钳制（分辨率覆盖 / 码率上限 / 音频开关）。
+     * DLNA 投送直接用调用方传入的 StreamConfig，不走这里。
+     */
+    struct CastPreference {
+        bool valid = false;
+        quint16 width = 0;            // 0 = 不覆盖
+        quint16 height = 0;           // 0 = 不覆盖
+        quint32 maxBitrateKbps = 0;   // 0 = 不限制
+        bool audio = true;            // false = 强制关闭音频
+    };
+    void setCastPreference(const QString& deviceId, const CastPreference& preference);
+    void clearCastPreference(const QString& deviceId);
 
     QVector<EncoderInfo> availableBackends(Codec codec = Codec::H264);
     /// 流配置协商（纯函数，便于自测）：数值钳制 + 按 TV caps / PC 硬件编码能力解析 codec。
@@ -228,6 +255,10 @@ private:
     QSize m_secondaryDesiredSize{1920, 1080};
     quint16 m_secondaryDesiredRotation = 0;
     bool m_secondaryConfigured = false;
+    /** 用户是否主动打开了副屏开关：true 时自动回收逻辑不得替用户关屏 */
+    bool m_secondaryUserEnabled = false;
+    /** deviceId → PC 侧投送参数偏好（TV App 回连时钳制分辨率/码率/音频） */
+    QHash<QString, CastPreference> m_castPrefs;
     /** 是否有设备（含未持久化偏好）处于扩展模式；用于非扩展自动关闭判定 */
     bool anyDeviceExtend() const;
     QString m_alias;

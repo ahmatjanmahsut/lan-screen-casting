@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(LanScreenWindowsClient VERSION 1.5.6 LANGUAGES CXX)
+project(LanScreenWindowsClient VERSION 1.6.0 LANGUAGES CXX)
 
 # ---------------------------------------------------------------------------
 # LanScreen Windows 客户端（Qt 6 + CMake + vcpkg）
@@ -82,6 +82,7 @@ set(LSC_CORE_SOURCES
     src/ui/CardList.cpp
     src/ui/OverlayDialog.cpp
     src/ui/Dialogs.cpp
+    src/ui/CastOptionsDialog.cpp
     src/ui/Fingerprint.cpp
     src/ui/WindowChrome.cpp
     src/ui/PlatformSettings.cpp

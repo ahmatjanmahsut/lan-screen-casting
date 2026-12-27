@@ -5,6 +5,7 @@
 
 #include "core/Types.h"
 #include "net/CastDiscovery.h"
+#include "ui/CastOptionsDialog.h"
 #include "ui/WindowChrome.h"
 
 #include <QSize>
@@ -78,7 +79,10 @@ private:
     void releaseSecondaryDisplay();
     void openSystemDisplaySettings();
     void scanCastDevices();
-    void castToSelected();
+    /** 首页点击设备/「投送参数…」：弹投送参数对话框（主屏/副屏、分辨率、码率、帧率、音频） */
+    void openCastOptions();
+    /** 按对话框选定的参数发起投送（DLNA 直接用参数；TV App 记为偏好，TV 回连时钳制） */
+    void castWithOptions(const CastDevice& device, const CastOptions& options);
     void stopDlnaCast();
     void applyQuality();
     void applyDisplayMode(int index);

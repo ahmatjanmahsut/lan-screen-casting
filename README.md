@@ -7,7 +7,7 @@
 
 | 端 | 版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.5.6` | [`LanScreen-Setup-1.5.6.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.5.6) |
+| Windows 服务端 | `1.6.0` | [`LanScreen-Setup-1.6.0.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.6.0) |
 | Android TV 客户端 | `1.3.2`（versionCode 30） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.3.2) |
 
 两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
@@ -40,10 +40,14 @@
 - 「复制 / 扩展」双显示模式：复制镜像主屏；扩展通过安装包内置的 IddCx 虚拟显示驱动（VDD）+ nefcon 创建真正的第二显示器，窗口可拖到 TV
 - 自动布局（右侧间隔 32 DIP，超 7680 换行），`layout.json` 持久化
 - 旋转 0/90/180/270 的鼠标坐标逆变换，投屏后键鼠定位不会偏
-- **「副屏」页（原「布局」页）**：UU 风格无线副屏——虚拟屏幕开关（默认关闭；设备页选择「扩展」时自动开启，退出软件时同步关闭）、分辨率（720p/1080p/1440p）与旋转、打开系统显示设置调位置；PC 主动扫描并投送：
-  - LanScreen TV App：PC 经 UDP 47825 发现并触发电视端前台接收服务，电视回连既有控制协议，副屏模式强制音频、关闭遥控器/鼠标/剪贴板输入回传（保留 NACK/关键帧/码率统计）
-  - DLNA MediaRenderer：SSDP 发现 + AVTransport 控制 + 本机 HTTP（TCP 47828–47830）MPEG-TS 实时流（H.264 + AAC）
-  - AirPlay / 多屏互动设备：局域网发现并列表展示（本期仅发现，暂不支持投送）
+- **首页「局域网设备」卡片**（Win 1.6.0 起）：直接列出扫描到的 **Android（LanScreen TV App）与 DLNA 客户端**，
+  卡片里带 **副屏开关**（默认关闭，只有你主动打开才启用虚拟显示器；投送/扩展模式都不会替你开屏）；
+  **点击设备**弹出投送参数对话框——投送源（主屏 / 副屏）、分辨率（1080p/720p/1440p）、码率（4/8/12/20 Mbps）、
+  帧率（30/60）、是否推送系统音频：
+  - LanScreen TV App：PC 经 UDP 47825 发现并触发电视端前台接收服务，电视回连既有控制协议；对话框选的分辨率/码率/音频作为 PC 侧偏好钳制（副屏模式关闭遥控器/鼠标/剪贴板输入回传，保留 NACK/关键帧/码率统计）
+  - DLNA MediaRenderer：SSDP 发现 + AVTransport 控制 + 本机 HTTP（TCP 47828–47830）MPEG-TS 实时流（H.264 + AAC），投送主屏不需要开启副屏
+  - AirPlay / 多屏互动设备：仍可发现，但不进首页列表（本期仅发现，暂不支持投送）
+- **「副屏」页**：虚拟副屏的输出档位（720p/1080p/1440p）与旋转（0/90/180/270）、打开系统显示设置调位置（开关在首页）
 
 **连接与安全**
 
@@ -120,10 +124,15 @@ TCL 等品牌电视的安装限制处理见 [`docs/tv-install-guide.md`](docs/tv
   当前 VDD 只提供 **1 块**虚拟屏——多台 TV 同时选「扩展」会共享这块屏。
 - **虚拟屏幕开关**：VDD 26.12.3 不支持 0 块屏（`<count>0</count>` 会被改回 1），因此关闭虚拟屏幕 =
   禁用 `Root\MttVDD` PnP 设备节点，由安装包注册的 LocalSystem 辅助服务 `lsc_vdd_helper.exe`
-  通过命名管道按需启用/停用。安装完成后默认关闭；「副屏」页开关与设备页「扩展/复制」联动；
-  没有设备处于扩展模式时自动关闭；退出软件时同步关闭。
+  通过命名管道按需启用/停用。安装完成后默认关闭；**开关在首页「局域网设备」卡片里**，
+  只有用户主动打开才启用（投送副屏、选择「扩展」都要求先打开开关，不会替你开屏），
+  用户打开的副屏不会被自动回收；退出软件时同步关闭。
   远程桌面（RDP）会话中不可用：虚拟屏幕只在本机控制台会话生效，RDP 桌面不包含本机/虚拟显示器；
   在 RDP 会话中开关会禁用并提示原因。
+- **挂到桌面（Win 1.6.0 修复）**：设备启用后驱动会创建显示器，但 Windows 不一定把它并入桌面拓扑
+  （拓扑库里该输出被记为“未连接/已关闭”时不会自动扩展），表现为「副屏打开失败：虚拟屏未出现」。
+  现在启用后若枚举不到虚拟屏，会显式套用一次扩展拓扑（CCD `SetDisplayConfig(SDC_TOPOLOGY_EXTEND)`，
+  失败回退系统自带 `DisplaySwitch.exe /extend`），再判定成功。
 
 虚拟显示驱动技术与 [Virtual-Display-Driver](https://github.com/itsmikethetech/Virtual-Display-Driver)
 同源，`scripts/prepare-driver-payload.ps1` 负责在 CI 里准备驱动载荷。

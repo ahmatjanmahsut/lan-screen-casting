@@ -533,8 +533,101 @@ QWidget* MainWindow::buildDevicesPage() {
         }
     });
 
-    return buildPage(QStringLiteral("设备"), QStringLiteral("已配对与最近连接的电视"), body,
-                     refresh);
+    // ---- 卡片：局域网设备（扫描到的 Android / DLNA 客户端）+ 副屏开关 ----
+    // 放在页面最上面：首页就是"看到设备 → 点设备 → 选参数 → 投送"。
+    auto* castCard = makeCard(body);
+    auto* castLayout = static_cast<QVBoxLayout*>(castCard->layout());
+    castLayout->addWidget(makeLabel(QStringLiteral("局域网设备"), QStringLiteral("SectionTitle"),
+                                    TypeToken::Section, 600, castCard));
+    auto* castDesc = makeLabel(
+        QStringLiteral("扫描局域网内的接收端：LanScreen TV App（Android 电视）与 DLNA 电视。"
+                       "点击设备选择投送参数（主屏/副屏、分辨率、码率、音频）。"),
+        QStringLiteral("Caption"), TypeToken::Caption, 400, castCard);
+    castDesc->setWordWrap(true);
+    castLayout->addWidget(castDesc);
+
+    // 副屏开关：默认关闭，只有用户主动打开才启用虚拟显示器（投送副屏的前提）。
+    auto* vddRow = new QWidget(castCard);
+    auto* vddLayout = new QHBoxLayout(vddRow);
+    vddLayout->setContentsMargins(0, 0, 0, 0);
+    vddLayout->setSpacing(Theme::Metrics::InlineGap);
+    vddLayout->addWidget(makeLabel(QStringLiteral("副屏（虚拟显示器）"), QStringLiteral("Value"),
+                                   TypeToken::Body, 600, vddRow));
+    vddLayout->addStretch(1);
+    m_vddSwitch = new ToggleSwitch(vddRow);
+    m_vddSwitch->setChecked(false);
+    vddLayout->addWidget(m_vddSwitch);
+    castLayout->addWidget(vddRow);
+    connect(m_vddSwitch, &QAbstractButton::toggled, this, [this](bool on) {
+        if (m_syncingVddSwitch || m_secondaryBusy) return;
+        if (on) applySecondaryDisplay();
+        else releaseSecondaryDisplay();
+    });
+
+    m_secondaryStatusLabel = makeLabel(QStringLiteral("—"), QStringLiteral("Caption"),
+                                       TypeToken::Body, 600, castCard);
+    m_secondaryStatusLabel->setWordWrap(true);
+    castLayout->addWidget(m_secondaryStatusLabel);
+
+    m_castStack = new QStackedWidget(castCard);
+    m_castList = new QListWidget(m_castStack);
+    m_castList->setObjectName(QStringLiteral("CardList"));
+    m_castList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_castList->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_castList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_castList->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    m_castList->setFrameShape(QFrame::NoFrame);
+    m_castList->setUniformItemSizes(true);
+    m_castList->setMouseTracking(true);
+    m_castList->setItemDelegate(
+        m_castDelegate = new CardListDelegate(CardListMode::Device, m_castList));
+    m_castList->setMaximumHeight(int(Theme::Metrics::RowHeight * 4.5));
+
+    m_castEmpty = new EmptyState(
+        QStringLiteral("没有发现可投送的设备"),
+        QStringLiteral("点击「扫描设备」搜索局域网内的 Android 电视 / DLNA 接收端。"),
+        QStringLiteral("扫描设备"), m_castStack);
+    m_castEmpty->onAction = [this]() { scanCastDevices(); };
+
+    m_castStack->addWidget(m_castList);
+    m_castStack->addWidget(m_castEmpty);
+    castLayout->addWidget(m_castStack);
+
+    auto* castActions = new QWidget(castCard);
+    auto* castActionLayout = new QHBoxLayout(castActions);
+    castActionLayout->setContentsMargins(0, 0, 0, 0);
+    castActionLayout->setSpacing(Theme::Metrics::InlineGap);
+    m_castBtn = makeButton(QStringLiteral("投送参数…"), "Primary", castActions);
+    m_stopDlnaBtn = makeButton(QStringLiteral("停止 DLNA 投送"), "Danger", castActions);
+    m_scanCastBtn = makeButton(QStringLiteral("扫描设备"), "Secondary", castActions);
+    castActionLayout->addWidget(m_castBtn);
+    castActionLayout->addWidget(m_stopDlnaBtn);
+    castActionLayout->addStretch(1);
+    castActionLayout->addWidget(m_scanCastBtn);
+    castLayout->addWidget(castActions);
+
+    m_castHint = makeLabel(
+        QStringLiteral("提示：点击列表里的设备即可选择投送参数；投送主屏不需要开启副屏，"
+                       "投送副屏需要先打开上面的副屏开关。"),
+        QStringLiteral("Muted"), TypeToken::Caption, 400, castCard);
+    m_castHint->setWordWrap(true);
+    castLayout->addWidget(m_castHint);
+
+    connect(m_scanCastBtn, &QPushButton::clicked, this, &MainWindow::scanCastDevices);
+    connect(m_castBtn, &QPushButton::clicked, this, &MainWindow::openCastOptions);
+    connect(m_stopDlnaBtn, &QPushButton::clicked, this, &MainWindow::stopDlnaCast);
+    connect(m_castList, &QListWidget::itemSelectionChanged, this,
+            &MainWindow::updateSecondaryActions);
+    connect(m_castList, &QListWidget::itemClicked, this,
+            [this](QListWidgetItem*) { openCastOptions(); });
+    connect(m_castList, &QListWidget::itemActivated, this,
+            [this](QListWidgetItem*) { openCastOptions(); });
+
+    layout->insertWidget(0, castCard);
+
+    return buildPage(QStringLiteral("设备"),
+                     QStringLiteral("扫描到的 Android / DLNA 客户端与已配对的电视"),
+                     makeScrollArea(body, nullptr), refresh);
 }
 
 // ---------------------------------------------------------------- W2 副屏
@@ -559,37 +652,14 @@ QWidget* MainWindow::buildSecondaryPage() {
         return card;
     };
 
-    // ---- 卡片 1：虚拟副屏 ----
+    // ---- 卡片：虚拟副屏（开关在首页「局域网设备」卡片里）----
     auto* vddCard = addCard(
         QStringLiteral("虚拟副屏"),
-        QStringLiteral("在系统里创建一块虚拟显示器作为第二屏；默认关闭，在设备页选择「扩展」"
-                       "时会自动开启，关闭软件时同步关闭。位置与布局方向请在系统显示设置里"
-                       "拖动虚拟屏，画质在「画质」页设置。"));
+        QStringLiteral("虚拟显示器作为第二屏：开关在首页「局域网设备」卡片里，默认关闭，"
+                       "只有你主动打开才会启用，关闭软件时同步关闭。这里调整它的输出档位与"
+                       "旋转；位置与布局方向请在系统显示设置里拖动虚拟屏。"));
     {
         auto* cardLayout = static_cast<QVBoxLayout*>(vddCard->layout());
-        auto* toggleRow = new QWidget(vddCard);
-        auto* toggleLayout = new QHBoxLayout(toggleRow);
-        toggleLayout->setContentsMargins(0, 0, 0, 0);
-        toggleLayout->setSpacing(Theme::Metrics::InlineGap);
-        toggleLayout->addWidget(
-            makeLabel(QStringLiteral("虚拟屏幕"), QStringLiteral("Value"), TypeToken::Body,
-                      600, toggleRow));
-        toggleLayout->addStretch(1);
-        m_vddSwitch = new ToggleSwitch(toggleRow);
-        m_vddSwitch->setChecked(false);
-        toggleLayout->addWidget(m_vddSwitch);
-        cardLayout->addWidget(toggleRow);
-        connect(m_vddSwitch, &QAbstractButton::toggled, this, [this](bool on) {
-            if (m_syncingVddSwitch || m_secondaryBusy) return;
-            if (on) applySecondaryDisplay();
-            else releaseSecondaryDisplay();
-        });
-
-        m_secondaryStatusLabel = makeLabel(QStringLiteral("—"), QStringLiteral("Caption"),
-                                           TypeToken::Body, 600, vddCard);
-        m_secondaryStatusLabel->setWordWrap(true);
-        cardLayout->addWidget(m_secondaryStatusLabel);
-
         auto* resolutionRow = new QWidget(vddCard);
         auto* resolutionLayout = new QHBoxLayout(resolutionRow);
         resolutionLayout->setContentsMargins(0, 0, 0, 0);
@@ -651,65 +721,8 @@ QWidget* MainWindow::buildSecondaryPage() {
                 &MainWindow::openSystemDisplaySettings);
     }
 
-    // ---- 卡片 2：投送到电视 ----
-    auto* castCard = addCard(
-        QStringLiteral("投送到电视"),
-        QStringLiteral("扫描局域网内的接收端：LanScreen TV App 触发电视回连（首次需在电视端"
-                       "确认配对），DLNA 设备走实时流投送；AirPlay/多屏互动本期仅发现。"));
-    {
-        auto* cardLayout = static_cast<QVBoxLayout*>(castCard->layout());
-        m_castStack = new QStackedWidget(castCard);
-        m_castList = new QListWidget(m_castStack);
-        m_castList->setObjectName(QStringLiteral("CardList"));
-        m_castList->setSelectionMode(QAbstractItemView::SingleSelection);
-        m_castList->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        m_castList->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        m_castList->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
-        m_castList->setFrameShape(QFrame::NoFrame);
-        m_castList->setUniformItemSizes(true);
-        m_castList->setMouseTracking(true);
-        m_castList->setItemDelegate(
-            m_castDelegate = new CardListDelegate(CardListMode::Device, m_castList));
-        m_castList->setMaximumHeight(int(Theme::Metrics::RowHeight * 4.5));
-
-        m_castEmpty = new EmptyState(
-            QStringLiteral("没有发现可投送的设备"),
-            QStringLiteral("点击「扫描设备」搜索局域网内的电视 / DLNA 接收端。"),
-            QStringLiteral("扫描设备"), m_castStack);
-        m_castEmpty->onAction = [this]() { scanCastDevices(); };
-
-        m_castStack->addWidget(m_castList);
-        m_castStack->addWidget(m_castEmpty);
-        cardLayout->addWidget(m_castStack);
-
-        auto* actions = new QWidget(castCard);
-        auto* actionLayout = new QHBoxLayout(actions);
-        actionLayout->setContentsMargins(0, 0, 0, 0);
-        actionLayout->setSpacing(Theme::Metrics::InlineGap);
-        m_castBtn = makeButton(QStringLiteral("投送到选中设备"), "Primary", actions);
-        m_stopDlnaBtn = makeButton(QStringLiteral("停止 DLNA 投送"), "Danger", actions);
-        m_scanCastBtn = makeButton(QStringLiteral("扫描设备"), "Secondary", actions);
-        actionLayout->addWidget(m_castBtn);
-        actionLayout->addWidget(m_stopDlnaBtn);
-        actionLayout->addStretch(1);
-        actionLayout->addWidget(m_scanCastBtn);
-        cardLayout->addWidget(actions);
-
-        m_castHint = makeLabel(
-            QStringLiteral("提示：投送会自动开启虚拟屏幕，退出软件时自动关闭；DLNA 投送按虚拟副屏分辨率输出。"),
-            QStringLiteral("Muted"), TypeToken::Caption, 400, castCard);
-        m_castHint->setWordWrap(true);
-        cardLayout->addWidget(m_castHint);
-
-        connect(m_scanCastBtn, &QPushButton::clicked, this, &MainWindow::scanCastDevices);
-        connect(m_castBtn, &QPushButton::clicked, this, &MainWindow::castToSelected);
-        connect(m_stopDlnaBtn, &QPushButton::clicked, this, &MainWindow::stopDlnaCast);
-        connect(m_castList, &QListWidget::itemSelectionChanged, this,
-                &MainWindow::updateSecondaryActions);
-    }
-
     return buildPage(QStringLiteral("副屏"),
-                     QStringLiteral("把电视变成电脑的无线第二屏（画面 + 音频，仅显示）"),
+                     QStringLiteral("虚拟副屏的输出档位与旋转（开关在首页「局域网设备」卡片里）"),
                      makeScrollArea(content, nullptr));
 }
 
@@ -928,7 +941,7 @@ QWidget* MainWindow::buildSettingsPage() {
 #ifdef LSC_APP_VERSION
     const QString appVersion = QStringLiteral(LSC_APP_VERSION);
 #else
-    const QString appVersion = QStringLiteral("1.5.6");
+    const QString appVersion = QStringLiteral("1.6.0");
 #endif
     auto* versionValue =
         makeLabel(appVersion, QStringLiteral("Value"), TypeToken::Body, 600);
@@ -1105,6 +1118,11 @@ void MainWindow::refreshCastList() {
         m_castList->clear();
         const QVector<CastDevice> devices = m_orchestrator->castDiscovery()->devices();
         for (const CastDevice& device : devices) {
+            // 首页只列可投送的客户端：Android（LanScreen TV App）与 DLNA 接收端；
+            // AirPlay / 多屏互动本期仅发现、不可投送，不进首页列表。
+            if (device.kind != CastKind::LanScreenTv && device.kind != CastKind::DlnaRenderer) {
+                continue;
+            }
             auto* item = new QListWidgetItem(m_castList);
             item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
             item->setData(RoleId, device.id);
@@ -1313,24 +1331,16 @@ void MainWindow::applyDisplayMode(int index) {
 
     const bool streaming = m_orchestrator->isDeviceStreaming(id);
 
-    // 用户选择「扩展」→ 立即开启虚拟屏幕；非扩展状态默认关闭。
-    if (mode == SessionOrchestrator::DisplayMode::Extend) {
-        m_secondaryBusy = true;
-        updateSecondaryActions();
-        setStatusText(QStringLiteral("正在开启虚拟屏幕…"));
-        QString vddError;
-        const bool vddOk = m_orchestrator->ensureSecondaryDisplay(
-            selectedVddSize(), selectedVddRotation(), &vddError);
-        m_secondaryBusy = false;
-        refreshSecondary();
-        if (!vddOk) {
-            m_modeHint->setText(QStringLiteral("启用虚拟屏幕失败：%1").arg(vddError));
-            MessageDialog::present(this, QStringLiteral("无法切换到扩展模式"),
-                                   QStringLiteral("%1\n\n已保持原显示模式。").arg(vddError),
-                                   Token::Warn);
-            refreshDisplayMode();
-            return;
-        }
+    // 扩展模式要求副屏已经由用户在首页开关打开（投送/扩展模式都不再替用户开屏）。
+    if (mode == SessionOrchestrator::DisplayMode::Extend &&
+        !m_orchestrator->secondaryDisplayEnabled()) {
+        m_modeHint->setText(QStringLiteral("扩展模式需要先在首页打开「副屏」开关。"));
+        MessageDialog::present(this, QStringLiteral("无法切换到扩展模式"),
+                               QStringLiteral("虚拟副屏未开启：请先在首页打开「副屏」开关，"
+                                              "再选择扩展模式。\n\n已保持原显示模式。"),
+                               Token::Warn);
+        refreshDisplayMode();
+        return;
     }
 
     // 设备未串流：只记偏好，立即生效于下次串流
@@ -1378,8 +1388,9 @@ void MainWindow::applySecondaryDisplay() {
     m_secondaryBusy = true;
     updateSecondaryActions();
     QString error;
-    const bool ok = m_orchestrator->ensureSecondaryDisplay(selectedVddSize(),
-                                                           selectedVddRotation(), &error);
+    // 用户主动打开首页的副屏开关：这是唯一的启用入口（投送/扩展模式都不会替用户开屏）。
+    const bool ok = m_orchestrator->setSecondaryDisplayEnabled(true, &error, selectedVddSize(),
+                                                              selectedVddRotation());
     m_secondaryBusy = false;
     if (ok) {
         refreshSecondary();
@@ -1418,7 +1429,7 @@ void MainWindow::releaseSecondaryDisplay() {
     m_secondaryBusy = true;
     updateSecondaryActions();
     QString error;
-    const bool ok = m_orchestrator->releaseSecondaryDisplay(&error);
+    const bool ok = m_orchestrator->setSecondaryDisplayEnabled(false, &error);
     m_secondaryBusy = false;
     if (ok) {
         refreshSecondary();
@@ -1448,7 +1459,7 @@ void MainWindow::scanCastDevices() {
     updateSecondaryActions();
 }
 
-void MainWindow::castToSelected() {
+void MainWindow::openCastOptions() {
     if (!m_orchestrator || m_secondaryBusy) return;
     const CastDevice device = selectedCastDevice();
     if (device.id.isEmpty()) {
@@ -1464,60 +1475,72 @@ void MainWindow::castToSelected() {
                                Token::Warn);
         return;
     }
+    const QString detail =
+        device.kind == CastKind::LanScreenTv
+            ? QStringLiteral("LanScreen TV App（Android 电视）· %1").arg(device.host)
+            : QStringLiteral("DLNA 接收端 · %1").arg(device.host);
+    CastOptionsDialog dialog(this, device.name.isEmpty() ? device.host : device.name, detail,
+                             m_orchestrator->secondaryDisplayEnabled());
+    if (dialog.exec() != QDialog::Accepted) return;
+    castWithOptions(device, dialog.options());
+}
+
+void MainWindow::castWithOptions(const CastDevice& device, const CastOptions& options) {
+    if (!m_orchestrator || m_secondaryBusy) return;
+    // 副屏只由首页开关启用：选了副屏但没开 → 明确提示，绝不替用户开屏。
+    if (options.secondary && !m_orchestrator->secondaryDisplayEnabled()) {
+        setStatusText(QStringLiteral("副屏未开启，无法投送副屏"));
+        MessageDialog::present(this, QStringLiteral("副屏未开启"),
+                               QStringLiteral("投送副屏需要先在首页打开「副屏」开关；"
+                                              "也可以改选投送主屏。"),
+                               Token::Warn);
+        return;
+    }
+    const auto source = options.secondary ? SessionOrchestrator::CastSource::Secondary
+                                          : SessionOrchestrator::CastSource::Primary;
 
     m_secondaryBusy = true;
     updateSecondaryActions();
 
-    // 先确保虚拟副屏已启用（两种接收端都采集这块屏）。
     QString error;
-    if (!m_orchestrator->ensureSecondaryDisplay(selectedVddSize(), selectedVddRotation(),
-                                                &error)) {
-        m_secondaryBusy = false;
-        setStatusText(QStringLiteral("副屏启用失败，投送未开始"));
-        MessageDialog::present(this, QStringLiteral("副屏启用失败"),
-                               error.isEmpty() ? QStringLiteral("虚拟副屏创建失败，请确认已安装"
-                                                               "虚拟显示驱动。")
-                                               : error,
-                               Token::Warn);
-        updateSecondaryActions();
-        return;
-    }
-
     bool ok = false;
     if (device.kind == CastKind::LanScreenTv) {
-        ok = m_orchestrator->startLanScreenCast(device, &error);
+        // TV App：PC 只触发电视回连并记下参数偏好（分辨率/码率/音频在 TV 回连协商时钳制）。
+        SessionOrchestrator::CastPreference preference;
+        preference.valid = true;
+        preference.width = quint16(options.width);
+        preference.height = quint16(options.height);
+        preference.maxBitrateKbps = options.bitrateKbps;
+        preference.audio = options.audio;
+        m_orchestrator->setCastPreference(device.id, preference);
+        ok = m_orchestrator->startLanScreenCast(device, source, &error);
         if (ok) {
             setStatusText(QStringLiteral("已通知电视 %1，等待电视连接（首次需在电视端确认配对）")
                               .arg(device.name.isEmpty() ? device.host : device.name));
         }
     } else if (device.kind == CastKind::DlnaRenderer) {
-        // DLNA 实时流：按虚拟副屏实际桌面分辨率输出；码率按档位分档，音频走 AAC。
-        // 旋转 90/270 时虚拟屏桌面几何宽高与所选分辨率互换
-        // （WindowsVirtualDisplayProvider::rotationSwapsAxes），编码尺寸必须同步
-        // 转置，否则采集帧会被缩放到错误宽高（画面拉伸/方向错误）。
-        const QSize baseSize = selectedVddSize();
-        QSize outSize = baseSize;
-        const quint16 rot = selectedVddRotation();
-        if (WindowsVirtualDisplayProvider::rotationSwapsAxes(rot)) outSize.transpose();
         StreamConfig config = m_defaultConfig;
         config.codec = Codec::H264;
-        config.width = quint16(outSize.width());
-        config.height = quint16(outSize.height());
-        config.fps = 30;
-        // 码率按转置前的档位主尺寸分档，保证 720p=6Mbps / 1080p=12Mbps / 1440p=20Mbps
-        // 不因旋转而漂移（转置只交换宽高，像素面积不变）。
-        config.bitrateKbps = baseSize.width() >= 2560 ? 20000
-                             : baseSize.width() >= 1920 ? 12000
-                                                        : 6000;
+        config.width = quint16(options.width);
+        config.height = quint16(options.height);
+        config.fps = quint8(options.fps);
+        config.bitrateKbps = options.bitrateKbps;
         config.gopMs = 2000;
         config.quality = 3;
-        config.audio = true;
-        ok = m_orchestrator->startDlnaCast(device, config, &error);
+        config.audio = options.audio;
+        // 副屏旋转 90/270 时桌面几何宽高与未旋转模式互换，编码尺寸必须同步转置；
+        // 主屏不旋转，不需要处理。
+        if (options.secondary &&
+            WindowsVirtualDisplayProvider::rotationSwapsAxes(selectedVddRotation())) {
+            std::swap(config.width, config.height);
+        }
+        ok = m_orchestrator->startDlnaCast(device, config, source, &error);
         if (ok) {
             m_dlnaCastingDeviceId = device.id;
-            // 状态文案写实际输出（采集/编码）分辨率：旋转 90/270 时与所选档位宽高互换。
-            setStatusText(QStringLiteral("DLNA 投送已开始：%1 · 输出 %2x%3")
-                              .arg(device.name.isEmpty() ? device.host : device.name)
+            setStatusText(QStringLiteral("DLNA 投送已开始：%1 · %2 · 输出 %3x%4")
+                              .arg(device.name.isEmpty() ? device.host : device.name,
+                                   options.secondary ? QStringLiteral("副屏")
+                                                     : QStringLiteral("主屏"))
                               .arg(config.width)
                               .arg(config.height));
         }
@@ -1526,12 +1549,8 @@ void MainWindow::castToSelected() {
     }
 
     m_secondaryBusy = false;
-    if (!ok) {
-        // 投送失败且没有设备处于扩展模式时，不留下刚被投送流程打开的虚拟屏幕。
-        m_orchestrator->autoReleaseSecondaryIfIdle();
-        if (!error.isEmpty()) {
-            MessageDialog::present(this, QStringLiteral("投送失败"), error, Token::Warn);
-        }
+    if (!ok && !error.isEmpty()) {
+        MessageDialog::present(this, QStringLiteral("投送失败"), error, Token::Warn);
     }
     refreshSecondary();
     refreshCastList();

@@ -111,7 +111,9 @@ bool SessionOrchestrator::init(const QString& layoutPath, QString* error) {
     m_virtualDisplay = std::make_shared<WindowsVirtualDisplayProvider>();
     m_targets->setVirtualDisplayProvider(m_virtualDisplay);
     // 非扩展状态默认关闭虚拟屏幕：安装后/上次异常退出后残留的设备都在启动时关闭，
-    // 只有用户选择“扩展”模式或手动打开开关时才启用。
+    // 只有用户在首页打开「副屏」开关时才启用。
+    m_secondaryUserEnabled = false;
+    m_castPrefs.clear();
     if (m_virtualDisplay->isAvailable()) {
         QString vddOffError;
         if (!m_virtualDisplay->setEnabled(false, &vddOffError)) {
@@ -255,6 +257,7 @@ void SessionOrchestrator::shutdown() {
     if (m_control) m_control->stop();
     if (m_capture) m_capture->stopAll();
     // 软件关闭时同步关闭虚拟屏幕：等待设备禁用完成再退出，避免留下一块幽灵显示器。
+    m_secondaryUserEnabled = false;
     if (m_virtualDisplay && m_virtualDisplay->isAvailable()) {
         QString vddOffError;
         if (m_virtualDisplay->setEnabled(false, &vddOffError)) {
@@ -407,18 +410,15 @@ bool SessionOrchestrator::applyDisplayMode(const QString& deviceId, DisplayMode 
     if (!m_targets) {
         return fail(QStringLiteral("编排器未初始化，无法切换显示模式"));
     }
-    // 扩展模式需要虚拟显示驱动；未装驱动直接拒绝（不落入半切换状态）
+    // 扩展模式需要虚拟显示驱动；未装驱动直接拒绝（不落入半切换状态）。
+    // 副屏只由用户在首页的开关启用：这里不再替用户开屏，未开启就明确拒绝。
     if (mode == DisplayMode::Extend) {
         QString status;
         if (!m_targets->virtualDisplayAvailable(&status)) {
             return fail(status);
         }
-        // 用户选择“屏幕扩展”时立即开启虚拟屏幕（非扩展状态默认关闭）。
-        if (m_virtualDisplay) {
-            const QSize want = m_secondaryConfigured ? m_secondaryDesiredSize : QSize(1920, 1080);
-            const quint16 rot = m_secondaryConfigured ? m_secondaryDesiredRotation
-                                                      : m_virtualDisplay->desiredRotation();
-            if (!ensureSecondaryDisplay(want, rot, error)) return false;
+        if (m_virtualDisplay && !m_virtualDisplay->isEnabled()) {
+            return fail(QStringLiteral("虚拟副屏未开启：请先在首页打开「副屏」开关，再选择扩展模式。"));
         }
     }
 
@@ -572,6 +572,8 @@ bool SessionOrchestrator::anyDeviceExtend() const {
 bool SessionOrchestrator::autoReleaseSecondaryIfIdle(QString* error) {
     if (error) error->clear();
     if (!m_virtualDisplay || !m_virtualDisplay->isEnabled()) return true;
+    // 用户主动打开了首页的「副屏」开关：这是用户的显式选择，自动回收不得替用户关屏。
+    if (m_secondaryUserEnabled) return true;
     // 仍有设备处于扩展模式：虚拟屏幕是用户选择的结果，保持开启。
     if (anyDeviceExtend()) return true;
     {
@@ -581,6 +583,49 @@ bool SessionOrchestrator::autoReleaseSecondaryIfIdle(QString* error) {
     // releaseSecondaryDisplay 自己还会校验是否有 StreamGroup 仍在使用虚拟屏；
     // 被占用时返回 false，虚拟屏保留（符合“正在投屏不能直接拆屏”的约束）。
     return releaseSecondaryDisplay(error);
+}
+
+bool SessionOrchestrator::setSecondaryDisplayEnabled(bool on, QString* error, const QSize& size,
+                                                    quint16 rotationDegrees) {
+    auto fail = [error](const QString& text) {
+        if (error) *error = text;
+        return false;
+    };
+    if (!m_virtualDisplay) return fail(QStringLiteral("虚拟显示驱动未初始化"));
+    if (on) {
+        if (!m_virtualDisplay->isAvailable()) return fail(m_virtualDisplay->unavailableReason());
+        if (WindowsVirtualDisplayProvider::isRemoteSession()) {
+            return fail(QStringLiteral("当前为远程桌面（RDP）会话：虚拟屏幕只在电脑本机控制台生效，"
+                                      "请在电脑本地登录后再打开副屏开关。"));
+        }
+        // 调用方给了明确档位/旋转（副屏页的选择）就用它，否则沿用上次配置或 1080p/0°。
+        QSize want = m_secondaryConfigured ? m_secondaryDesiredSize : QSize(1920, 1080);
+        quint16 rot = m_secondaryConfigured ? m_secondaryDesiredRotation : 0;
+        if (size.isValid() && size.width() >= 16 && size.height() >= 16) {
+            want = size;
+            rot = rotationDegrees;
+        }
+        if (!ensureSecondaryDisplay(want, rot, error)) return false;
+        m_secondaryUserEnabled = true;
+        qCInfo(lcOrchestrator).noquote() << QStringLiteral("用户开启副屏：虚拟屏幕已启用");
+        if (error) error->clear();
+        return true;
+    }
+    if (!releaseSecondaryDisplay(error)) return false;
+    m_secondaryUserEnabled = false;
+    qCInfo(lcOrchestrator).noquote() << QStringLiteral("用户关闭副屏：虚拟屏幕已停用");
+    if (error) error->clear();
+    return true;
+}
+
+void SessionOrchestrator::setCastPreference(const QString& deviceId,
+                                            const CastPreference& preference) {
+    if (deviceId.isEmpty()) return;
+    m_castPrefs.insert(deviceId, preference);
+}
+
+void SessionOrchestrator::clearCastPreference(const QString& deviceId) {
+    m_castPrefs.remove(deviceId);
 }
 
 bool SessionOrchestrator::ensureSecondaryDisplay(const QSize& size, quint16 rotationDegrees,
@@ -645,7 +690,8 @@ bool SessionOrchestrator::releaseSecondaryDisplay(QString* error) {
     return true;
 }
 
-bool SessionOrchestrator::startLanScreenCast(const CastDevice& receiver, QString* error) {
+bool SessionOrchestrator::startLanScreenCast(const CastDevice& receiver, CastSource source,
+                                            QString* error) {
     auto fail = [error](const QString& text) {
         if (error) *error = text;
         return false;
@@ -656,16 +702,18 @@ bool SessionOrchestrator::startLanScreenCast(const CastDevice& receiver, QString
     if (receiver.id.isEmpty() || receiver.host.isEmpty()) {
         return fail(QStringLiteral("接收端信息不完整（缺少 deviceId 或地址）"));
     }
-    if (!m_virtualDisplay) return fail(QStringLiteral("虚拟显示驱动未初始化"));
     if (!m_castDiscovery) return fail(QStringLiteral("发现服务未初始化"));
     if (!m_control || !m_control->isListening()) {
         return fail(QStringLiteral("控制服务未启动（请先启动网络）"));
     }
-    if (!m_virtualDisplay->isEnabled()) {
-        const QSize want = m_secondaryConfigured ? m_secondaryDesiredSize : QSize(1920, 1080);
-        const quint16 rot = m_secondaryConfigured ? m_secondaryDesiredRotation
-                                                  : m_virtualDisplay->desiredRotation();
-        if (!ensureSecondaryDisplay(want, rot, error)) return false;
+    // 副屏只由用户开关启用：投送副屏要求虚拟屏已经开着（不再替用户开屏）；
+    // 投送主屏完全不碰虚拟显示驱动。
+    if (source == CastSource::Secondary) {
+        if (!m_virtualDisplay) return fail(QStringLiteral("虚拟显示驱动未初始化"));
+        if (!m_virtualDisplay->isEnabled() ||
+            m_virtualDisplay->virtualMonitor().deviceName.isEmpty()) {
+            return fail(QStringLiteral("虚拟副屏未开启：请先在首页打开「副屏」开关，再投送副屏。"));
+        }
     }
     const QString localIp = CastDiscovery::localIpv4For(receiver.host);
     {
@@ -675,7 +723,12 @@ bool SessionOrchestrator::startLanScreenCast(const CastDevice& receiver, QString
             return fail(QStringLiteral("无法确定本机局域网 IP 地址（%1）").arg(localIp));
         }
     }
-    setDeviceMode(receiver.id, DisplayMode::Extend);
+    // 投送源 → 设备显示模式：主屏=复制（镜像），副屏=扩展（虚拟屏）。
+    const DisplayMode wantMode =
+        source == CastSource::Secondary ? DisplayMode::Extend : DisplayMode::Mirror;
+    const bool hadOverride = m_deviceModeOverride.contains(receiver.id);
+    const DisplayMode oldMode = displayMode(receiver.id);
+    setDeviceMode(receiver.id, wantMode);
     QString pcName = m_alias;
     if (pcName.isEmpty()) pcName = QHostInfo::localHostName();
     if (pcName.isEmpty()) pcName = QStringLiteral("LanScreen-PC");
@@ -684,16 +737,19 @@ bool SessionOrchestrator::startLanScreenCast(const CastDevice& receiver, QString
     const bool triggered = m_castDiscovery->triggerLanScreenTv(
         receiver, localIp, m_control->port(), pcName, pcIdHex, error);
     if (!triggered) {
-        // 触发失败：不留下“扩展模式 + 虚拟屏幕常开”的半状态
-        m_deviceModeOverride.remove(receiver.id);
-        if (m_registry) m_registry->setExtendMode(receiver.id, false);
-        autoReleaseSecondaryIfIdle();
+        // 触发失败：恢复之前的显示模式偏好，不留半状态（投送流程不再替用户开副屏，无需回收）。
+        if (hadOverride) {
+            m_deviceModeOverride.insert(receiver.id, oldMode);
+        } else {
+            m_deviceModeOverride.remove(receiver.id);
+        }
+        if (m_registry) m_registry->setExtendMode(receiver.id, oldMode == DisplayMode::Extend);
     }
     return triggered;
 }
 
 bool SessionOrchestrator::startDlnaCast(const CastDevice& device, const StreamConfig& config,
-                                        QString* error) {
+                                        CastSource source, QString* error) {
     auto fail = [error](const QString& text) {
         if (error) *error = text;
         return false;
@@ -707,23 +763,33 @@ bool SessionOrchestrator::startDlnaCast(const CastDevice& device, const StreamCo
          controlUrl.scheme() != QLatin1String("https"))) {
         return fail(QStringLiteral("DLNA 控制地址无效：%1").arg(device.controlUrl));
     }
-    if (!m_virtualDisplay) return fail(QStringLiteral("虚拟显示驱动未初始化"));
     if (!m_capture || !m_encoderManager) return fail(QStringLiteral("编排器未初始化"));
     {
         QMutexLocker lock(&m_groupsMutex);
         if (m_dlnaSession) return fail(QStringLiteral("已有 DLNA 投送进行中"));
     }
-    if (!m_virtualDisplay->isEnabled()) {
-        QSize want(std::max(16, int(config.width)), std::max(16, int(config.height)));
-        const quint16 rot = m_virtualDisplay->desiredRotation();
-        // config.width/height 是旋转后的输出尺寸，而 create() 约定「未旋转模式尺寸」：
-        // 旋转 90/270 时先转回，避免内部再 transpose 一次形成双重转置。
-        if (WindowsVirtualDisplayProvider::rotationSwapsAxes(rot)) want.transpose();
-        if (!ensureSecondaryDisplay(want, rot, error)) return false;
-    }
-    const MonitorInfo vdd = m_virtualDisplay->virtualMonitor();
-    if (vdd.deviceName.isEmpty()) {
-        return fail(QStringLiteral("虚拟副屏未就绪（无法枚举到虚拟显示器）"));
+    // 采集源：副屏 = 用户已开启的虚拟显示器；主屏 = 本机主显示器（完全不依赖虚拟显示驱动）。
+    MonitorInfo sourceMonitor;
+    if (source == CastSource::Secondary) {
+        if (!m_virtualDisplay) return fail(QStringLiteral("虚拟显示驱动未初始化"));
+        sourceMonitor = m_virtualDisplay->virtualMonitor();
+        if (sourceMonitor.deviceName.isEmpty()) {
+            return fail(QStringLiteral("虚拟副屏未开启：请先在首页打开「副屏」开关，再投送副屏。"));
+        }
+    } else {
+        const QVector<MonitorInfo> monitors = CaptureEngine::enumerateMonitors();
+        for (const MonitorInfo& m : monitors) {
+            if (m.primary) {
+                sourceMonitor = m;
+                break;
+            }
+        }
+        if (sourceMonitor.deviceName.isEmpty() && !monitors.isEmpty()) {
+            sourceMonitor = monitors.first();
+        }
+        if (sourceMonitor.deviceName.isEmpty()) {
+            return fail(QStringLiteral("没有可采集的主显示器"));
+        }
     }
     const QString pcHost = CastDiscovery::localIpv4For(device.host);
     {
@@ -757,7 +823,7 @@ bool SessionOrchestrator::startDlnaCast(const CastDevice& device, const StreamCo
         m_dlnaSession = session;
     }
     DlnaCastSession::StartParams params;
-    params.monitor = vdd;
+    params.monitor = sourceMonitor;
     params.config = config;
     params.device.friendlyName = device.name;
     params.device.modelName = device.model;
@@ -1031,6 +1097,26 @@ StreamConfig SessionOrchestrator::applyStreamConfig(ControlSession* session,
             qCInfo(lcOrchestrator) << "LSC_FORCE_SPEC 生效：" << forced;
         }
     }
+    // PC 侧投送参数偏好（首页投送对话框里选的分辨率/码率）：TV App 回连时按此钳制，
+    // 放在 CPU 采集钳制之前，安全钳制仍然优先。
+    if (session) {
+        const auto prefIt = m_castPrefs.constFind(session->deviceIdHex());
+        if (prefIt != m_castPrefs.constEnd() && prefIt->valid) {
+            const CastPreference& pref = prefIt.value();
+            if (pref.width >= 16 && pref.height >= 16) {
+                actual.width = pref.width;
+                actual.height = pref.height;
+            }
+            if (pref.maxBitrateKbps > 0) {
+                actual.bitrateKbps = std::min<quint32>(actual.bitrateKbps, pref.maxBitrateKbps);
+            }
+            qCInfo(lcOrchestrator).noquote()
+                << QStringLiteral("lsc.cast: 应用 PC 投送偏好 → %1x%2 ≤%3kbps")
+                       .arg(actual.width)
+                       .arg(actual.height)
+                       .arg(actual.bitrateKbps);
+        }
+    }
     // GDI 回退后端是 CPU 采集（BitBlt + BGRA→NV12 + 缩放），1080p 实测只有 ~2fps。
     // 预览阶段对 GDI 会话钳制到 720p30 / 8Mbps，优先保证"跟手"而不是分辨率。
     // 注意：applyStreamConfig 早于采集启动，backend 尚未确定；RDP 会话必然走 GDI
@@ -1059,6 +1145,15 @@ StreamConfig SessionOrchestrator::applyStreamConfig(ControlSession* session,
     }
     if (errorCode) *errorCode = negotiateErr;
     if (errorText) *errorText = negotiateText;
+    // PC 侧投送偏好里的音频开关：用户明确关掉音频时不发音频流。
+    if (session && actual.audio) {
+        const auto prefIt = m_castPrefs.constFind(session->deviceIdHex());
+        if (prefIt != m_castPrefs.constEnd() && prefIt->valid && !prefIt->audio) {
+            actual.audio = false;
+            qCInfo(lcOrchestrator).noquote()
+                << QStringLiteral("lsc.cast: PC 投送偏好关闭音频 → audio=0");
+        }
+    }
     if (session) {
         m_sessionConfig.insert(session->sessionId(), actual);
         if (session->isStreaming()) updateSessionAudio(session);
@@ -1878,6 +1973,7 @@ bool SessionOrchestrator::forgetDevice(const QString& deviceId) {
     m_deniedConsentUntil.insert(deviceId, QDateTime::currentMSecsSinceEpoch() + 10 * 60 * 1000);
     m_allowConsentUntil.remove(deviceId);
     m_deviceModeOverride.remove(deviceId);
+    m_castPrefs.remove(deviceId);
     emit devicesChanged();
     if (m_virtualDisplay && m_virtualDisplay->isEnabled()) {
         autoReleaseSecondaryIfIdle();

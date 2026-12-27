@@ -104,7 +104,7 @@ bool DlnaCastSession::start(const StartParams& params, QString* error) {
         return failDirect(QStringLiteral("采集/编码管理器未初始化"));
     }
     if (params.monitor.deviceName.isEmpty()) {
-        return failDirect(QStringLiteral("虚拟副屏不存在（请先启用副屏）"));
+        return failDirect(QStringLiteral("采集源显示器不存在（主屏不可用，或副屏尚未开启）"));
     }
     if (params.config.width < 16 || params.config.height < 16) {
         return failDirect(QStringLiteral("DLNA 流配置尺寸非法"));

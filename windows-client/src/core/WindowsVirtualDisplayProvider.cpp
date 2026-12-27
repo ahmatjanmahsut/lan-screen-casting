@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QLoggingCategory>
 #include <QMutexLocker>
+#include <QProcess>
 #include <QThread>
 
 #include <algorithm>
@@ -397,10 +398,17 @@ bool WindowsVirtualDisplayProvider::setEnabled(bool enabled, QString* error) {
                 qCInfo(lcVdd) << "虚拟屏幕已开启（辅助服务 ENABLE）";
                 return true;
             }
-            // 设备已启用但当前会话看不到虚拟屏（驱动异常等）：回滚为禁用，避免残留幽灵屏。
+            // 设备已启用、驱动也建了显示器，但 Windows 没把它并入桌面拓扑（拓扑库里该输出
+            // 被记为“未连接/已关闭”时不会自动扩展）：显式挂一次桌面再判定。
+            QString attachError;
+            if (attachVirtualDisplayToDesktop(&attachError)) {
+                qCInfo(lcVdd) << "虚拟屏幕已开启（辅助服务 ENABLE + 显式挂到桌面）";
+                return true;
+            }
+            // 仍然看不到虚拟屏（驱动异常等）：回滚为禁用，避免残留幽灵屏。
             QString ignored;
             setEnabled(false, &ignored);
-            return fail(monitorNotAppearingError());
+            return fail(attachError.isEmpty() ? monitorNotAppearingError() : attachError);
         }
         if (helperReachable && reply.startsWith(QStringLiteral("ERR"))) {
             return fail(QStringLiteral("开启虚拟屏幕失败：%1")
@@ -426,7 +434,12 @@ bool WindowsVirtualDisplayProvider::setEnabled(bool enabled, QString* error) {
             const int window = (attempt == 0 ? kDisplayPollWindowMs : kHealPollWindowMs);
             if (waitForVirtualMonitor(true, window)) recovered = true;
         }
-        if (!recovered) return fail(monitorNotAppearingError());
+        if (!recovered) {
+            // 设备已启用但 Windows 没把虚拟显示器并入桌面：显式挂一次桌面再判定。
+            QString attachError;
+            if (attachVirtualDisplayToDesktop(&attachError)) return true;
+            return fail(attachError.isEmpty() ? monitorNotAppearingError() : attachError);
+        }
         return true;
     }
 
@@ -454,6 +467,44 @@ bool WindowsVirtualDisplayProvider::setEnabled(bool enabled, QString* error) {
         return true;
     }
     return fail(QStringLiteral("关闭虚拟屏幕失败：辅助服务不可用，虚拟屏未能移除"));
+}
+
+bool WindowsVirtualDisplayProvider::attachVirtualDisplayToDesktop(QString* error) {
+    auto fail = [error](const QString& text) {
+        if (error) *error = text;
+        return false;
+    };
+    if (error) error->clear();
+    // 已经在桌面上：无事可做。
+    if (findVirtualMonitor(CaptureEngine::enumerateMonitors(), nullptr)) return true;
+
+    // 首选 CCD：等价于 Win+P →「扩展」，不依赖外部进程。SDC_SAVE_TO_DATABASE 让拓扑
+    // 落库，下次虚拟屏重新到达时 Windows 会自动并入桌面。
+    const LONG rc = SetDisplayConfig(0, nullptr, 0, nullptr,
+                                     SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_ALLOW_CHANGES |
+                                         SDC_SAVE_TO_DATABASE);
+    if (rc == ERROR_SUCCESS && waitForVirtualMonitor(true, kAttachPollWindowMs)) {
+        qCInfo(lcVdd).noquote() << QStringLiteral("虚拟屏已挂到桌面（CCD 扩展拓扑）");
+        return true;
+    }
+    qCWarning(lcVdd).noquote()
+        << QStringLiteral("CCD 扩展拓扑未生效 rc=%1，回退 DisplaySwitch /extend").arg(rc);
+
+    // 回退：系统自带 DisplaySwitch（与用户手动按 Win+P →「扩展」完全同一条路径）。
+    QString systemRoot = qEnvironmentVariable("SystemRoot");
+    if (systemRoot.isEmpty()) systemRoot = QStringLiteral("C:\\Windows");
+    const QString displaySwitch =
+        QDir::toNativeSeparators(systemRoot + QStringLiteral("/System32/DisplaySwitch.exe"));
+    if (QFile::exists(displaySwitch) &&
+        QProcess::startDetached(displaySwitch, {QStringLiteral("/extend")}) &&
+        waitForVirtualMonitor(true, kAttachPollWindowMs)) {
+        qCInfo(lcVdd).noquote() << QStringLiteral("虚拟屏已挂到桌面（DisplaySwitch 扩展）");
+        return true;
+    }
+    return fail(QStringLiteral("虚拟屏设备已启用，但 Windows 没有把它并入桌面（rc=%1）。"
+                              "请在「设置 → 系统 → 显示」里把 Virtual Display Driver "
+                              "设为“扩展这些显示器”。")
+                    .arg(rc));
 }
 
 MonitorInfo WindowsVirtualDisplayProvider::virtualMonitor() const {
@@ -720,6 +771,14 @@ bool WindowsVirtualDisplayProvider::create(const QString& label, const QSize& si
             return false;
         }
         monitors = CaptureEngine::enumerateMonitors();
+        if (!findVirtualMonitor(monitors, &vdd)) {
+            // 设备已启用但桌面拓扑里仍没有：显式挂一次桌面（Windows 不会自动扩展被记为
+            // “未连接/已关闭”的输出），成功后再重新枚举。
+            QString attachError;
+            if (attachVirtualDisplayToDesktop(&attachError)) {
+                monitors = CaptureEngine::enumerateMonitors();
+            }
+        }
         if (!findVirtualMonitor(monitors, &vdd)) {
             // 开启成功但当前会话仍不可见：回滚禁用，避免留下无主的虚拟屏设备。
             QString ignored;

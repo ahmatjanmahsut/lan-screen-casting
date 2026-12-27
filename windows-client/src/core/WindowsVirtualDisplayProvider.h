@@ -55,6 +55,14 @@ public:
      * 成功返回 true；失败返回 false 并写 error。
      */
     bool setEnabled(bool enabled, QString* error = nullptr);
+    /**
+     * 把「设备已启用、驱动也创建了显示器，但 Windows 没把它并入桌面拓扑」的情况显式挂上桌面。
+     * 拓扑数据库里该输出被记为“未连接/已关闭”时 Windows 不会自动扩展，枚举不到虚拟屏，
+     * 于是 setEnabled(true) 会误判成“虚拟屏未出现”。这里先试 CCD
+     * SetDisplayConfig(SDC_TOPOLOGY_EXTEND)，失败再回退系统自带 DisplaySwitch /extend。
+     * 虚拟屏已在桌面上时直接返回 true。
+     */
+    bool attachVirtualDisplayToDesktop(QString* error = nullptr);
     /** 当前虚拟屏 MonitorInfo；不存在返回空结构 */
     MonitorInfo virtualMonitor() const;
     /** 人类可读状态：未安装驱动 / 未启用 / 已启用+分辨率+旋转+位置 */
@@ -123,6 +131,7 @@ public:
     // 改动下面任一常量都会被 selftest 的预算护栏拦下。
     static constexpr int kDisplayPollWindowMs = 4000;  // 首轮等待虚拟屏出现的轮询窗口
     static constexpr int kEnablePollWindowMs = 10000;  // 辅助服务启用设备后等待虚拟屏出现的窗口（PnP 启动可能较慢）
+    static constexpr int kAttachPollWindowMs = 6000;   // 显式把虚拟屏挂到桌面后等待其出现的窗口
     static constexpr int kHealPollWindowMs = 2000;     // 自愈轮轮询窗口（比首轮短，控制冻结时长）
     static constexpr int kHealGapMs = 500;             // 自愈轮里清零与重设之间的等待
     static constexpr int kHealRounds = 2;              // 总轮数 = 首轮 + 1 次自愈

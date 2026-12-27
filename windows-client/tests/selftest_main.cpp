@@ -39,6 +39,8 @@
 #include "audio/DlnaAudioStream.h"
 #include "protocol/Protocol.h"
 #include "security/Crypto.h"
+#include "ui/CastOptionsDialog.h"
+#include "ui/MainWindow.h"
 #include "update/UpdateChecker.h"
 
 #include <d3d11.h>
@@ -49,6 +51,7 @@
 #include <mftransform.h>
 #include <windows.h>
 
+#include <QApplication>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QElapsedTimer>
@@ -3653,6 +3656,12 @@ void testVirtualDisplayResilience() {
               WindowsVirtualDisplayProvider::kHealRounds == 2,
           QStringLiteral("自愈参数与文档一致（首窗 4s/自愈窗 2s/间隔 0.5s/两轮）"));
 
+    // 显式挂桌面的等待窗口独立于自愈预算：只在「设备已启用但 Windows 没把虚拟屏并入桌面」
+    // 这一步生效（CCD 扩展失败时再回退 DisplaySwitch，各等一次）。
+    check(WindowsVirtualDisplayProvider::kAttachPollWindowMs == 6000,
+          QStringLiteral("挂桌面等待窗口 6s（CCD 扩展 / DisplaySwitch 回退各一次）"),
+          QString::number(WindowsVirtualDisplayProvider::kAttachPollWindowMs));
+
     // create() 找不到虚拟屏时的错误文案必须提示重装驱动（Windows 更新后驱动损坏
     // 的场景），而不是只让用户去显示设置里找——E6a 失败路径填的就是这个串。
     const QString createError = WindowsVirtualDisplayProvider::monitorNotAppearingError();
@@ -5017,21 +5026,47 @@ void testSecondaryDisplayApiGuards() {
     err.clear();
     check(orch.autoReleaseSecondaryIfIdle(&err),
           QStringLiteral("未初始化时 autoReleaseSecondaryIfIdle 幂等成功"));
+    // 用户开关是唯一的启用入口：未初始化时必须失败并给出原因，且不记住“用户已开启”。
+    err.clear();
+    check(!orch.setSecondaryDisplayEnabled(true, &err) && !err.isEmpty(),
+          QStringLiteral("未初始化时 setSecondaryDisplayEnabled(true) 失败并给出原因"), err);
+    check(!orch.secondaryDisplayUserEnabled(),
+          QStringLiteral("未初始化时 secondaryDisplayUserEnabled=false"));
     CastDevice tv;
     tv.kind = CastKind::LanScreenTv;
     tv.id = QString(32, QLatin1Char('a'));
     tv.host = QStringLiteral("127.0.0.1");
     tv.port = CastDiscovery::kCastReceiverPort;
     err.clear();
-    check(!orch.startLanScreenCast(tv, &err) && !err.isEmpty(),
-          QStringLiteral("未初始化时 startLanScreenCast 失败并给出原因"), err);
+    check(!orch.startLanScreenCast(tv, SessionOrchestrator::CastSource::Primary, &err) &&
+              !err.isEmpty(),
+          QStringLiteral("未初始化时 startLanScreenCast(主屏) 失败并给出原因"), err);
+    err.clear();
+    check(!orch.startLanScreenCast(tv, SessionOrchestrator::CastSource::Secondary, &err) &&
+              !err.isEmpty(),
+          QStringLiteral("未初始化时 startLanScreenCast(副屏) 失败并给出原因"), err);
     CastDevice dlna;
     dlna.kind = CastKind::DlnaRenderer;
     dlna.controlUrl = QStringLiteral("http://127.0.0.1:1234/ctl");
     StreamConfig cfg;
     err.clear();
-    check(!orch.startDlnaCast(dlna, cfg, &err) && !err.isEmpty(),
-          QStringLiteral("未初始化时 startDlnaCast 失败并给出原因"), err);
+    check(!orch.startDlnaCast(dlna, cfg, SessionOrchestrator::CastSource::Primary, &err) &&
+              !err.isEmpty(),
+          QStringLiteral("未初始化时 startDlnaCast(主屏) 失败并给出原因"), err);
+    err.clear();
+    check(!orch.startDlnaCast(dlna, cfg, SessionOrchestrator::CastSource::Secondary, &err) &&
+              !err.isEmpty(),
+          QStringLiteral("未初始化时 startDlnaCast(副屏) 失败并给出原因"), err);
+    // 投送参数偏好：空 deviceId 忽略，非空可写入/清除。
+    SessionOrchestrator::CastPreference pref;
+    pref.valid = true;
+    pref.width = 1280;
+    pref.height = 720;
+    pref.maxBitrateKbps = 8000;
+    pref.audio = false;
+    orch.setCastPreference(QString(), pref);
+    orch.setCastPreference(tv.id, pref);
+    orch.clearCastPreference(tv.id);
     check(!orch.isDlnaCasting(), QStringLiteral("未初始化时 isDlnaCasting=false"));
     orch.stopDlnaCast();
     check(!orch.secondaryDisplayStatus().isEmpty(),
@@ -5039,9 +5074,54 @@ void testSecondaryDisplayApiGuards() {
           orch.secondaryDisplayStatus());
 }
 
+// ---------------------------------------------------------------- UI 冒烟（--ui-smoke）
+// 首页「局域网设备」卡片（扫描列表 + 副屏开关）与投送参数对话框的构建/默认值自检。
+// 需要 QApplication（Widgets），所以只在显式传 --ui-smoke 时跑；默认门禁不受影响。
+void testUiSmoke() {
+    std::printf("\n== UI 冒烟：首页「局域网设备」卡片 + 投送参数对话框 ==\n");
+    QTemporaryDir dir;
+    DeviceRegistry registry;
+    SessionOrchestrator orch(&registry, nullptr);
+    QString initError;
+    const bool inited = orch.init(dir.filePath(QStringLiteral("layout.json")), &initError);
+    check(inited, QStringLiteral("编排器初始化（UI 冒烟）"), initError);
+
+    MainWindow window(&orch, &registry);
+    window.show();
+    QCoreApplication::processEvents();
+    check(true, QStringLiteral("主窗口构建并显示（首页局域网设备卡片 + 副屏开关 + 已配对列表）"));
+
+    CastOptionsDialog dialog(nullptr, QStringLiteral("客厅电视"),
+                             QStringLiteral("DLNA 接收端 · 192.168.1.20"), false);
+    dialog.show();
+    QCoreApplication::processEvents();
+    const CastOptions options = dialog.options();
+    check(options.width >= 1280 && options.height >= 720,
+          QStringLiteral("投送参数对话框分辨率默认值可读"),
+          QStringLiteral("%1x%2").arg(options.width).arg(options.height));
+    check(options.bitrateKbps >= 4000 && options.fps >= 30,
+          QStringLiteral("投送参数对话框码率/帧率默认值可读"),
+          QStringLiteral("%1kbps@%2").arg(options.bitrateKbps).arg(options.fps));
+    check(!options.secondary,
+          QStringLiteral("默认投送主屏（副屏默认关闭，不替用户开屏）"));
+    orch.shutdown();
+}
+
 // ---------------------------------------------------------------- main
 int main(int argc, char* argv[]) {
     setvbuf(stdout, nullptr, _IONBF, 0);  // 便于崩溃时保留输出
+    // UI 冒烟需要 QApplication（Widgets）：只在显式传 --ui-smoke 时跑，默认门禁不变。
+    for (int i = 1; i < argc; ++i) {
+        if (qstrcmp(argv[i], "--ui-smoke") == 0) {
+            QApplication uiApp(argc, argv);
+            QCoreApplication::setOrganizationName(QStringLiteral("LanScreen"));
+            QCoreApplication::setApplicationName(QStringLiteral("LanScreenSelfTest"));
+            testUiSmoke();
+            std::printf("\n==== 结果：%d 通过，%d 失败，%d 环境跳过 ====\n", g_passes,
+                        g_failures, g_environmentUnavailable);
+            return g_failures > 0 ? 1 : 0;
+        }
+    }
     QCoreApplication app(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("LanScreen"));
     QCoreApplication::setApplicationName(QStringLiteral("LanScreenSelfTest"));
