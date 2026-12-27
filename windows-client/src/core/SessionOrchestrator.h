@@ -21,6 +21,7 @@
 #include <QMutex>
 #include <QObject>
 #include <QPair>
+#include <QSet>
 #include <QSize>
 #include <QString>
 
@@ -81,6 +82,22 @@ public:
     // 失败时回退到旧模式，error 返回人类可读原因。返回是否全部成功。
     bool applyDisplayMode(const QString& deviceId, DisplayMode mode, QString* error = nullptr);
     bool isDeviceStreaming(const QString& deviceId) const;
+
+    // ---- 设备二级菜单：投屏开关 / 在线状态 / 音频开关 / 断开 ----
+    /** 设备是否有已认证或串流中的在线控制会话 */
+    bool isDeviceOnline(const QString& deviceId) const;
+    /**
+     * 投屏开关：false = 已暂停（PC 侧拒绝该设备的 STREAM_CONFIG/起播）。
+     * 关闭时会停掉当前串流并断开该设备的控制会话；打开时清除暂停并在设备不在线时
+     * 触发电视端回连（TV App 接收服务 UDP 47825）。
+     */
+    bool deviceCastEnabled(const QString& deviceId) const;
+    bool setDeviceCastEnabled(const QString& deviceId, bool enabled, QString* error = nullptr);
+    /** 音频开关：false = 不向该设备推送系统音频（对在线会话即时生效，新会话协商时也生效） */
+    bool deviceAudioEnabled(const QString& deviceId) const;
+    bool setDeviceAudioEnabled(const QString& deviceId, bool enabled, QString* error = nullptr);
+    /** 断开该设备的所有控制会话（保留配对），返回断开的会话数 */
+    int disconnectDevice(const QString& deviceId);
 
     QString virtualDisplayStatus() const {
         return m_targets ? m_targets->virtualDisplayStatus() : QString();
@@ -259,6 +276,10 @@ private:
     bool m_secondaryUserEnabled = false;
     /** deviceId → PC 侧投送参数偏好（TV App 回连时钳制分辨率/码率/音频） */
     QHash<QString, CastPreference> m_castPrefs;
+    /** 投屏开关关闭（暂停投屏）的设备：PC 侧拒绝其 STREAM_CONFIG/起播 */
+    QSet<QString> m_castDisabled;
+    /** 音频开关关闭的设备：不推送系统音频 */
+    QSet<QString> m_audioDisabled;
     /** 是否有设备（含未持久化偏好）处于扩展模式；用于非扩展自动关闭判定 */
     bool anyDeviceExtend() const;
     QString m_alias;

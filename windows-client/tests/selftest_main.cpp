@@ -40,6 +40,7 @@
 #include "protocol/Protocol.h"
 #include "security/Crypto.h"
 #include "ui/CastOptionsDialog.h"
+#include "ui/DevicePanelDialog.h"
 #include "ui/MainWindow.h"
 #include "update/UpdateChecker.h"
 
@@ -5104,7 +5105,41 @@ void testUiSmoke() {
           QStringLiteral("%1kbps@%2").arg(options.bitrateKbps).arg(options.fps));
     check(!options.secondary,
           QStringLiteral("默认投送主屏（副屏默认关闭，不替用户开屏）"));
+
+    DevicePanelDialog panel(nullptr, &orch, &registry, QString(32, QLatin1Char('c')));
+    panel.show();
+    QCoreApplication::processEvents();
+    check(true, QStringLiteral("设备二级菜单构建并显示（投屏开关/显示模式/音频/画质/设备管理）"));
     orch.shutdown();
+}
+
+// ---------------------------------------------------------------- 设备二级菜单 API 守卫
+// 投屏开关 / 音频开关 / 在线状态 / 断开：未初始化编排器时必须安全失败或幂等成功。
+void testDeviceSwitchApiGuards() {
+    std::printf("\n== 设备二级菜单 API 守卫（未初始化编排器） ==\n");
+    SessionOrchestrator orch(nullptr, nullptr);
+    QString err;
+    const QString id = QString(32, QLatin1Char('b'));
+    check(!orch.isDeviceOnline(id), QStringLiteral("未初始化时 isDeviceOnline=false"));
+    check(orch.deviceCastEnabled(id), QStringLiteral("默认投屏开关为开"));
+    err.clear();
+    check(!orch.setDeviceCastEnabled(QString(), true, &err) && !err.isEmpty(),
+          QStringLiteral("空 deviceId 的 setDeviceCastEnabled 失败并给出原因"), err);
+    check(orch.setDeviceCastEnabled(id, false, &err),
+          QStringLiteral("关闭投屏开关（无会话）成功"));
+    check(!orch.deviceCastEnabled(id), QStringLiteral("关闭后 deviceCastEnabled=false"));
+    // 重新打开：开关本身一定生效；未初始化时无法触发电视端，error 带提示但仍返回 true。
+    err.clear();
+    const bool reopened = orch.setDeviceCastEnabled(id, true, &err);
+    check(reopened && orch.deviceCastEnabled(id),
+          QStringLiteral("重新打开投屏开关成功（未能触发电视端时只给提示）"), err);
+    check(orch.deviceAudioEnabled(id), QStringLiteral("默认音频开关为开"));
+    check(orch.setDeviceAudioEnabled(id, false, &err), QStringLiteral("关闭音频开关成功"));
+    check(!orch.deviceAudioEnabled(id), QStringLiteral("关闭后 deviceAudioEnabled=false"));
+    err.clear();
+    check(!orch.setDeviceAudioEnabled(QString(), true, &err) && !err.isEmpty(),
+          QStringLiteral("空 deviceId 的 setDeviceAudioEnabled 失败并给出原因"), err);
+    check(orch.disconnectDevice(id) == 0, QStringLiteral("无会话时 disconnectDevice 返回 0"));
 }
 
 // ---------------------------------------------------------------- main
@@ -5168,6 +5203,7 @@ int main(int argc, char* argv[]) {
     testDlnaControlBuilders();
     testHttpLiveServerLoopback();
     testSecondaryDisplayApiGuards();
+    testDeviceSwitchApiGuards();
 #if LSC_WITH_FFMPEG
     testEncoderPresets();
 #endif

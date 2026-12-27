@@ -1,6 +1,8 @@
 ﻿#include "MainWindow.h"
 
 #include "CardList.h"
+#include "CastOptionsDialog.h"
+#include "DevicePanelDialog.h"
 #include "Dialogs.h"
 #include "Fingerprint.h"
 #include "Icons.h"
@@ -489,6 +491,11 @@ QWidget* MainWindow::buildDevicesPage() {
 
     connect(m_deviceList, &QListWidget::itemSelectionChanged, this,
             &MainWindow::updateDeviceActions);
+    // 单击/回车已配对设备 → 弹设备二级菜单（投屏开关、显示模式、音频、画质、设备管理）。
+    connect(m_deviceList, &QListWidget::itemClicked, this,
+            [this](QListWidgetItem*) { openDevicePanel(); });
+    connect(m_deviceList, &QListWidget::itemActivated, this,
+            [this](QListWidgetItem*) { openDevicePanel(); });
 
     auto* refresh = makeButton(QStringLiteral("刷新"), "Secondary");
     connect(refresh, &QPushButton::clicked, this, &MainWindow::refreshDevices);
@@ -941,7 +948,7 @@ QWidget* MainWindow::buildSettingsPage() {
 #ifdef LSC_APP_VERSION
     const QString appVersion = QStringLiteral(LSC_APP_VERSION);
 #else
-    const QString appVersion = QStringLiteral("1.6.0");
+    const QString appVersion = QStringLiteral("1.6.1");
 #endif
     auto* versionValue =
         makeLabel(appVersion, QStringLiteral("Value"), TypeToken::Body, 600);
@@ -1058,15 +1065,30 @@ void MainWindow::refreshDevices() {
 
             QString pill;
             Token pillToken = Token::TextSecondary;
+            const bool online =
+                m_orchestrator && m_orchestrator->isDeviceOnline(device.id);
+            const bool streaming =
+                m_orchestrator && m_orchestrator->isDeviceStreaming(device.id);
+            const bool castEnabled =
+                !m_orchestrator || m_orchestrator->deviceCastEnabled(device.id);
             if (device.blocked()) {
                 pill = QStringLiteral("已阻止");
                 pillToken = Token::Error;
-            } else if (device.trusted()) {
+            } else if (!castEnabled) {
+                pill = QStringLiteral("投屏已暂停");
+                pillToken = Token::Warn;
+            } else if (streaming) {
+                pill = QStringLiteral("投屏中");
+                pillToken = Token::Ok;
+            } else if (online) {
                 pill = QStringLiteral("已连接");
                 pillToken = Token::Ok;
             } else if (device.state == DeviceState::PendingApproval) {
                 pill = QStringLiteral("待确认");
                 pillToken = Token::Warn;
+            } else if (device.trusted()) {
+                pill = QStringLiteral("已配对");
+                pillToken = Token::TextSecondary;
             } else {
                 pill = QStringLiteral("离线");
                 pillToken = Token::TextSecondary;
@@ -1457,6 +1479,21 @@ void MainWindow::scanCastDevices() {
     if (m_orchestrator->castDiscovery()->isScanning()) return;  // 扫描中防重复
     m_orchestrator->castDiscovery()->scan();
     updateSecondaryActions();
+}
+
+void MainWindow::openDevicePanel() {
+    if (!m_orchestrator) return;
+    const QString id = selectedDeviceId();
+    if (id.isEmpty()) return;
+    DevicePanelDialog dialog(this, m_orchestrator, m_registry, id);
+    dialog.exec();
+    // 面板里的动作可能改了投屏开关/显示模式/信任状态/画质偏好，整体刷新一次。
+    refreshDevices();
+    refreshDisplayMode();
+    refreshSecondary();
+    refreshDiagnostics();
+    refreshSettingsState();
+    updateDeviceActions();
 }
 
 void MainWindow::openCastOptions() {

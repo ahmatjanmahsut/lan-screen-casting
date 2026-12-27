@@ -7,7 +7,7 @@
 
 | 端 | 版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.6.0` | [`LanScreen-Setup-1.6.0.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.6.0) |
+| Windows 服务端 | `1.6.1` | [`LanScreen-Setup-1.6.1.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.6.1) |
 | Android TV 客户端 | `1.3.2`（versionCode 30） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.3.2) |
 
 两端都内置「检查更新」：各自从本仓库的 GitHub Release 列表筛选 `windows-v*` / `android-v*` tag
@@ -48,6 +48,11 @@
   - DLNA MediaRenderer：SSDP 发现 + AVTransport 控制 + 本机 HTTP（TCP 47828–47830）MPEG-TS 实时流（H.264 + AAC），投送主屏不需要开启副屏
   - AirPlay / 多屏互动设备：仍可发现，但不进首页列表（本期仅发现，暂不支持投送）
 - **「副屏」页**：虚拟副屏的输出档位（720p/1080p/1440p）与旋转（0/90/180/270）、打开系统显示设置调位置（开关在首页）
+- **设备二级菜单**（Win 1.6.1 起）：首页**单击已配对/已连接设备**即弹出——投屏开关（关 = 停止投屏并拒绝该设备再次起播）、
+  显示模式（复制 / 扩展）、音频开关（在线会话即时生效）、画质（分辨率 / 码率上限 / 帧率，下次起播生效）、
+  设备管理（信任 / 阻止 / 始终允许 / 断开连接 / 移除并忘记）；列表状态胶囊细化为
+  `投屏中` / `已连接` / `投屏已暂停` / `已配对` / `待确认` / `离线` / `已阻止`。
+  投屏与音频开关状态只在本进程内有效（重启软件回到默认「开」）。
 
 **连接与安全**
 

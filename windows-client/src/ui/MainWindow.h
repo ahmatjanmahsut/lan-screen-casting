@@ -79,6 +79,8 @@ private:
     void releaseSecondaryDisplay();
     void openSystemDisplaySettings();
     void scanCastDevices();
+    /** 首页点击「已配对/已连接」设备：弹设备二级菜单（投屏开关/显示模式/音频/画质/设备管理） */
+    void openDevicePanel();
     /** 首页点击设备/「投送参数…」：弹投送参数对话框（主屏/副屏、分辨率、码率、帧率、音频） */
     void openCastOptions();
     /** 按对话框选定的参数发起投送（DLNA 直接用参数；TV App 记为偏好，TV 回连时钳制） */

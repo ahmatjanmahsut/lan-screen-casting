@@ -114,6 +114,8 @@ bool SessionOrchestrator::init(const QString& layoutPath, QString* error) {
     // 只有用户在首页打开「副屏」开关时才启用。
     m_secondaryUserEnabled = false;
     m_castPrefs.clear();
+    m_castDisabled.clear();
+    m_audioDisabled.clear();
     if (m_virtualDisplay->isAvailable()) {
         QString vddOffError;
         if (!m_virtualDisplay->setEnabled(false, &vddOffError)) {
@@ -386,6 +388,160 @@ bool SessionOrchestrator::isDeviceStreaming(const QString& deviceId) const {
         }
     }
     return false;
+}
+
+bool SessionOrchestrator::isDeviceOnline(const QString& deviceId) const {
+    if (deviceId.isEmpty() || !m_control) return false;
+    for (ControlSession* s : m_control->sessions()) {
+        if (s->deviceIdHex().compare(deviceId, Qt::CaseInsensitive) != 0) continue;
+        const auto phase = s->phase();
+        if (phase == ControlSession::Phase::Authenticated ||
+            phase == ControlSession::Phase::Streaming) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SessionOrchestrator::deviceCastEnabled(const QString& deviceId) const {
+    return !m_castDisabled.contains(deviceId);
+}
+
+bool SessionOrchestrator::setDeviceCastEnabled(const QString& deviceId, bool enabled,
+                                              QString* error) {
+    auto fail = [error](const QString& text) {
+        if (error) *error = text;
+        return false;
+    };
+    if (deviceId.isEmpty()) return fail(QStringLiteral("设备未选中"));
+    if (!enabled) {
+        m_castDisabled.insert(deviceId);
+        // 停掉当前串流并断开控制会话：电视端不会停在"有连接没画面"的状态。
+        // 重连后的 STREAM_CONFIG 会被 applyStreamConfig 的暂停闸门拒绝，直到用户重新打开开关。
+        int closed = 0;
+        if (m_control) {
+            QVector<ControlSession*> targets;
+            for (ControlSession* s : m_control->sessions()) {
+                if (s->deviceIdHex().compare(deviceId, Qt::CaseInsensitive) == 0) targets.append(s);
+            }
+            for (ControlSession* s : targets) {
+                if (s->isStreaming()) stopStream(s, 0);
+                s->closeSession(0, QStringLiteral("电脑端已暂停投屏"));
+                ++closed;
+            }
+        }
+        qCInfo(lcOrchestrator).noquote()
+            << QStringLiteral("设备 %1 投屏开关：关闭（断开 %2 个会话）")
+                   .arg(deviceId.left(8))
+                   .arg(closed);
+        emit devicesChanged();
+        if (error) error->clear();
+        return true;
+    }
+
+    m_castDisabled.remove(deviceId);
+    qCInfo(lcOrchestrator).noquote()
+        << QStringLiteral("设备 %1 投屏开关：打开").arg(deviceId.left(8));
+    emit devicesChanged();
+    // 设备在线：电视下次 STREAM_CONFIG 就能正常起播，不需要额外触发。
+    if (isDeviceOnline(deviceId)) {
+        if (error) error->clear();
+        return true;
+    }
+    // 设备不在线：尝试触发电视端回连（TV App 接收服务 UDP 47825）。触发失败不影响开关本身
+    // （开关已经打开），只把原因写进 error 作为提示，调用方据此提示用户。
+    QString note;
+    if (!m_castDiscovery) {
+        note = QStringLiteral("发现服务未初始化");
+    } else if (!m_control || !m_control->isListening()) {
+        note = QStringLiteral("控制服务未启动（请先启动网络）");
+    } else {
+        const DeviceRecord* record = m_registry ? m_registry->find(deviceId) : nullptr;
+        if (!record || record->ip.isEmpty()) {
+            note = QStringLiteral("设备当前不在线且没有可用地址");
+        } else {
+            CastDevice receiver;
+            receiver.kind = CastKind::LanScreenTv;
+            receiver.id = deviceId;
+            receiver.name = record->name;
+            receiver.host = record->ip;
+            receiver.port = CastDiscovery::kCastReceiverPort;
+            const QString localIp = CastDiscovery::localIpv4For(receiver.host);
+            const QHostAddress addr(localIp);
+            if (localIp.isEmpty() || addr.isLoopback() ||
+                addr.protocol() != QAbstractSocket::IPv4Protocol) {
+                note = QStringLiteral("无法确定本机局域网 IP 地址（%1）").arg(localIp);
+            } else {
+                QString pcName = m_alias;
+                if (pcName.isEmpty()) pcName = QHostInfo::localHostName();
+                if (pcName.isEmpty()) pcName = QStringLiteral("LanScreen-PC");
+                QString triggerError;
+                if (!m_castDiscovery->triggerLanScreenTv(receiver, localIp, m_control->port(),
+                                                        pcName, m_control->serverIdHex(),
+                                                        &triggerError)) {
+                    note = triggerError.isEmpty() ? QStringLiteral("触发电视端投屏失败")
+                                                  : triggerError;
+                }
+            }
+        }
+    }
+    if (!note.isEmpty()) {
+        if (error) *error = QStringLiteral("投屏开关已打开，但未能触发电视端：%1").arg(note);
+        qCWarning(lcOrchestrator).noquote()
+            << QStringLiteral("设备 %1 投屏开关已打开，但触发电视端失败：%2")
+                   .arg(deviceId.left(8), note);
+    } else if (error) {
+        error->clear();
+    }
+    return true;
+}
+
+bool SessionOrchestrator::deviceAudioEnabled(const QString& deviceId) const {
+    return !m_audioDisabled.contains(deviceId);
+}
+
+bool SessionOrchestrator::setDeviceAudioEnabled(const QString& deviceId, bool enabled,
+                                                QString* error) {
+    if (deviceId.isEmpty()) {
+        if (error) *error = QStringLiteral("设备未选中");
+        return false;
+    }
+    if (enabled) {
+        m_audioDisabled.remove(deviceId);
+    } else {
+        m_audioDisabled.insert(deviceId);
+    }
+    // 在线会话即时生效：updateSessionAudio 会读 deviceAudioEnabled() 决定启停发送器。
+    if (m_control) {
+        for (ControlSession* s : m_control->sessions()) {
+            if (s->deviceIdHex().compare(deviceId, Qt::CaseInsensitive) != 0) continue;
+            updateSessionAudio(s);
+        }
+    }
+    qCInfo(lcOrchestrator).noquote()
+        << QStringLiteral("设备 %1 音频开关：%2").arg(deviceId.left(8),
+                                                 enabled ? QStringLiteral("开") : QStringLiteral("关"));
+    emit devicesChanged();
+    if (error) error->clear();
+    return true;
+}
+
+int SessionOrchestrator::disconnectDevice(const QString& deviceId) {
+    if (deviceId.isEmpty() || !m_control) return 0;
+    QVector<ControlSession*> targets;
+    for (ControlSession* s : m_control->sessions()) {
+        if (s->deviceIdHex().compare(deviceId, Qt::CaseInsensitive) == 0) targets.append(s);
+    }
+    for (ControlSession* s : targets) {
+        if (s->isStreaming()) stopStream(s, 0);
+        s->closeSession(0, QStringLiteral("电脑端已断开连接"));
+    }
+    if (!targets.isEmpty()) {
+        qCInfo(lcOrchestrator).noquote()
+            << QStringLiteral("设备 %1 已断开（%2 个会话）").arg(deviceId.left(8)).arg(targets.size());
+        emit devicesChanged();
+    }
+    return targets.size();
 }
 
 bool SessionOrchestrator::applyDisplayMode(const QString& deviceId, DisplayMode mode,
@@ -701,6 +857,9 @@ bool SessionOrchestrator::startLanScreenCast(const CastDevice& receiver, CastSou
     }
     if (receiver.id.isEmpty() || receiver.host.isEmpty()) {
         return fail(QStringLiteral("接收端信息不完整（缺少 deviceId 或地址）"));
+    }
+    if (!deviceCastEnabled(receiver.id)) {
+        return fail(QStringLiteral("该设备投屏已暂停：请先在设备二级菜单里打开投屏开关"));
     }
     if (!m_castDiscovery) return fail(QStringLiteral("发现服务未初始化"));
     if (!m_control || !m_control->isListening()) {
@@ -1064,6 +1223,14 @@ void SessionOrchestrator::onSessionHeartbeat(ControlSession* session, int level)
 StreamConfig SessionOrchestrator::applyStreamConfig(ControlSession* session,
                                                     const StreamConfig& requested,
                                                     quint16* errorCode, QString* errorText) {
+    // 投屏开关已关闭：拒绝该设备的起播（ACK 带回错误码，ControlServer 不会进入串流）。
+    if (session && m_castDisabled.contains(session->deviceIdHex())) {
+        if (errorCode) *errorCode = proto::ErrInvalidState;
+        if (errorText) *errorText = QStringLiteral("电脑端已暂停该设备的投屏");
+        qCInfo(lcOrchestrator).noquote()
+            << QStringLiteral("设备 %1 投屏已暂停：拒绝起播").arg(session->deviceIdHex().left(8));
+        return requested;
+    }
     // 能力协商（D1/D2）：AUTO 只在"TV 声明 H265_DEC 且 PC 有硬件 HEVC 编码器"时升级；
     // 显式 H265 但任一侧不满足 → 回填实际生效的 H264 + 0x1008（协议允许 ACK 回填实际值）。
     const quint64 tvCaps = session ? session->clientCaps() : 0;
@@ -1136,7 +1303,8 @@ StreamConfig SessionOrchestrator::applyStreamConfig(ControlSession* session,
     // ACK 携带实际生效值；若发生了 codec 回填，error_code/error_text 一并回传（0x1008）。
     // 音频：仅在“客户端请求 + TV 声明 AUDIO_OPUS + 本机编码器可用”时生效，否则回填 0。
     const bool tvAudioCap = (tvCaps & proto::caps::kCapAudioOpus) != 0;
-    actual.audio = requested.audio && tvAudioCap && audioAvailable();
+    actual.audio = requested.audio && tvAudioCap && audioAvailable() &&
+                   deviceAudioEnabled(session ? session->deviceIdHex() : QString());
     if (requested.audio && !actual.audio) {
         qCInfo(lcOrchestrator).noquote()
             << QStringLiteral("lsc.audio: 请求音频但不可用 → 回填 audio=0（tvCaps=0x%1 pcAudio=%2）")
@@ -1858,7 +2026,8 @@ void SessionOrchestrator::updateSessionAudio(ControlSession* session) {
     const quint32 tag = session->sessionTag();
     const StreamConfig cfg = m_sessionConfig.value(session->sessionId(), session->config());
     const bool tvAudioCap = (session->clientCaps() & proto::caps::kCapAudioOpus) != 0;
-    const bool want = session->isStreaming() && cfg.audio && tvAudioCap && m_audioSupported;
+    const bool want = session->isStreaming() && cfg.audio && tvAudioCap && m_audioSupported &&
+                      deviceAudioEnabled(session->deviceIdHex());
     if (!want || tag == 0) {
         stopAudioForSession(tag);
         return;
@@ -1974,6 +2143,8 @@ bool SessionOrchestrator::forgetDevice(const QString& deviceId) {
     m_allowConsentUntil.remove(deviceId);
     m_deviceModeOverride.remove(deviceId);
     m_castPrefs.remove(deviceId);
+    m_castDisabled.remove(deviceId);
+    m_audioDisabled.remove(deviceId);
     emit devicesChanged();
     if (m_virtualDisplay && m_virtualDisplay->isEnabled()) {
         autoReleaseSecondaryIfIdle();
