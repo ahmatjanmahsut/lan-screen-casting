@@ -1,0 +1,10 @@
+{
+  "spec_version": 2,
+  "key": "3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a", "cases": [
+    {"name": "nack_v2", "type": 1, "version": 2, "session_tag": 287454020, "feedback_seq": 9, "frame_id": 777, "reason": 0, "bitmap_hex": "0508", "datagram_hex": "464c02014433221109000000090300000200000005086ea4d8da8ed93557"},
+    {"name": "keyframe_req_v2", "type": 2, "version": 2, "session_tag": 5, "feedback_seq": 1, "frame_id": 42, "reason": 2, "bitmap_hex": "", "datagram_hex": "464c020205000000010000002a00000000000200d6357a0d48c736de"},
+    {"name": "stats_fast_v2", "type": 3, "version": 2, "session_tag": 77, "feedback_seq": 100, "frame_id": 888, "reason": 0, "bitmap_hex": "2d000c000000ff0000001700f9ff08000200", "datagram_hex": "464c02034d0000006400000078030000120000002d000c000000ff0000001700f9ff080002001ec7c2eb81452b7d", "payload_fields": {"loss_permille": 45, "interval_lost": 12, "interval_recv": 255, "jitter_scaled": 23, "trend_delay_ms": -7, "decode_ms_avg": 8, "buffer_frames": 2}},
+    {"name": "stats_fast_v2_overuse", "type": 3, "version": 2, "session_tag": 77, "feedback_seq": 101, "frame_id": 889, "reason": 0, "bitmap_hex": "7800060000002c0000003200370012000300", "datagram_hex": "464c02034d0000006500000079030000120000007800060000002c00000032003700120003001823d1c26fb4d2f4"},
+    {"name": "stats_fast_v1_empty", "type": 3, "version": 1, "session_tag": 77, "feedback_seq": 102, "frame_id": 0, "reason": 0, "bitmap_hex": "", "datagram_hex": "464c01034d0000006600000000000000000000007fb09edf53e150a5"}
+  ]
+}
