@@ -133,7 +133,8 @@ public:
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
-        p.fillRect(rect(), Theme::color(Token::BgElevated));
+        // 标题栏与侧栏 / 工具栏同属「外壳层」（BgRail），与内容区 BgBase 拉开一层。
+        p.fillRect(rect(), Theme::color(Token::BgRail));
         p.setPen(QPen(Theme::color(Token::Separator), 1));
         p.drawLine(0, height() - 1, width(), height() - 1);
     }

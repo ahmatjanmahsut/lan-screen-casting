@@ -169,10 +169,22 @@ private:
     qreal m_fraction = 1.0;
 };
 
+// C02：卡片容器（自绘底色 + 1px 描边 + 圆角 + 柔和投影）。
+// 四周预留 CardShadowMargin 给投影；布局边距由 makeCard / 调用方自行叠加。
+class CardFrame : public QFrame {
+public:
+    explicit CardFrame(QWidget* parent = nullptr);
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+};
+
 // ---- 工厂 ----
-QFrame* makeCard(QWidget* parent = nullptr);
+CardFrame* makeCard(QWidget* parent = nullptr);
 QFrame* makeDivider(QWidget* parent = nullptr);
 QLabel* makeLabel(const QString& text, const QString& objectName, TypeToken token,
                   int weight = 400, QWidget* parent = nullptr);
+// 「?」提示图标：详细说明收进 Tooltip，界面只留一行精简文案。
+IconView* makeHelpIcon(const QString& tip, QWidget* parent = nullptr);
 
 }  // namespace lsc

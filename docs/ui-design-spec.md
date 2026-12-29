@@ -92,8 +92,8 @@
 | 圆角 | 卡片 20dp、按钮 14dp、输入/内嵌块 12dp、配对码块 16dp、胶囊 999dp、弹窗 20dp、Windows 窗口 12dp |
 | 描边 | 1dp（Qt 1px），颜色 `outline`；卡片额外 1dp `separator` 内分割线 |
 | 阴影 | 仅亮色：`0 8px 24px rgba(0,0,0,0.10)`（`shadow` 令牌）；暗色不投影，改用 `outline` 描边 |
-| 毛玻璃 | Android API ≥31：`RenderEffect` blur **24dp** + `bg_glass`；API <31 与 **TV 一律** `bg_glass_solid`（TV GPU 成本高，禁止实时模糊）；Windows 不使用毛玻璃，侧栏/工具栏用 `bg_elevated` |
-| 层级 | 页面 `bg_base` → 卡片 `bg_elevated` → 卡内嵌块 `bg_elevated_2` → 弹窗 `bg_elevated` + `scrim`(40%/60%) |
+| 毛玻璃 | Android API ≥31：`RenderEffect` blur **24dp** + `bg_glass`；API <31 与 **TV 一律** `bg_glass_solid`（TV GPU 成本高，禁止实时模糊）；Windows 不使用毛玻璃，侧栏/标题栏/工具栏用 `bg_rail` |
+| 层级 | 页面 `bg_base` → 卡片 `bg_elevated` → 卡内嵌块 `bg_elevated_2` → 弹窗 `bg_elevated` + `scrim`(40%/60%)；Windows 外壳层 `bg_rail`（浅色 `#F3F5F9` / 深色 `#0F1520`）夹在 `bg_base` 与 `bg_elevated` 之间 |
 
 ### 1.2 图标
 
@@ -248,6 +248,19 @@ namespace Theme {
   ```
   其中 `%error_15%` 由 `Theme::qss()` 计算（`error` 15% alpha 叠 `bg_elevated`）。
 - 主按钮白字：QSS 槽位 `%on_accent%`，只在 `Theme.cpp` 内取常量 `#FFFFFF`（该文件是 G11 的豁免范围）；其它文件一律写 `%on_accent%`。`Theme::onAccent()` 亦返回该色，供自绘控件使用。
+
+**Windows 端 2026-12-29 对齐 Android Daylight v3 调色板**（`Theme.cpp` 常量表）：
+
+| 项 | 取值 | 说明 |
+| --- | --- | --- |
+| 品牌主色 | 浅色 `#2563EB` / 深色 `#5B8DEF` | 与 Android `colors.xml` 同值；取代原 Apple 蓝 `#0071E3` |
+| 其余语义色 | 与 §2.1 v3 表一致 | `text_*` / `ok` / `warn` / `error` / `separator` / `outline` / `shadow` 全部对齐 |
+| Windows 追加令牌 | `BgRail`（side bar/标题栏/工具栏）、`AccentSoft`（选中浅底 / 禁用选中） | 枚举**尾部追加**（19 → 21），既有索引不变 |
+| 层级 | 内容区 `BgBase`（浅纯白 / 深 `#0B1018`）→ 外壳 `BgRail` → 卡片 `BgElevated` | 侧栏与内容区用底色差分层，不再同色 |
+| 卡片 | `CardFrame` 自绘：柔和投影（`Shadow` 三档叠加）+ 1px `Outline` + 20dp 圆角，四周内缩 `CardShadowMargin=6dp` | 取代 `QFrame#Card` QSS 规则；`makeCard()` 已带内缩边距 |
+| 分段控件 | 容器 `BgElevated2`；选中段 `Accent` 实心 + `on_accent` 文字；禁用选中 `AccentSoft` + `text_tertiary` | 不再靠描边区分选中 |
+| 侧栏选中项 | 内缩 6dp 的胶囊（`AccentSoft`）+ 左缘 3×18dp 主色竖条 | 不再铺满整条侧栏 |
+| 渐进式披露 | 副屏未开启时「输出档位 / 旋转」置灰并显示原因行 | `refreshSecondary()` 同步 |
 
 **必须使用语义色的控件（覆盖清单）**：所有 `QWidget` 背景、`QLabel/QCheckBox/QPushButton/QLineEdit/QListView/QTableView/QPlainTextEdit` 的前景/背景/边框、自绘图元（`QPainter` 填充与描边）、`QMenu`（自绘）、弹窗标题与说明、图标着色。
 **豁免清单**：系统原生 IME 候选窗、`QFileDialog`/`QMessageBox` 等系统对话框（新代码禁止使用，旧代码按 §11 迁移）、托盘原生菜单的系统绘制的勾选/悬停高亮。

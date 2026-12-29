@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 env:
-  APP_VERSION: '1.7.0'
+  APP_VERSION: '1.7.1'
   QT_VERSION: '6.7.2'
   # 可选 Authenticode 签名（docs/code-signing.md）：配置这两个 secret 后自动签名；
   # 未配置时跳过签名步骤，更新器按 SHA-256 + 大小校验放行未签名包。

@@ -7,9 +7,13 @@
 
 | 端 | 已发布版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.7.0` | [`LanScreen-Setup-1.7.0.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.7.0) |
+| Windows 服务端 | `1.7.1` | [`LanScreen-Setup-1.7.1.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.7.1) |
 | Android TV 客户端 | `1.4.0`（versionCode 31） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.4.0) |
 
+> 1.7.1（仅 Windows）：**界面视觉与层级刷新**——品牌蓝对齐 Android Daylight v3（浅色 `#2563EB` / 深色 `#5B8DEF`），
+> 侧栏/标题栏/工具栏与内容区分层、卡片带投影与描边、分段控件选中改主色实心、侧栏选中改内缩胶囊+左高亮条、
+> 副屏页精简文案（说明收进「?」提示）并在副屏未开启时置灰输出档位/旋转。协议未变，TV 端无需升级。
+>
 > 1.7.0 / 1.4.0：**4K60 投屏**——TV 上报屏幕最高显示模式与硬解 4K 能力，副屏按 TV 最高分辨率自动设置（上限 3840×2160@60），
 > 新增「原画 4K60 / 4K30」画质档，高码率会话媒体明文传输（控制通道仍加密认证）。需双端同时升级。
 
@@ -324,7 +328,7 @@ gap NACK + ABR 丢包自适应、DLNA 投送（免装 App 的电视/盒子）、
 推送 tag 触发 CI 构建并挂到 GitHub Release：
 
 ```bash
-git tag windows-v1.7.0 && git push origin windows-v1.7.0   # Windows 安装包
+git tag windows-v1.7.1 && git push origin windows-v1.7.1   # Windows 安装包
 git tag android-v1.4.0 && git push origin android-v1.4.0   # TV APK
 ```
 

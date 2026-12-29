@@ -492,13 +492,45 @@ void ProgressStrip::paintEvent(QPaintEvent*) {
     p.drawRoundedRect(QRectF(0, 0, width() * m_fraction, height()), radius, radius);
 }
 
+// ---------------------------------------------------------------- CardFrame
+CardFrame::CardFrame(QWidget* parent) : QFrame(parent) {
+    // 不用 QSS 的 QFrame#Card：投影与圆角描边统一自绘，避免样式表与自绘叠两层。
+    setObjectName(QStringLiteral("CardFrame"));
+    watchTheme(this);
+}
+
+void CardFrame::paintEvent(QPaintEvent*) {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const qreal margin = Theme::Metrics::CardShadowMargin;
+    const QRectF body = QRectF(rect()).adjusted(margin, margin, -margin, -margin);
+    const qreal radius = Theme::Metrics::RadiusCard;
+
+    // 柔和投影：三层递减 alpha 的圆角矩形，向下偏移 1~3px（QPainter 无廉价模糊，用叠加近似）。
+    static const qreal kShadowScale[3] = {0.55, 0.36, 0.18};
+    for (int i = 0; i < 3; ++i) {
+        QColor shadow = Theme::color(Token::Shadow);
+        shadow.setAlphaF(qMin<qreal>(shadow.alphaF() * kShadowScale[i], 0.30));
+        const qreal grow = i * 1.5;
+        const qreal drop = 1.0 + i;
+        p.setPen(Qt::NoPen);
+        p.setBrush(shadow);
+        p.drawRoundedRect(body.adjusted(-grow, -grow + drop, grow, grow + drop), radius + grow,
+                          radius + grow);
+    }
+
+    p.setBrush(Theme::color(Token::BgElevated));
+    p.setPen(QPen(Theme::color(Token::Outline), 1.0));
+    p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+}
+
 // ---------------------------------------------------------------- 工厂
-QFrame* makeCard(QWidget* parent) {
-    auto* card = new QFrame(parent);
-    card->setObjectName(QStringLiteral("Card"));
+CardFrame* makeCard(QWidget* parent) {
+    auto* card = new CardFrame(parent);
     auto* layout = new QVBoxLayout(card);
-    layout->setContentsMargins(Theme::Metrics::CardPadding, Theme::Metrics::CardPadding,
-                               Theme::Metrics::CardPadding, Theme::Metrics::CardPadding);
+    // 卡片本体已内缩 CardShadowMargin，内容边距需叠加，否则视觉内边距会少一圈。
+    const int pad = Theme::Metrics::CardPadding + Theme::Metrics::CardShadowMargin;
+    layout->setContentsMargins(pad, pad, pad, pad);
     layout->setSpacing(Theme::Metrics::CardGap);
     return card;
 }
@@ -517,6 +549,14 @@ QLabel* makeLabel(const QString& text, const QString& objectName, TypeToken toke
     label->setObjectName(objectName);
     label->setFont(Theme::font(token, weight));
     return label;
+}
+
+IconView* makeHelpIcon(const QString& tip, QWidget* parent) {
+    auto* icon = new IconView(QStringLiteral("info"), Theme::Metrics::HelpIconSize,
+                              Token::TextTertiary, parent);
+    icon->setToolTip(tip);
+    icon->setCursor(Qt::WhatsThisCursor);
+    return icon;
 }
 
 }  // namespace lsc

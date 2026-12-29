@@ -17,55 +17,62 @@ namespace lsc {
 namespace {
 
 // ---- 调色板（唯一允许出现字面色值的位置，G11 豁免） ----
-using Palette = std::array<QColor, 19>;
+using Palette = std::array<QColor, 21>;
 
 constexpr int ti(Token token) { return static_cast<int>(token); }
 
+// 品牌主色沿用 Android Daylight v3：浅色 #2563EB / 深色 #5B8DEF（沉稳科技蓝，
+// 取代此前 Apple 蓝 #0071E3）。Windows 额外分层：内容区 BgBase / 外壳 BgRail /
+// 卡片 BgElevated / 卡内嵌块 BgElevated2；BgRail 取 Android bg_base 同值。
 Palette makeLightPalette() {
     Palette p{};
-    p[ti(Token::BgBase)] = QColor(0xF2, 0xF2, 0xF7);
-    p[ti(Token::BgElevated)] = QColor(0xFF, 0xFF, 0xFF);
-    p[ti(Token::BgElevated2)] = QColor(0xF2, 0xF2, 0xF7);
+    p[ti(Token::BgBase)] = QColor(0xFF, 0xFF, 0xFF);        // 内容区纯白
+    p[ti(Token::BgRail)] = QColor(0xF3, 0xF5, 0xF9);        // 侧栏 / 标题栏 / 工具栏浅灰
+    p[ti(Token::BgElevated)] = QColor(0xFF, 0xFF, 0xFF);    // 卡片
+    p[ti(Token::BgElevated2)] = QColor(0xE9, 0xED, 0xF4);   // 次按钮 / 分段条 / 卡内嵌块
     p[ti(Token::BgGlass)] = QColor(255, 255, 255, 184);
-    p[ti(Token::BgGlassSolid)] = QColor(0xFB, 0xFB, 0xFD);
-    p[ti(Token::TextPrimary)] = QColor(0x00, 0x00, 0x00);
-    p[ti(Token::TextSecondary)] = QColor(0x6C, 0x6C, 0x70);
-    p[ti(Token::TextTertiary)] = QColor(0x8A, 0x8A, 0x90);
-    p[ti(Token::Separator)] = QColor(60, 60, 67, 74);
-    p[ti(Token::Outline)] = QColor(0, 0, 0, 15);
-    p[ti(Token::Accent)] = QColor(0x00, 0x71, 0xE3);
-    p[ti(Token::AccentPressed)] = QColor(0x00, 0x50, 0x8F);
-    p[ti(Token::AccentText)] = QColor(0x0A, 0x5F, 0xA8);
-    p[ti(Token::FocusRing)] = QColor(0x00, 0x71, 0xE3);
-    p[ti(Token::Ok)] = QColor(0x16, 0x6B, 0x2C);
-    p[ti(Token::Warn)] = QColor(0xB3, 0x40, 0x0B);
-    p[ti(Token::Error)] = QColor(0xB3, 0x26, 0x1E);
-    p[ti(Token::Scrim)] = QColor(0, 0, 0, 102);
-    p[ti(Token::Shadow)] = QColor(0, 0, 0, 26);
+    p[ti(Token::BgGlassSolid)] = QColor(0xFB, 0xFC, 0xFE);
+    p[ti(Token::TextPrimary)] = QColor(0x12, 0x19, 0x26);
+    p[ti(Token::TextSecondary)] = QColor(0x4A, 0x55, 0x68);
+    p[ti(Token::TextTertiary)] = QColor(0x8B, 0x96, 0xA8);
+    p[ti(Token::Separator)] = QColor(0x4A, 0x55, 0x68, 0x24);
+    p[ti(Token::Outline)] = QColor(0x12, 0x19, 0x26, 0x14);
+    p[ti(Token::Accent)] = QColor(0x25, 0x63, 0xEB);
+    p[ti(Token::AccentPressed)] = QColor(0x1D, 0x4E, 0xD8);
+    p[ti(Token::AccentText)] = QColor(0x1D, 0x4E, 0xD8);
+    p[ti(Token::FocusRing)] = QColor(0x25, 0x63, 0xEB);
+    p[ti(Token::Ok)] = QColor(0x15, 0x80, 0x3D);
+    p[ti(Token::Warn)] = QColor(0xB4, 0x53, 0x09);
+    p[ti(Token::Error)] = QColor(0xB9, 0x1C, 0x1C);
+    p[ti(Token::Scrim)] = QColor(0x12, 0x19, 0x26, 0x66);
+    p[ti(Token::Shadow)] = QColor(0x12, 0x19, 0x26, 0x29);
+    p[ti(Token::AccentSoft)] = QColor(0xE4, 0xEC, 0xFD);    // tonal 容器：选中项 / 禁用选中
     return p;
 }
 
 Palette makeDarkPalette() {
     Palette p{};
-    p[ti(Token::BgBase)] = QColor(0x00, 0x00, 0x00);
-    p[ti(Token::BgElevated)] = QColor(0x1C, 0x1C, 0x1E);
-    p[ti(Token::BgElevated2)] = QColor(0x2C, 0x2C, 0x2E);
-    p[ti(Token::BgGlass)] = QColor(28, 28, 30, 184);
-    p[ti(Token::BgGlassSolid)] = QColor(0x14, 0x14, 0x16);
-    p[ti(Token::TextPrimary)] = QColor(0xFF, 0xFF, 0xFF);
-    p[ti(Token::TextSecondary)] = QColor(0x98, 0x98, 0x9F);
-    p[ti(Token::TextTertiary)] = QColor(0x8E, 0x8E, 0x93);
-    p[ti(Token::Separator)] = QColor(84, 84, 88, 166);
-    p[ti(Token::Outline)] = QColor(255, 255, 255, 20);
-    p[ti(Token::Accent)] = QColor(0x0E, 0x74, 0xE0);
-    p[ti(Token::AccentPressed)] = QColor(0x0A, 0x57, 0xAE);
-    p[ti(Token::AccentText)] = QColor(0x64, 0xB5, 0xFF);
-    p[ti(Token::FocusRing)] = QColor(0x64, 0xB5, 0xFF);
-    p[ti(Token::Ok)] = QColor(0x30, 0xD1, 0x58);
-    p[ti(Token::Warn)] = QColor(0xFF, 0x9F, 0x0A);
-    p[ti(Token::Error)] = QColor(0xFF, 0x69, 0x61);
+    p[ti(Token::BgBase)] = QColor(0x0B, 0x10, 0x18);        // 内容区最暗
+    p[ti(Token::BgRail)] = QColor(0x0F, 0x15, 0x20);        // 侧栏略亮一层（= Android bg_base）
+    p[ti(Token::BgElevated)] = QColor(0x17, 0x1F, 0x2D);    // 卡片
+    p[ti(Token::BgElevated2)] = QColor(0x22, 0x2D, 0x3F);
+    p[ti(Token::BgGlass)] = QColor(23, 31, 45, 184);
+    p[ti(Token::BgGlassSolid)] = QColor(0x13, 0x1A, 0x26);
+    p[ti(Token::TextPrimary)] = QColor(0xF2, 0xF5, 0xFA);
+    p[ti(Token::TextSecondary)] = QColor(0xA7, 0xB2, 0xC4);
+    p[ti(Token::TextTertiary)] = QColor(0x7C, 0x8A, 0xA0);
+    p[ti(Token::Separator)] = QColor(0xA7, 0xB2, 0xC4, 0x2E);
+    p[ti(Token::Outline)] = QColor(0xF2, 0xF5, 0xFA, 0x1F);
+    p[ti(Token::Accent)] = QColor(0x5B, 0x8D, 0xEF);
+    p[ti(Token::AccentPressed)] = QColor(0x7F, 0xA6, 0xF5);
+    p[ti(Token::AccentText)] = QColor(0x9D, 0xBD, 0xF7);
+    p[ti(Token::FocusRing)] = QColor(0x7F, 0xA6, 0xF5);
+    p[ti(Token::Ok)] = QColor(0x4A, 0xDE, 0x80);
+    p[ti(Token::Warn)] = QColor(0xFB, 0xBF, 0x24);
+    p[ti(Token::Error)] = QColor(0xF8, 0x71, 0x71);
     p[ti(Token::Scrim)] = QColor(0, 0, 0, 153);
     p[ti(Token::Shadow)] = QColor(0, 0, 0, 153);
+    p[ti(Token::AccentSoft)] = QColor(0x1E, 0x3A, 0x5F);
     return p;
 }
 
@@ -210,6 +217,7 @@ QString qss() {
         tokens.insert(QString::fromLatin1(name), cssColor(c));
     };
     addColor("bg_base", color(Token::BgBase));
+    addColor("bg_rail", color(Token::BgRail));
     addColor("bg_elevated", color(Token::BgElevated));
     addColor("bg_elevated_2", color(Token::BgElevated2));
     addColor("bg_glass", color(Token::BgGlass));
@@ -222,6 +230,7 @@ QString qss() {
     addColor("accent", color(Token::Accent));
     addColor("accent_pressed", color(Token::AccentPressed));
     addColor("accent_text", color(Token::AccentText));
+    addColor("accent_soft", color(Token::AccentSoft));
     addColor("focus_ring", color(Token::FocusRing));
     addColor("ok", color(Token::Ok));
     addColor("warn", color(Token::Warn));
@@ -239,8 +248,10 @@ QString qss() {
     addColor("warn_15", withAlpha(Token::Warn, 0.15));
     addColor("accent_15", withAlpha(Token::Accent, 0.15));
     addColor("neutral_12", withAlpha(Token::TextTertiary, 0.12));
-    addColor("bg_elevated_hover", color(Token::BgElevated).lighter(g_dark ? 106 : 104));
-    addColor("bg_elevated_2_hover", color(Token::BgElevated2).lighter(g_dark ? 106 : 104));
+    addColor("bg_elevated_hover", g_dark ? color(Token::BgElevated).lighter(106)
+                                         : color(Token::BgElevated).darker(104));
+    addColor("bg_elevated_2_hover", g_dark ? color(Token::BgElevated2).lighter(108)
+                                           : color(Token::BgElevated2).darker(104));
     addColor("accent_hover", color(Token::Accent).lighter(g_dark ? 106 : 104));
 
     auto addInt = [&tokens](const char* name, int value) {
@@ -250,6 +261,7 @@ QString qss() {
     addInt("r_card", Metrics::RadiusCard);
     addInt("r_button", Metrics::RadiusButton);
     addInt("r_input", Metrics::RadiusInput);
+    addInt("r_segment", Metrics::RadiusSegment);
     addInt("r_code", Metrics::RadiusCode);
     addInt("r_dialog", Metrics::RadiusDialog);
     addInt("r_pill", Metrics::PillHeight / 2);
@@ -272,7 +284,7 @@ QWidget#DialogRoot {
     background: transparent;
 }
 QWidget#Toolbar {
-    background: %bg_elevated%;
+    background: %bg_rail%;
     border-bottom: 1px solid %separator%;
 }
 QLabel {
@@ -422,28 +434,40 @@ QPushButton#Text:focus {
 QPushButton#Segment {
     background: transparent;
     color: %text_secondary%;
-    border: 1px solid transparent;
-    border-radius: %r_input%px;
-    padding-left: 16px;
-    padding-right: 16px;
+    border: none;
+    border-radius: %r_segment%px;
+    padding-left: 12px;
+    padding-right: 12px;
 }
 QPushButton#Segment:hover:!checked {
-    background: %bg_elevated_hover%;
+    background: %bg_elevated_2_hover%;
     color: %text_primary%;
 }
 QPushButton#Segment:pressed:!checked {
     background: %bg_elevated_2%;
     color: %text_primary%;
 }
-/* 选中段：accent 描边 + 抬升一级底色。SegmentBar 容器是 bg_elevated_2，
-   选中段必须比容器更亮才能读出"当前项"（此前用 bg_elevated 反而更暗）。 */
+/* 选中段：主色实心填充 + 主色前景（分段控制器规范：选中一眼可辨，不再靠描边）。
+   SegmentBar 容器是 bg_elevated_2，未选中项即"浅灰底 + 次要文字"。 */
 QPushButton#Segment:checked {
-    background: %bg_elevated_2_hover%;
-    color: %text_primary%;
-    border: 1px solid %accent%;
+    background: %accent%;
+    color: %on_accent%;
+    border: none;
 }
 QPushButton#Segment:checked:hover {
-    background: %bg_elevated_2_hover%;
+    background: %accent_hover%;
+}
+QPushButton#Segment:checked:pressed {
+    background: %accent_pressed%;
+}
+/* 渐进式披露：不可用时整体置灰，选中段降为主色浅底，避免看起来仍然可点。 */
+QPushButton#Segment:disabled {
+    background: transparent;
+    color: %text_tertiary%;
+}
+QPushButton#Segment:checked:disabled {
+    background: %accent_soft%;
+    color: %text_tertiary%;
 }
 QPushButton#StepperButton {
     background: %bg_elevated_2%;

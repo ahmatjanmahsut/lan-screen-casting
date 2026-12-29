@@ -12,10 +12,11 @@ class QWidget;
 
 namespace lsc {
 
-// 19 个语义令牌，与 Android 端同名同序（§2.1）。
+// 21 个语义令牌：前 19 个与 Android 端同名同序（§2.1），
+// BgRail / AccentSoft 是 Windows 端「侧栏分层 + 选中态浅底」的补充令牌（追加在尾部，不改既有索引）。
 enum class Token {
-    BgBase,         // 页面底色
-    BgElevated,     // 卡片 / 弹窗 / 侧栏 / 标题栏
+    BgBase,         // 页面底色（内容区）
+    BgElevated,     // 卡片 / 弹窗
     BgElevated2,    // 卡内嵌块 / 次按钮 / 按下态
     BgGlass,        // 毛玻璃层（Windows 不使用，保留同名令牌）
     BgGlassSolid,   // 毛玻璃退化
@@ -32,7 +33,9 @@ enum class Token {
     Warn,
     Error,
     Scrim,
-    Shadow
+    Shadow,
+    BgRail,         // 侧边栏 / 标题栏 / 工具栏底色（与内容区 BgBase 拉开一层）
+    AccentSoft      // 主色浅底：侧栏选中项 / 分段控件禁用选中态
 };
 
 // 字号令牌（§3.1）；Windows 以 pt 声明：pt = sp × 0.75。
@@ -101,15 +104,18 @@ constexpr int ResizeHitMargin = 8;
 constexpr int TitleBarHeight = 44;
 constexpr int WindowButton = 44;
 constexpr int RailWidth = 240;
-constexpr int RailItemHeight = 40;
-constexpr int RailItemSpacing = 4;
+constexpr int RailItemHeight = 36;
+constexpr int RailItemSpacing = 2;
 constexpr int RailLabelPt = 14;  // C04：Windows 侧栏标签 14pt
-constexpr int RailIconInset = 16;
-constexpr int RailLabelInset = 44;
+constexpr int RailIconSize = 18;
+constexpr int RailIconInset = 14;
+constexpr int RailLabelInset = 38;      // 图标 14 + 18 + 6 间隙
+constexpr int RailSelectedInset = 6;    // 选中胶囊左右内缩，不铺满整条侧栏
 constexpr int RailAccentWidth = 3;
-constexpr int RailAccentHeight = 20;
+constexpr int RailAccentHeight = 18;
 constexpr int ToolbarHeight = 44;
 constexpr int StatusTextMaxWidth = 320;
+constexpr int StatusIconSize = 16;
 
 constexpr int PageMarginH = 32;
 constexpr int PageMarginV = 24;
@@ -127,6 +133,9 @@ constexpr int ButtonHeight = 50;
 constexpr int TextButtonHeight = 32;
 constexpr int SettingRowHeight = 56;
 constexpr int CardPadding = 20;
+constexpr int CardShadowMargin = 6;   // 卡片四周留给投影的外边距（内容区自动内缩）
+constexpr int SettingLabelWidth = 88; // 行标签固定列宽（副屏页「输出档位 / 旋转」左列对齐）
+constexpr int HelpIconSize = 16;
 constexpr int PillHeight = 28;
 constexpr int PillPaddingH = 12;
 constexpr int PillPaddingV = 6;
@@ -134,6 +143,7 @@ constexpr int PillPaddingV = 6;
 constexpr int RadiusCard = 20;
 constexpr int RadiusButton = 14;
 constexpr int RadiusInput = 12;
+constexpr int RadiusSegment = 10;   // 分段控件选中胶囊（容器 r_input 12 - 2px 内边距）
 constexpr int RadiusCode = 16;
 constexpr int RadiusDialog = 20;
 constexpr int ButtonPaddingH = 20;

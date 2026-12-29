@@ -113,28 +113,30 @@ protected:
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
-        const QRectF box = QRectF(rect()).adjusted(0, 0, 0, 0);
+        const QRectF box = QRectF(rect());
+        // 选中 / 悬停：内缩的圆角胶囊（不再铺满整条侧栏），选中用主色浅底 + 左侧高亮条。
+        const QRectF pill = box.adjusted(Theme::Metrics::RailSelectedInset, 1,
+                                         -Theme::Metrics::RailSelectedInset, -1);
         if (m_selected || m_hover) {
             p.setPen(Qt::NoPen);
-            p.setBrush(m_selected ? Theme::color(Token::BgElevated2)
-                                  : Theme::withAlpha(Token::BgElevated2, 0.6));
-            p.drawRoundedRect(box.adjusted(0, 1, 0, -1), Theme::Metrics::RadiusInput,
-                              Theme::Metrics::RadiusInput);
+            p.setBrush(m_selected ? Theme::color(Token::AccentSoft)
+                                  : Theme::withAlpha(Token::TextTertiary, 0.10));
+            p.drawRoundedRect(pill, Theme::Metrics::RadiusInput, Theme::Metrics::RadiusInput);
         }
         if (m_selected) {
             p.setPen(Qt::NoPen);
             p.setBrush(Theme::color(Token::Accent));
-            p.drawRoundedRect(QRectF(0, (height() - Theme::Metrics::RailAccentHeight) / 2.0,
+            p.drawRoundedRect(QRectF(pill.left(), (height() - Theme::Metrics::RailAccentHeight) / 2.0,
                                      Theme::Metrics::RailAccentWidth,
                                      Theme::Metrics::RailAccentHeight),
                               1.5, 1.5);
         }
 
-        const int iconSize = Theme::Metrics::IconSizeSmall;
+        const int iconSize = Theme::Metrics::RailIconSize;
         Icon::paint(p, m_icon,
                     QRectF(Theme::Metrics::RailIconInset, (height() - iconSize) / 2.0, iconSize,
                            iconSize),
-                    Theme::color(m_selected ? Token::AccentText : Token::TextSecondary));
+                    Theme::color(m_selected ? Token::Accent : Token::TextSecondary));
 
         QFont textFont = Theme::font(TypeToken::Body, m_selected ? 600 : 400);
         textFont.setPointSizeF(Theme::Metrics::RailLabelPt);
@@ -147,7 +149,7 @@ protected:
         if (hasFocus()) {
             p.setBrush(Qt::NoBrush);
             p.setPen(QPen(Theme::color(Token::FocusRing), 2));
-            p.drawRoundedRect(box.adjusted(1, 1, -1, -1), Theme::Metrics::RadiusInput,
+            p.drawRoundedRect(pill.adjusted(1, 0, -1, 0), Theme::Metrics::RadiusInput,
                               Theme::Metrics::RadiusInput);
         }
     }
@@ -206,7 +208,8 @@ public:
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);
-        p.fillRect(rect(), Theme::color(Token::BgElevated));
+        // 侧栏用 BgRail（与内容区 BgBase 拉开一层），右侧 1px 分隔线保留。
+        p.fillRect(rect(), Theme::color(Token::BgRail));
         p.setPen(QPen(Theme::color(Token::Separator), 1));
         p.drawLine(width() - 1, 0, width() - 1, height());
     }
@@ -360,17 +363,23 @@ QWidget* MainWindow::buildToolbar(QWidget* parent) {
     layout->addWidget(m_discoverable);
     layout->addStretch(1);
 
+    // 右上角状态簇：采集后端收进图标 Tooltip，只留一行状态文字（释放顶部空间）。
     // 采集后端标识（DXGI / GDI），RDP 会话回退 GDI 时用户可一眼看到
-    m_backendLabel = new QLabel(QStringLiteral("采集：—"), bar);
-    m_backendLabel->setObjectName(QStringLiteral("Caption"));
-    m_backendLabel->setFont(Theme::font(TypeToken::Caption));
-    layout->addWidget(m_backendLabel, 0);
+    auto* statusCluster = new QWidget(bar);
+    auto* clusterLayout = new QHBoxLayout(statusCluster);
+    clusterLayout->setContentsMargins(0, 0, 0, 0);
+    clusterLayout->setSpacing(Theme::space(2));
+    m_backendIcon = new IconView(QStringLiteral("diagnostics"), Theme::Metrics::StatusIconSize,
+                                 Token::TextTertiary, statusCluster);
+    m_backendIcon->setToolTip(QStringLiteral("采集后端：—"));
+    clusterLayout->addWidget(m_backendIcon, 0, Qt::AlignVCenter);
 
-    m_statusText = new QLabel(QStringLiteral("就绪"), bar);
+    m_statusText = new QLabel(QStringLiteral("就绪"), statusCluster);
     m_statusText->setObjectName(QStringLiteral("Caption"));
     m_statusText->setFont(Theme::font(TypeToken::Caption));
     m_statusText->setMaximumWidth(Theme::Metrics::StatusTextMaxWidth);
-    layout->addWidget(m_statusText, 0);
+    clusterLayout->addWidget(m_statusText, 0, Qt::AlignVCenter);
+    layout->addWidget(statusCluster, 0);
 
     connect(m_discoverable, &QCheckBox::toggled, this, [this](bool on) {
         if (m_discoverSwitch) {
@@ -638,97 +647,106 @@ QWidget* MainWindow::buildDevicesPage() {
 }
 
 // ---------------------------------------------------------------- W2 副屏
-// UU 风格副屏页：上半是「虚拟副屏」（OS 级虚拟显示器，画质/旋转/系统设置入口），
-// 下半是「投送到电视」（发现接收端 → TV App 触发回连 / DLNA 实时流投送）。
+// UU 风格副屏页：虚拟副屏（OS 级虚拟显示器，输出档位 / 旋转 / 系统设置入口）。
+// 信息架构：卡片标题 + 一行精简说明，详细解释收进「?」Tooltip；
+// 副屏未开启时输出档位与旋转整体置灰（渐进式披露），不展示无效选项。
 QWidget* MainWindow::buildSecondaryPage() {
     auto* content = new QWidget;
     auto* layout = new QVBoxLayout(content);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(Theme::Metrics::CardGap);
+    // 卡片四周已自带投影外边距，容器间距只补一点。
+    layout->setSpacing(Theme::space(1));
 
-    auto addCard = [content, layout](const QString& title, const QString& description) {
-        auto* card = makeCard(content);
-        auto* cardLayout = static_cast<QVBoxLayout*>(card->layout());
-        cardLayout->addWidget(
-            makeLabel(title, QStringLiteral("SectionTitle"), TypeToken::Section, 600, card));
-        auto* desc = makeLabel(description, QStringLiteral("Caption"), TypeToken::Caption, 400,
-                               card);
-        desc->setWordWrap(true);
-        cardLayout->addWidget(desc);
-        layout->addWidget(card);
-        return card;
+    auto* vddCard = makeCard(content);
+    auto* cardLayout = static_cast<QVBoxLayout*>(vddCard->layout());
+
+    // 标题行：标题 + 「?」提示（长说明进 Tooltip，界面只留一行精简文案）。
+    auto* titleRow = new QWidget(vddCard);
+    auto* titleLayout = new QHBoxLayout(titleRow);
+    titleLayout->setContentsMargins(0, 0, 0, 0);
+    titleLayout->setSpacing(Theme::space(2));
+    titleLayout->addWidget(makeLabel(QStringLiteral("虚拟副屏"), QStringLiteral("SectionTitle"),
+                                     TypeToken::Section, 600, titleRow));
+    titleLayout->addWidget(
+        makeHelpIcon(QStringLiteral("虚拟显示器作为第二屏：开关在首页「局域网设备」卡片里，"
+                                    "默认关闭，只有你主动打开才会启用，关闭软件时同步关闭。\n"
+                                    "位置与布局方向请在系统显示设置里拖动虚拟屏。"),
+                     titleRow),
+        0, Qt::AlignVCenter);
+    titleLayout->addStretch(1);
+    cardLayout->addWidget(titleRow);
+
+    auto* desc = makeLabel(
+        QStringLiteral("调整输出档位与旋转；位置与布局在系统显示设置里拖动。"),
+        QStringLiteral("Caption"), TypeToken::Caption, 400, vddCard);
+    desc->setWordWrap(true);
+    cardLayout->addWidget(desc);
+
+    // 行：左标签（正文字号，与右侧选项组垂直居中）+ 右选项组。
+    auto addRow = [vddCard, cardLayout](const QString& text, QWidget* control) {
+        auto* row = new QWidget(vddCard);
+        auto* rowLayout = new QHBoxLayout(row);
+        rowLayout->setContentsMargins(0, 0, 0, 0);
+        rowLayout->setSpacing(Theme::Metrics::InlineGap);
+        auto* label = makeLabel(text, QStringLiteral("SettingTitle"), TypeToken::Body, 400, row);
+        label->setFixedWidth(Theme::Metrics::SettingLabelWidth);
+        rowLayout->addWidget(label, 0, Qt::AlignVCenter);
+        rowLayout->addStretch(1);
+        rowLayout->addWidget(control, 0, Qt::AlignVCenter);
+        cardLayout->addWidget(row);
     };
 
-    // ---- 卡片：虚拟副屏（开关在首页「局域网设备」卡片里）----
-    auto* vddCard = addCard(
-        QStringLiteral("虚拟副屏"),
-        QStringLiteral("虚拟显示器作为第二屏：开关在首页「局域网设备」卡片里，默认关闭，"
-                       "只有你主动打开才会启用，关闭软件时同步关闭。这里调整它的输出档位与"
-                       "旋转；位置与布局方向请在系统显示设置里拖动虚拟屏。"));
-    {
-        auto* cardLayout = static_cast<QVBoxLayout*>(vddCard->layout());
-        auto* resolutionRow = new QWidget(vddCard);
-        auto* resolutionLayout = new QHBoxLayout(resolutionRow);
-        resolutionLayout->setContentsMargins(0, 0, 0, 0);
-        resolutionLayout->setSpacing(Theme::Metrics::InlineGap);
-        resolutionLayout->addWidget(
-            makeLabel(QStringLiteral("输出档位"), QStringLiteral("Muted"), TypeToken::Caption,
-                      400, resolutionRow));
-        resolutionLayout->addStretch(1);
-        m_vddResolutionSeg = new SegmentedControl(
-            {QStringLiteral("自动（跟随电视）"), QStringLiteral("1920×1080"),
-             QStringLiteral("1280×720"), QStringLiteral("2560×1440"),
-             QStringLiteral("3840×2160")},
-            resolutionRow);
-        resolutionLayout->addWidget(m_vddResolutionSeg);
-        cardLayout->addWidget(resolutionRow, 0, Qt::AlignLeft);
+    m_vddResolutionSeg = new SegmentedControl(
+        {QStringLiteral("自动"), QStringLiteral("1920×1080"), QStringLiteral("1280×720"),
+         QStringLiteral("2560×1440"), QStringLiteral("3840×2160")},
+        vddCard);
+    m_vddResolutionSeg->setToolTip(QStringLiteral("自动 = 跟随电视端上报的最高分辨率"));
+    addRow(QStringLiteral("输出档位"), m_vddResolutionSeg);
 
-        auto* rotationRow = new QWidget(vddCard);
-        auto* rotationLayout = new QHBoxLayout(rotationRow);
-        rotationLayout->setContentsMargins(0, 0, 0, 0);
-        rotationLayout->setSpacing(Theme::Metrics::InlineGap);
-        rotationLayout->addWidget(
-            makeLabel(QStringLiteral("旋转"), QStringLiteral("Muted"), TypeToken::Caption, 400,
-                      rotationRow));
-        rotationLayout->addStretch(1);
-        m_vddRotationSeg = new SegmentedControl(
-            {QStringLiteral("0°"), QStringLiteral("90°"), QStringLiteral("180°"),
-             QStringLiteral("270°")},
-            rotationRow);
-        rotationLayout->addWidget(m_vddRotationSeg);
-        cardLayout->addWidget(rotationRow, 0, Qt::AlignLeft);
+    m_vddRotationSeg = new SegmentedControl(
+        {QStringLiteral("0°"), QStringLiteral("90°"), QStringLiteral("180°"),
+         QStringLiteral("270°")},
+        vddCard);
+    addRow(QStringLiteral("旋转"), m_vddRotationSeg);
 
-        // 记住上次选择（QSettings），与设置页主题持久化同一命名空间。
-        // V2 键：档位表加了「自动（跟随电视）」与 4K，旧键索引含义不同，弃用。
-        QSettings settings;
-        const int savedResolution =
-            qBound(0, settings.value(QStringLiteral("ui/secondaryResolutionV2"), 0).toInt(), 4);
-        const int savedRotation =
-            qBound(0, settings.value(QStringLiteral("ui/secondaryRotation"), 0).toInt(), 3);
-        m_vddResolutionSeg->setCurrent(savedResolution);
-        m_vddRotationSeg->setCurrent(savedRotation);
-        m_vddResolutionSeg->onChanged = [this](int index) {
-            QSettings s;
-            s.setValue(QStringLiteral("ui/secondaryResolutionV2"), index);
-        };
-        m_vddRotationSeg->onChanged = [this](int index) {
-            QSettings s;
-            s.setValue(QStringLiteral("ui/secondaryRotation"), index);
-        };
+    // 记住上次选择（QSettings），与设置页主题持久化同一命名空间。
+    // V2 键：档位表加了「自动（跟随电视）」与 4K，旧键索引含义不同，弃用。
+    QSettings settings;
+    const int savedResolution =
+        qBound(0, settings.value(QStringLiteral("ui/secondaryResolutionV2"), 0).toInt(), 4);
+    const int savedRotation =
+        qBound(0, settings.value(QStringLiteral("ui/secondaryRotation"), 0).toInt(), 3);
+    m_vddResolutionSeg->setCurrent(savedResolution);
+    m_vddRotationSeg->setCurrent(savedRotation);
+    m_vddResolutionSeg->onChanged = [this](int index) {
+        QSettings s;
+        s.setValue(QStringLiteral("ui/secondaryResolutionV2"), index);
+    };
+    m_vddRotationSeg->onChanged = [this](int index) {
+        QSettings s;
+        s.setValue(QStringLiteral("ui/secondaryRotation"), index);
+    };
 
-        auto* actions = new QWidget(vddCard);
-        auto* actionLayout = new QHBoxLayout(actions);
-        actionLayout->setContentsMargins(0, 0, 0, 0);
-        actionLayout->setSpacing(Theme::Metrics::InlineGap);
-        auto* systemSettingsBtn =
-            makeButton(QStringLiteral("打开系统显示设置…"), "Secondary", actions);
-        actionLayout->addStretch(1);
-        actionLayout->addWidget(systemSettingsBtn);
-        cardLayout->addWidget(actions);
+    // 渐进式披露：副屏未开启时两个选项组置灰，并显示一行原因。
+    m_secondaryHint = makeLabel(
+        QStringLiteral("副屏未开启：先在首页「局域网设备」卡片里打开开关，这里的档位与旋转才会生效。"),
+        QStringLiteral("Muted"), TypeToken::Caption, 400, vddCard);
+    m_secondaryHint->setWordWrap(true);
+    cardLayout->addWidget(m_secondaryHint);
 
-        connect(systemSettingsBtn, &QPushButton::clicked, this,
-                &MainWindow::openSystemDisplaySettings);
-    }
+    auto* actions = new QWidget(vddCard);
+    auto* actionLayout = new QHBoxLayout(actions);
+    actionLayout->setContentsMargins(0, 0, 0, 0);
+    actionLayout->setSpacing(Theme::Metrics::InlineGap);
+    // 区域视觉终点：实心主按钮（原纯文字/次按钮样式容易被忽略）。
+    auto* systemSettingsBtn =
+        makeButton(QStringLiteral("打开系统显示设置…"), "Primary", actions);
+    actionLayout->addStretch(1);
+    actionLayout->addWidget(systemSettingsBtn);
+    cardLayout->addWidget(actions);
+
+    connect(systemSettingsBtn, &QPushButton::clicked, this,
+            &MainWindow::openSystemDisplaySettings);
 
     return buildPage(QStringLiteral("副屏"),
                      QStringLiteral("虚拟副屏的输出档位与旋转（开关在首页「局域网设备」卡片里）"),
@@ -740,7 +758,8 @@ QWidget* MainWindow::buildQualityPage() {
     auto* content = new QWidget;
     auto* layout = new QVBoxLayout(content);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(Theme::Metrics::CardGap);
+    // 卡片自带投影外边距（上下各 CardShadowMargin），容器间距只补 4dp。
+    layout->setSpacing(Theme::space(1));
 
     auto addCard = [this, content, layout](const QString& title, const QString& description,
                                            QWidget* control) {
@@ -793,7 +812,7 @@ QWidget* MainWindow::buildDiagnosticsPage() {
     auto* body = new QWidget;
     auto* layout = new QVBoxLayout(body);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(Theme::Metrics::CardGap);
+    layout->setSpacing(Theme::space(1));
 
     auto* diagCard = makeCard(body);
     auto* diagLayout = static_cast<QVBoxLayout*>(diagCard->layout());
@@ -848,10 +867,11 @@ QWidget* MainWindow::buildSettingsGroup(const QString& title, const QVector<QWid
     layout->addWidget(
         makeLabel(title, QStringLiteral("Caption"), TypeToken::Caption, 600, group));
 
-    auto* card = new QFrame(group);
-    card->setObjectName(QStringLiteral("Card"));
+    auto* card = new CardFrame(group);
     auto* cardLayout = new QVBoxLayout(card);
-    cardLayout->setContentsMargins(0, 4, 0, 4);
+    // CardFrame 本体内缩 CardShadowMargin（投影占位），行自身的 16px 边距不变。
+    const int shadow = Theme::Metrics::CardShadowMargin;
+    cardLayout->setContentsMargins(shadow, shadow + 4, shadow, shadow + 4);
     cardLayout->setSpacing(0);
     for (int i = 0; i < rows.size(); ++i) {
         if (i > 0) cardLayout->addWidget(makeDivider(card));
@@ -865,7 +885,8 @@ QWidget* MainWindow::buildSettingsPage() {
     auto* content = new QWidget;
     auto* layout = new QVBoxLayout(content);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(Theme::Metrics::SectionGap);
+    // 分组卡片自带投影外边距，容器间距从 24 收到 12（视觉间距仍约 24）。
+    layout->setSpacing(Theme::space(3));
 
     // 通用
     m_themeSeg = new SegmentedControl(
@@ -950,7 +971,7 @@ QWidget* MainWindow::buildSettingsPage() {
 #ifdef LSC_APP_VERSION
     const QString appVersion = QStringLiteral(LSC_APP_VERSION);
 #else
-    const QString appVersion = QStringLiteral("1.7.0");
+    const QString appVersion = QStringLiteral("1.7.1");
 #endif
     auto* versionValue =
         makeLabel(appVersion, QStringLiteral("Value"), TypeToken::Body, 600);
@@ -1033,13 +1054,12 @@ void MainWindow::refreshAll() {
 }
 
 void MainWindow::updateCaptureBackend() {
-    if (!m_backendLabel) return;
+    if (!m_backendIcon) return;
     CaptureEngine* engine = m_orchestrator ? m_orchestrator->capture() : nullptr;
     const QString summary = engine ? engine->backendSummary() : QStringLiteral("采集：—");
-    m_backendLabel->setText(summary);
-    m_backendLabel->setToolTip(
-        QStringLiteral("当前采集后端：%1").arg(engine ? engine->currentBackend()
-                                                      : QStringLiteral("NONE")));
+    m_backendIcon->setToolTip(QStringLiteral("%1\n当前采集后端：%2")
+                                  .arg(summary, engine ? engine->currentBackend()
+                                                       : QStringLiteral("NONE")));
 }
 
 void MainWindow::refreshDevices() {
@@ -1120,6 +1140,11 @@ void MainWindow::refreshSecondary() {
         const QString status = m_orchestrator->secondaryDisplayStatus();
         m_secondaryStatusLabel->setText(status.isEmpty() ? QStringLiteral("—") : status);
     }
+    // 渐进式披露：副屏未开启时输出档位 / 旋转整体置灰，并显示原因行。
+    const bool vddOn = m_orchestrator && m_orchestrator->secondaryDisplayEnabled();
+    if (m_vddResolutionSeg) m_vddResolutionSeg->setEnabled(vddOn);
+    if (m_vddRotationSeg) m_vddRotationSeg->setEnabled(vddOn);
+    if (m_secondaryHint) m_secondaryHint->setVisible(!vddOn);
     if (m_vddSwitch && m_orchestrator) {
         const bool on = m_orchestrator->secondaryDisplayEnabled();
         if (m_vddSwitch->isChecked() != on) {

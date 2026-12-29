@@ -29,6 +29,7 @@ class SegmentedControl;
 class Stepper;
 class ToggleSwitch;
 class EmptyState;
+class IconView;
 class UpdateChecker;
 class UpdateDownloader;
 struct UpdateRelease;
@@ -114,7 +115,7 @@ private:
 
     QCheckBox* m_discoverable = nullptr;
     QLabel* m_statusText = nullptr;
-    QLabel* m_backendLabel = nullptr;   // 采集后端（DXGI/GDI）状态标识
+    IconView* m_backendIcon = nullptr;  // 采集后端（DXGI/GDI）状态图标，详情走 Tooltip
 
     QListWidget* m_deviceList = nullptr;
     CardListDelegate* m_deviceDelegate = nullptr;
@@ -134,6 +135,7 @@ private:
     bool m_syncingVddSwitch = false;            // 程序同步开关状态中（忽略 toggled 回调）
     SegmentedControl* m_vddResolutionSeg = nullptr;  // 虚拟副屏分辨率
     SegmentedControl* m_vddRotationSeg = nullptr;    // 虚拟副屏旋转
+    QLabel* m_secondaryHint = nullptr;                // 副屏未开启时的置灰提示（渐进式披露）
     QStackedWidget* m_castStack = nullptr;
     QListWidget* m_castList = nullptr;          // 投送设备列表
     CardListDelegate* m_castDelegate = nullptr;
