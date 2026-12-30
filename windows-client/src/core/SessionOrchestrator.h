@@ -227,6 +227,44 @@ private:
     void routeFrame(const CapturedFrame& frame);
     ScreenTarget ensureTargetForSession(ControlSession* session, const StreamConfig& config);
     void applyQos(ControlSession* session, const SessionStats& stats);
+    /** STATS_FAST 快反馈驱动的快速降档（契约 §6.4）：只降不升，最小间隔 500ms。 */
+    void applyFastQos(ControlSession* session, quint32 lossPermille, qint32 trendDelayMs);
+    /** STATS_FAST 18B payload（小端）→ (lossPermille, trendDelayMs, decodeMs, rttMs)。 */
+    static bool parseStatsFastPayload(const QByteArray& payload, quint32* lossPermille,
+                                      qint32* trendDelayMs, quint32* decodeMs, quint32* rttMs);
+    /** 降级阶梯（契约 §6.4）：qosAction=2 降 fps（60→30→24）；qosAction=3 降一档分辨率
+     *  （3840→2560→1920→1280）；每次节流 5s。返回是否发生降级。 */
+    bool degradeGroup(Group* group, quint8 qosAction, qint64 nowMs);
+    /** 逐级回升（先分辨率后 fps，按阶梯回一档，迟滞 15s，不超过 userBaseConfig）。
+     *  windowLossPermille 为本 2s 窗丢包率，localDropThisWindow 为本窗有无本地丢弃。
+     *  返回是否发生回升。 */
+    bool maybeRecoverGroup(Group* group, quint32 windowLossPermille, bool localDropThisWindow,
+                           qint64 nowMs);
+    /** P0-1 "码率不生效"自愈：连续 3 周期 → 重新 setBitrate → 重建编码器（可切 H264，
+     *  上限 2 次）。localDropPermille/windowDropped 为本窗口本地丢弃增量。 */
+    void checkEncoderBitrateHealth(Group* group, quint32 sessionId, quint32 targetKbps,
+                                   quint32 lossPermille, quint64 windowDropped,
+                                   quint32 localDropPermille, qint64 nowMs);
+    /** 全部成员支持 H264 解码（旧端 caps=0 视为支持）；members 为已复制快照，
+     *  调用方不得持有 group->mutex。 */
+    bool allMembersSupportH264(const QVector<ControlSession*>& members) const;
+    /** Group 编码器重建（降级阶梯 / 码率不生效自愈共用）：停旧 worker → 新 cfg 新建 worker，
+     *  复用 createGroup 的全部信号连接逻辑。不得在持 group->mutex 时阻塞等待线程退出。 */
+    void restartGroupEncoder(Group* group, const StreamConfig& newCfg, const char* reason);
+    /** 编码器信号连接（createGroup / restartGroupEncoder 共用）。 */
+    void connectEncoderSignals(Group* group, EncoderWorker* encoder, const char* reason);
+    /** 重建/降级后免节流的 IDR 突发 + CONFIG 重发。 */
+    void requestKeyframeBurstForGroup(Group* group);
+    /** 把新 StreamConfig 广播给组内全部成员：STREAM_CONFIG_ACK（带 qosAction）+ STREAM_START，
+     *  TV 收到新 width/height/fps 或 qos_action 时重建解码器（契约 §2）。 */
+    void broadcastStreamConfigToGroup(Group* group, const StreamConfig& newCfg, quint8 qosAction);
+    /** 降级/回升重建后把 Group 的当前配置同步进组内每个成员的 m_sessionConfig，
+     *  否则 applyQos 继续按旧档位算地板/帧预算/码率上限。 */
+    void syncSessionConfigFromGroup(Group* group);
+    /** 多会话共享 Group（P1-6）：落地码率取组内所有活跃成员目标码率的最小值。 */
+    quint32 groupTargetBitrate(Group* group, quint32 fallbackKbps) const;
+    /** 当前配置的按分辨率地板码率（降级阶梯 / 快速 ABR 共用同一档位）。 */
+    static quint32 bitrateFloorFor(const StreamConfig& cfg);
     Group* groupOfSession(quint32 sessionId) const;
     quint32 effectiveBitrate(ControlSession* session) const;
     /** 音频（系统环回→Opus→UDP 47823）：按会话配置启停发送器；共享 AudioEngine。 */
@@ -245,6 +283,14 @@ private:
         qint64 startMs = 0;
         int cleanWindows = 0;
         qint64 lastDownMs = 0;
+    };
+
+    // 会话级 ABR 扩展状态（detachSession 必须同步清理，防跨 RESUME 残留）
+    struct SessionQosState {
+        qint64 lastFastDownMs = 0;      // 上次 STATS_FAST 降档时间
+        qint64 lastLocalDropMs = 0;     // 上次按本地丢弃率降档时间
+        quint32 encodeOveruseCycles = 0;   // 码率不生效连续周期计数
+        qint64 encoderBitrateResetMs = 0;  // 第 1 级"重新 setBitrate"时间
     };
 
     DeviceRegistry* m_registry = nullptr;
@@ -301,6 +347,10 @@ private:
     // lostPackets 会把这部分当网络丢包；ABR 必须扣掉，否则本地主动丢弃会推着码率往下走。
     QHash<quint32, quint64> m_lastSenderDroppedQueued;
     QHash<quint32, QosWindow> m_qosWindows;
+    // sessionId → STATS_FAST 快速 ABR / 码率自愈状态（detach 清理，防跨 RESUME 残留）
+    QHash<quint32, SessionQosState> m_sessionQosState;
+    // sessionId → 发送/入队分片累计（本地丢弃率分母），窗口做差用
+    QHash<quint32, QPair<quint64, quint64>> m_lastSenderThroughput;
     EncoderCapacity m_capacity;
     bool m_capacityProbed = false;
     bool m_inputPaused = false;

@@ -134,7 +134,10 @@ enum class Tag(val code: Int) {
     T0_US(0x0072),
     T1_US(0x0073),
     T2_US(0x0074),
-    CLIPBOARD_MODE(0x0075);
+    CLIPBOARD_MODE(0x0075),
+    STATS_INTERVAL_MS(0x0076),
+    ENCODER_OUT_KBPS(0x0077),
+    QOS_ACTION(0x0079);
 
     companion object {
         private val byCode = entries.associateBy { it.code }
@@ -212,6 +215,7 @@ object Capability {
     const val HDR10 = 1L shl 14
     const val TEN_BIT_DEC = 1L shl 15
     const val PIN_PAIRING = 1L shl 16
+    const val V2_FEATURES = 1L shl 17
 }
 
 // ---------- 控制帧头 ----------
@@ -245,7 +249,7 @@ data class ControlHeader(
             val r = ByteReader(data)
             if (r.u16() != Protocol.CONTROL_MAGIC) fail(Status.BAD_MAGIC)
             val version = r.u8()
-            if (version != Protocol.VERSION) fail(Status.BAD_VERSION)
+            if (version != Protocol.PROTO_V1 && version != Protocol.PROTO_V2) fail(Status.BAD_VERSION)
             val typeCode = r.u8()
             val type = MessageType.fromCode(typeCode) ?: fail(Status.BAD_TYPE)
             val bodyLen = r.u32()
@@ -344,6 +348,8 @@ data class StreamConfig(
     val audio: Boolean = false,
     val scale: ScaleMode = ScaleMode.FIT,
     val rotation: Int = 0,
+    val statsIntervalMs: Int = 500,
+    val qosAction: Int = 0,
 )
 
 data class StreamConfigAck(
@@ -384,6 +390,7 @@ data class StatsSnapshot(
     val queueMs: Int = 0,
     val rttMs: Int = 0,
     val lostPackets: Long = 0,
+    val encoderOutKbps: Long = 0,
 )
 
 data class InputEvent(

@@ -674,6 +674,449 @@ void testSharedVectors(const QString& vectorsDirOverride) {
     }
 }
 
+// ---------------------------------------------------------------- 协议 V2 向量门禁
+// 读取 shared-protocol/vectors/v2/*.json，验证 PC 端 Protocol/Crypto 的 V2 输出
+// 与向量逐字节一致（docs/protocol-v2-contract.md §10）。V1 向量由 testSharedVectors 覆盖，
+// 两者都必须全过（向后兼容是硬要求）。
+void testProtocolV2(const QString& vectorsDirOverride) {
+    std::printf("\n== 协议 V2 向量一致性（shared-protocol/vectors/v2） ==\n");
+    QString dir = vectorsDirOverride;
+    if (dir.isEmpty()) dir = QStringLiteral(LSC_VECTORS_DIR);
+    QDir vd(dir + QStringLiteral("/v2"));
+    if (!vd.exists()) {
+        check(false, QStringLiteral("V2 向量目录可用"), vd.absolutePath());
+        return;
+    }
+    const auto load = [&vd](const char* name, QJsonDocument* out) {
+        QFile f(vd.filePath(QLatin1String(name)));
+        if (!f.open(QIODevice::ReadOnly)) return false;
+        QJsonParseError err{};
+        *out = QJsonDocument::fromJson(f.readAll(), &err);
+        return !out->isNull() && out->isObject();
+    };
+    QJsonDocument doc;
+
+    // ---- handshake_v2.json：SessionKeyMaterial::derive(...,2) 全字段 + fecKey/fecSalt + proto=2 transcript ----
+    if (load("handshake_v2.json", &doc)) {
+        const QJsonObject o = doc.object();
+        const QJsonObject in = o.value(QStringLiteral("inputs")).toObject();
+        const QJsonObject ex = o.value(QStringLiteral("expected")).toObject();
+        check(in.value("proto").toInt() == 2, QStringLiteral("V2 握手向量 proto=2"));
+        const QByteArray shared = vecHex(o, "shared_secret");
+
+        proto::TranscriptInput ti;
+        ti.proto = quint16(in.value("proto").toInt());
+        ti.serverId = vecHex(in, "server_id");
+        ti.deviceId = vecHex(in, "device_id");
+        ti.identityPubS = vecHex(in, "server_identity_pub");
+        ti.identityPubC = vecHex(in, "device_identity_pub");
+        ti.ephPubS = vecHex(in, "server_eph_pub");
+        ti.ephPubC = vecHex(in, "device_eph_pub");
+        ti.nonceS = vecHex(in, "server_nonce");
+        ti.nonceC = vecHex(in, "device_nonce");
+        ti.pairingPolicy = quint8(in.value("pairing_policy").toInt());
+        // 前缀仍 "LanScreen/1"，u16 proto = 协商版本 2
+        check(proto::transcriptHash(ti) == vecHex(ex, "transcript"),
+              QStringLiteral("V2 transcript（proto=2）"));
+        check(proto::pairingCode(vecHex(ex, "transcript")) == ex.value(QStringLiteral("code")).toString(),
+              QStringLiteral("V2 配对码（transcript 与 V1 同算法）"));
+
+        const QByteArray secret = proto::pairingSecret(shared, vecHex(ex, "transcript"));
+        check(secret == vecHex(ex, "pairing_secret"),
+              QStringLiteral("V2 pairing_secret（与 V1 相同 HKDF info）"));
+        const QByteArray combined = proto::combinePsk(vecHex(o, "stored_psk"), secret,
+                                                      vecHex(ex, "transcript"));
+        check(combined == vecHex(ex, "combined_psk"), QStringLiteral("V2 combined_psk"));
+
+        // 会话密钥 V2：208B material，"LanScreen-Session-v2"，fecKey=[144,176) fecSalt=[176,180)
+        const crypto::SessionKeyMaterial sk = crypto::SessionKeyMaterial::derive(
+            combined, vecHex(in, "device_nonce"), vecHex(in, "server_nonce"), 2);
+        check(sk.ctrlKeyC2S == vecHex(ex, "session_ctrl_key_c2s") &&
+                  sk.ctrlKeyS2C == vecHex(ex, "session_ctrl_key_s2c") &&
+                  sk.videoKey == vecHex(ex, "session_video_key") &&
+                  sk.audioKey == vecHex(ex, "session_audio_key") &&
+                  sk.ctrlSaltC2S == vecHex(ex, "session_ctrl_salt_c2s") &&
+                  sk.ctrlSaltS2C == vecHex(ex, "session_ctrl_salt_s2c") &&
+                  sk.videoSalt == vecHex(ex, "session_video_salt") &&
+                  sk.audioSalt == vecHex(ex, "session_audio_salt"),
+              QStringLiteral("V2 会话密钥前 144B 与 V1 布局一致"));
+        check(sk.fecKey == vecHex(ex, "session_fec_key") && sk.fecKey.size() == 32,
+              QStringLiteral("V2 fecKey（material[144,176)）"));
+        check(sk.fecSalt == vecHex(ex, "session_fec_salt") && sk.fecSalt.size() == 4,
+              QStringLiteral("V2 fecSalt（material[176,180)）"));
+        // 208B 全量材料逐字节核对
+        {
+            const QByteArray material = crypto::hkdfSha256(
+                combined, vecHex(in, "device_nonce") + vecHex(in, "server_nonce"),
+                QByteArrayLiteral("LanScreen-Session-v2"), 208);
+            check(material == vecHex(ex, "session_material_208_hex"),
+                  QStringLiteral("V2 会话材料 208B 逐字节"));
+            check(sk.fecKey == material.mid(144, 32) && sk.fecSalt == material.mid(176, 4),
+                  QStringLiteral("fecKey/fecSalt 切片位置精确"));
+        }
+        // V1 默认派生不受影响（fecKey/fecSalt 为空、144B）
+        const crypto::SessionKeyMaterial skV1 = crypto::SessionKeyMaterial::derive(
+            combined, vecHex(in, "device_nonce"), vecHex(in, "server_nonce"));
+        check(skV1.fecKey.isEmpty() && skV1.fecSalt.isEmpty() && skV1.videoKey.size() == 32,
+              QStringLiteral("V1 默认派生 fecKey/fecSalt 为空"));
+        check(skV1.videoKey != sk.videoKey,
+              QStringLiteral("V1/V2 会话密钥互不相同（info 隔离）"));
+
+        // proof 完全不变
+        check(proto::pairProof(combined, true, vecHex(ex, "transcript"), 0x03,
+                               vecHex(ex, "pair_confirm_body_no_proof")) == vecHex(ex, "proof_c"),
+              QStringLiteral("V2 PAIR_CONFIRM proof 不变"));
+        check(proto::pairProof(combined, false, vecHex(ex, "transcript"), 0x04,
+                               vecHex(ex, "pair_result_body_no_proof")) == vecHex(ex, "proof_s"),
+              QStringLiteral("V2 PAIR_RESULT proof 不变"));
+        check(proto::authProof(combined, vecHex(in, "device_id"), vecHex(in, "auth_nonce_c2"),
+                               vecHex(in, "server_nonce")) == vecHex(ex, "proof_auth"),
+              QStringLiteral("V2 AUTH proof 不变"));
+    } else {
+        check(false, QStringLiteral("handshake_v2.json 可读"));
+    }
+
+    // ---- control_frames_v2.json：parseHeader version / AES-GCM open / 重封逐字节 / 新 TLV ----
+    if (load("control_frames_v2.json", &doc)) {
+        const QJsonObject o = doc.object();
+        const QByteArray key = vecHex(o, "key");
+        const QByteArray salt = vecHex(o, "salt");
+        const QJsonArray frames = o.value(QStringLiteral("frames")).toArray();
+        check(frames.size() >= 6, QStringLiteral("V2 控制帧向量 ≥6"));
+        crypto::AesGcm aes(key);
+        for (const QJsonValue& v : frames) {
+            const QJsonObject c = v.toObject();
+            const QString name = c.value(QStringLiteral("name")).toString();
+            const QByteArray frame = vecHex(c, "hex");
+            const QByteArray plain = vecHex(c, "plaintext_hex");
+            proto::ControlFrame h;
+            const bool parsed =
+                proto::ControlFrame::parseHeader(frame.left(proto::kControlHeaderSize), &h);
+            check(parsed && h.type == c.value("type").toInt() &&
+                      h.encrypted() == c.value("encrypted").toBool() &&
+                      h.seq == quint32(c.value("seq").toInt()) &&
+                      h.version == quint8(c.value("encrypted").toBool() ? 2 : 1),
+                  QStringLiteral("V2 控制帧头 %1（version=%2）")
+                      .arg(name)
+                      .arg(c.value("encrypted").toBool() ? 2 : 1));
+            if (!parsed) continue;
+            if (h.encrypted()) {
+                QByteArray opened;
+                check(aes.open(crypto::makeNonce(salt, h.seq), frame.left(16), frame.mid(16),
+                               &opened) && opened == plain,
+                      QStringLiteral("V2 控制帧解密 %1（AAD=16B 头 version=2）").arg(name));
+                // V2 重封逐字节：version=2 写进头并作为 AAD
+                proto::ControlFrame f;
+                f.version = proto::kProtocolVersionV2;
+                f.type = h.type;
+                f.seq = h.seq;
+                f.flags = h.flags;
+                f.status = h.status;
+                f.body = QByteArray(plain.size() + 16, '\0');
+                const QByteArray header = f.encodeHeader();
+                bool sealedOk = false;
+                const QByteArray cipher =
+                    aes.seal(crypto::makeNonce(salt, h.seq), header, plain, &sealedOk);
+                check(sealedOk && header + cipher == frame,
+                      QStringLiteral("V2 控制帧重封逐字节 %1").arg(name));
+            } else {
+                // 明文 HELLO/HELLO_ACK：version=1；body 含 proto_min=1/proto_max=2
+                check(frame.mid(16) == plain,
+                      QStringLiteral("V2 明文帧体 %1").arg(name));
+                check(name.startsWith(QStringLiteral("hello")),
+                      QStringLiteral("V2 明文帧仅为 HELLO/HELLO_ACK %1").arg(name));
+                QVector<proto::TlvField> fields;
+                check(proto::parseTlv(plain, &fields), QStringLiteral("V2 HELLO TLV %1").arg(name));
+                check(proto::tlvU16(fields, proto::Tag::ProtoMin, 0) == 1 &&
+                          proto::tlvU16(fields, proto::Tag::ProtoMax, 0) == 2,
+                      QStringLiteral("V2 HELLO 协商 TLV（min=1,max=2）%1").arg(name));
+            }
+
+            // V2 StreamConfig/ACK/START 新 TLV 解析 + encode 回 hex 逐字节相等
+            if (name == QStringLiteral("stream_config_stats_interval_200")) {
+                StreamConfig cfg;
+                check(proto::decodeStreamConfig(plain, &cfg) && cfg.statsIntervalMs == 200 &&
+                          cfg.qosAction == 0 && cfg.codec == Codec::H265 &&
+                          cfg.width == 1920 && cfg.height == 1080 && cfg.fps == 60 &&
+                          cfg.bitrateKbps == 16000,
+                      QStringLiteral("V2 STREAM_CONFIG statsIntervalMs=200 解析"));
+                // 编码只写非默认 TLV；此向量 body 无 gop/rc/quality/audio/scale/rotation
+                // （PC 端 encodeStreamConfig 总写这些 tag，回编码字节与向量 body 不完全同布局），
+                // 因此这里只断言 statsInterval/qosAction tag 的存在与 decode 回读。
+                QVector<proto::TlvField> fields;
+                check(proto::parseTlv(plain, &fields) &&
+                          proto::findTlv(fields, proto::Tag::StatsIntervalMs) != nullptr &&
+                          proto::findTlv(fields, proto::Tag::QosAction) == nullptr,
+                      QStringLiteral("V2 STREAM_CONFIG 含 0x0076 不含 0x0079"));
+            } else if (name == QStringLiteral("stream_config_ack_qos_degrade_fps")) {
+                proto::StreamConfigAck ack;
+                check(proto::decodeStreamConfigAck(plain, &ack) &&
+                          ack.config.statsIntervalMs == 200 && ack.config.qosAction == 2 &&
+                          ack.config.fps == 30 && ack.config.bitrateKbps == 4000,
+                      QStringLiteral("V2 STREAM_CONFIG_ACK qosAction=2 解析"));
+                QVector<proto::TlvField> fields;
+                check(proto::parseTlv(plain, &fields) &&
+                          proto::tlvU8(fields, proto::Tag::QosAction, 255) == 2 &&
+                          proto::tlvU16(fields, proto::Tag::StatsIntervalMs, 0) == 200,
+                      QStringLiteral("V2 ACK 含 0x0079=2 与 0x0076=200"));
+                // encode 回读：构造等价配置，重编码后 0x0076/0x0079 字节与向量一致
+                StreamConfig enc = ack.config;
+                enc.statsIntervalMs = 200;
+                enc.qosAction = 2;
+                const QByteArray body = proto::encodeStreamConfigAck(enc, 0, QString());
+                QVector<proto::TlvField> out;
+                check(proto::parseTlv(body, &out) &&
+                          proto::tlvU16(out, proto::Tag::StatsIntervalMs, 0) == 200 &&
+                          proto::tlvU8(out, proto::Tag::QosAction, 255) == 2,
+                      QStringLiteral("V2 ACK 重编码含新 TLV（非默认才写）"));
+            } else if (name == QStringLiteral("stream_start_qos_degrade_resolution")) {
+                QVector<proto::TlvField> fields;
+                check(proto::parseTlv(plain, &fields),
+                      QStringLiteral("V2 STREAM_START TLV 解析"));
+                check(proto::tlvU8(fields, proto::Tag::QosAction, 255) == 3 &&
+                          proto::tlvU16(fields, proto::Tag::StatsIntervalMs, 0) == 200,
+                      QStringLiteral("V2 STREAM_START qosAction=3 + statsInterval=200"));
+                // sessionTag TLV（0x0011）与 codec/width/height/fps
+                check(proto::tlvU32(fields, proto::Tag::SessionTag, 0) == 99 &&
+                          proto::tlvU8(fields, proto::Tag::Codec, 0) == 1 &&
+                          proto::tlvU16(fields, proto::Tag::Width, 0) == 1280 &&
+                          proto::tlvU16(fields, proto::Tag::Height, 0) == 720 &&
+                          proto::tlvU8(fields, proto::Tag::Fps, 0) == 24,
+                      QStringLiteral("V2 STREAM_START 字段（1280x720@24 H264 tag=99）"));
+            }
+        }
+        // 默认值不写新 TLV：默认 StreamConfig 重编码不含 0x0076/0x0079（V1 向量兼容硬要求）
+        {
+            StreamConfig def;
+            def.codec = Codec::H265;
+            def.width = 1920;
+            def.height = 1080;
+            def.fps = 60;
+            def.bitrateKbps = 16000;
+            const QByteArray body = proto::encodeStreamConfig(def);
+            QVector<proto::TlvField> fields;
+            check(proto::parseTlv(body, &fields) &&
+                      proto::findTlv(fields, proto::Tag::StatsIntervalMs) == nullptr &&
+                      proto::findTlv(fields, proto::Tag::QosAction) == nullptr,
+                  QStringLiteral("默认值不写 0x0076/0x0079（V1 逐字节兼容）"));
+            StreamConfig back;
+            check(proto::decodeStreamConfig(body, &back) && back.statsIntervalMs == 500 &&
+                      back.qosAction == 0,
+                  QStringLiteral("默认 decode 回 statsIntervalMs=500 qosAction=0"));
+        }
+    } else {
+        check(false, QStringLiteral("control_frames_v2.json 可读"));
+    }
+
+    // ---- media_packets_v2.json：分片 version=2 / V2 AAD 掩码 / FEC 头解析 ----
+    if (load("media_packets_v2.json", &doc)) {
+        const QJsonObject o = doc.object();
+
+        // fragment_cases：version=2 分片
+        for (const QJsonValue& v : o.value(QStringLiteral("fragment_cases")).toArray()) {
+            const QJsonObject c = v.toObject();
+            const QString name = c.value(QStringLiteral("name")).toString();
+            const QByteArray frame = vecHex(c, "frame_hex");
+            const QJsonArray expected = c.value(QStringLiteral("fragments")).toArray();
+            const proto::MediaFragmentPlan plan = proto::planFragments(frame.size());
+            check(plan.fragCount == expected.size(),
+                  QStringLiteral("V2 分片数 %1").arg(name));
+            check(c.value("version").toInt() == 2,
+                  QStringLiteral("V2 分片 version=2 %1").arg(name));
+            bool payloadOk = true;
+            for (int i = 0; i < expected.size(); ++i) {
+                const QByteArray part = frame.mid(i * plan.fragSize, plan.fragSize);
+                if (part != vecHex(expected.at(i).toObject(), "payload_hex")) payloadOk = false;
+            }
+            check(payloadOk, QStringLiteral("V2 分片载荷切分 %1").arg(name));
+        }
+
+        // sealed_cases：V2 AAD 掩 RETRANSMIT（原包/重传包密文一致）
+        for (const QJsonValue& v : o.value(QStringLiteral("sealed_cases")).toArray()) {
+            const QJsonObject c = v.toObject();
+            const QString name = c.value(QStringLiteral("name")).toString();
+            const QByteArray key = vecHex(c, "key");
+            const QByteArray salt = vecHex(c, "salt");
+            const QByteArray plain = vecHex(c, "plaintext_hex");
+            const QByteArray datagram = vecHex(c, "datagram_hex");
+            const QByteArray retransmit = vecHex(c, "retransmit_datagram_hex");
+            const QByteArray retransmitAad = vecHex(c, "retransmit_aad_hex");
+            check(c.value("version").toInt() == 2,
+                  QStringLiteral("V2 密封用例 version=2 %1").arg(name));
+
+            proto::MediaHeader h;
+            h.version = proto::kProtocolVersionV2;
+            const quint8 wireFlags = quint8(c.value("flags").toInt());
+            h.flags = quint8(wireFlags & 0x9F);
+            h.payloadType = proto::PayloadType((wireFlags >> 5) & 0x03);  // bit7 是 FEC 位
+            h.sessionTag = quint32(c.value("session_tag").toInt());
+            h.packetSeq = quint32(c.value("packet_seq").toInt());
+            h.frameId = quint32(c.value("frame_id").toInt());
+            h.fragIndex = quint16(c.value("frag_index").toInt());
+            h.fragCount = quint16(c.value("frag_count").toInt());
+            h.sendTsUs = quint32(c.value("send_ts_us").toInt());
+
+            // MediaHeader parse：version=2 + flags 保留（RETRANSMIT 位在原包为 0）
+            proto::MediaHeader parsed;
+            check(proto::MediaHeader::parse(datagram.left(proto::kMediaHeaderSize), &parsed) &&
+                      parsed.version == 2 &&
+                      parsed.sessionTag == h.sessionTag && parsed.packetSeq == h.packetSeq,
+                  QStringLiteral("V2 媒体头 parse（version=2）%1").arg(name));
+
+            crypto::AesGcm aes(key);
+            // AAD 掩码规则：线头副本 [3] &= ~0x08；重传线头 [3] |= 0x08
+            QByteArray aad = datagram.left(proto::kMediaHeaderSize);
+            aad[3] = char(quint8(aad.at(3)) & quint8(~proto::kFlagRetransmit));
+            check(aad == retransmitAad,
+                  QStringLiteral("V2 掩码 AAD == 向量 retransmit_aad_hex %1").arg(name));
+            // 原包解密（掩码 AAD）
+            QByteArray opened;
+            check(aes.open(crypto::makeNonce(salt, h.packetSeq), aad, datagram.mid(24), &opened) &&
+                      opened == plain,
+                  QStringLiteral("V2 原包解密（掩码 AAD）%1").arg(name));
+            // 重传包：线头 bit3=1、密文部分与原包逐字节相同、同一掩码 AAD 可解
+            check(quint8(retransmit.at(3)) == quint8(quint8(datagram.at(3)) | proto::kFlagRetransmit),
+                  QStringLiteral("V2 重传线头保留 RETRANSMIT %1").arg(name));
+            check(retransmit.mid(24) == datagram.mid(24),
+                  QStringLiteral("V2 重传与原包密文+tag 完全一致 %1").arg(name));
+            QByteArray openedRtx;
+            check(aes.open(crypto::makeNonce(salt, h.packetSeq), aad,
+                           retransmit.mid(proto::kMediaHeaderSize), &openedRtx) &&
+                      openedRtx == plain,
+                  QStringLiteral("V2 重传包用掩码 AAD 解密 %1").arg(name));
+            // 未掩码 AAD 解不开重传包（掩码核心性质反向验证）
+            QByteArray ignore;
+            check(!aes.open(crypto::makeNonce(salt, h.packetSeq),
+                            retransmit.left(proto::kMediaHeaderSize),
+                            retransmit.mid(proto::kMediaHeaderSize), &ignore),
+                  QStringLiteral("V2 未掩码 AAD 解密重传包失败 %1").arg(name));
+            // V1 AAD 行为不变：version=1 的包用未掩码头作 AAD
+            {
+                proto::MediaHeader v1h = h;
+                v1h.version = proto::kProtocolVersion;
+                const QByteArray v1Header = v1h.encode();
+                const QByteArray sealedV1 =
+                    aes.seal(crypto::makeNonce(salt, v1h.packetSeq), v1Header, plain, nullptr);
+                QByteArray v1Opened;
+                check(aes.open(crypto::makeNonce(salt, v1h.packetSeq), v1Header, sealedV1, &v1Opened) &&
+                          v1Opened == plain,
+                      QStringLiteral("V1 AAD=原 24B 头（重传位参与 AAD）"));
+                // V1 重传：置位后的头作 AAD（与原包密文不同）。
+                // 注意 seal() 返回 密文||tag（不含头），open 直接吃这个串。
+                proto::MediaHeader v1rtx = v1h;
+                v1rtx.flags = quint8(v1rtx.flags | proto::kFlagRetransmit | proto::kFlagEncryptedMedia);
+                const QByteArray rtxHeader = v1rtx.encode();
+                const QByteArray sealedRtx =
+                    aes.seal(crypto::makeNonce(salt, v1rtx.packetSeq), rtxHeader, plain, nullptr);
+                QByteArray rtxPlain;
+                check(sealedRtx != sealedV1 &&
+                          aes.open(crypto::makeNonce(salt, v1rtx.packetSeq), rtxHeader,
+                                   sealedRtx, &rtxPlain) && rtxPlain == plain,
+                      QStringLiteral("V1 重传必须重新封装（AAD 含 RETRANSMIT 位）"));
+            }
+        }
+
+        // fec_packet_case：MediaHeader parse 得 flags&kFlagFec 且 payloadType==H264
+        {
+            const QJsonObject c = o.value(QStringLiteral("fec_packet_case")).toObject();
+            const QByteArray dg = vecHex(c, "datagram_hex");
+            proto::MediaHeader h;
+            check(proto::MediaHeader::parse(dg.left(proto::kMediaHeaderSize), &h) &&
+                      h.version == 2 &&
+                      (h.flags & proto::kFlagFec) != 0 &&
+                      (h.flags & proto::kFlagEncryptedMedia) == 0 &&
+                      h.payloadType == proto::PayloadType::H264 &&
+                      quint8(c.value("header_flags_byte").toInt()) ==
+                          quint8(quint8(dg.at(3))),
+                  QStringLiteral("V2 FEC parity 头解析（flags 含 kFlagFec / 明文 / H264）"));
+            // 12B FEC 前缀
+            const QByteArray payload = dg.mid(proto::kMediaHeaderSize);
+            check(payload.size() >= 12 && quint8(payload.at(0)) == 1 &&
+                      quint8(payload.at(1)) == 4 && quint8(payload.at(2)) == 1 &&
+                      quint8(payload.at(3)) == 0 &&
+                      (quint8(payload.at(4)) | (quint8(payload.at(5)) << 8)) == 0 &&
+                      (quint8(payload.at(6)) | (quint8(payload.at(7)) << 8)) == 3 &&
+                      (quint8(payload.at(8)) | (quint8(payload.at(9)) << 8)) == 16 &&
+                      (quint8(payload.at(10)) | (quint8(payload.at(11)) << 8)) == 16,
+                  QStringLiteral("V2 FEC 12B 前缀（ver=1 k=4 m=1 base=0 total=3 shardLen=16）"));
+            check(payload.size() == 12 + 16, QStringLiteral("FEC parity 载荷 = 前缀 + shardLen"));
+        }
+    } else {
+        check(false, QStringLiteral("media_packets_v2.json 可读"));
+    }
+
+    // ---- feedback_packets_v2.json：parse + HMAC 全 5 个 case（含 18B STATS_FAST）----
+    if (load("feedback_packets_v2.json", &doc)) {
+        const QJsonObject o = doc.object();
+        const QByteArray key = vecHex(o, "key");
+        const QJsonArray cases = o.value(QStringLiteral("cases")).toArray();
+        check(cases.size() >= 5, QStringLiteral("V2 反馈包向量 ≥5"));
+        for (const QJsonValue& v : cases) {
+            const QJsonObject c = v.toObject();
+            const QString name = c.value(QStringLiteral("name")).toString();
+            const QByteArray dg = vecHex(c, "datagram_hex");
+            proto::FeedbackPacket p;
+            const bool parsed = proto::parseFeedbackPacket(dg, &p);
+            check(parsed && p.type == c.value("type").toInt() &&
+                      p.version == c.value("version").toInt() &&
+                      p.sessionTag == quint32(c.value("session_tag").toInt()) &&
+                      p.feedbackSeq == quint32(c.value("feedback_seq").toInt()) &&
+                      p.frameId == quint32(c.value("frame_id").toInt()) &&
+                      p.reason == quint16(c.value("reason").toInt()) &&
+                      p.bitmap == vecHex(c, "bitmap_hex"),
+                  QStringLiteral("V2 反馈包解析 %1（version=%2）")
+                      .arg(name)
+                      .arg(c.value("version").toInt()));
+            // HMAC：HMAC(ctrlKeyC2S, header||bitmap)[:8]
+            if (parsed) {
+                const QByteArray expected =
+                    crypto::hmacSha256(key, dg.left(dg.size() - 8)).left(8);
+                check(dg.right(8) == expected,
+                      QStringLiteral("V2 反馈包 HMAC 校验 %1").arg(name));
+            }
+            // 重编码逐字节（buildFeedbackPacket 按 packet.version 写头）
+            proto::FeedbackPacket rebuild;
+            rebuild.version = quint8(c.value("version").toInt());
+            rebuild.type = proto::FeedbackPacket::Type(c.value("type").toInt());
+            rebuild.sessionTag = quint32(c.value("session_tag").toInt());
+            rebuild.feedbackSeq = quint32(c.value("feedback_seq").toInt());
+            rebuild.frameId = quint32(c.value("frame_id").toInt());
+            rebuild.reason = quint16(c.value("reason").toInt());
+            rebuild.bitmap = vecHex(c, "bitmap_hex");
+            const QByteArray body = proto::buildFeedbackPacket(rebuild);
+            check(body + crypto::hmacSha256(key, body).left(8) == dg,
+                  QStringLiteral("V2 反馈包重编码+HMAC 逐字节 %1").arg(name));
+            // STATS_FAST 18B payload 字段（向量 payload_fields）
+            if (name == QStringLiteral("stats_fast_v2")) {
+                check(p.bitmap.size() == 18,
+                      QStringLiteral("STATS_FAST payload 18B %1").arg(name));
+                auto rd16 = [&p](int off) {
+                    return quint16(quint8(p.bitmap.at(off)) | (quint8(p.bitmap.at(off + 1)) << 8));
+                };
+                auto rd32 = [&p](int off) {
+                    return quint32(quint8(p.bitmap.at(off))) |
+                           (quint32(quint8(p.bitmap.at(off + 1))) << 8) |
+                           (quint32(quint8(p.bitmap.at(off + 2))) << 16) |
+                           (quint32(quint8(p.bitmap.at(off + 3))) << 24);
+                };
+                const QJsonObject fields = c.value(QStringLiteral("payload_fields")).toObject();
+                check(rd16(0) == quint16(fields.value("loss_permille").toInt()) &&
+                          rd32(2) == quint32(fields.value("interval_lost").toInt()) &&
+                          rd32(6) == quint32(fields.value("interval_recv").toInt()) &&
+                          rd16(10) == quint16(fields.value("jitter_scaled").toInt()) &&
+                          qint16(rd16(12)) == qint16(fields.value("trend_delay_ms").toInt()) &&
+                          rd16(14) == quint16(fields.value("decode_ms_avg").toInt()) &&
+                          rd16(16) == quint16(fields.value("buffer_frames").toInt()),
+                      QStringLiteral("STATS_FAST 18B 字段（LE：u16/u32/u32/u16/i16/u16/u16）"));
+                // FeedbackReceiver 信号 payload 直通断言由 testFeedbackKeyframe 路径覆盖类型；
+                // 这里补一个 parseStatsFastPayload 级别的语义检查由 testQosV2 完成。
+            }
+        }
+    } else {
+        check(false, QStringLiteral("feedback_packets_v2.json 可读"));
+    }
+}
+
 void testLayout() {
     std::printf("\n== 布局模型 ==\n");
     LayoutModel model;
@@ -2179,6 +2622,17 @@ void testControlLoopback() {
         w.addBytes(proto::Tag::Proof, proofC);
         pairBody.append(w.take());
     }
+    // handleHello 在发 HELLO_ACK 后用 QTimer::singleShot(0) 异步调度 runConsent()：
+    // 本测试客户端 waitForReadyRead 一旦收到 ACK 就可能提前退出事件循环，单线程下回调尚未执行。
+    // 这里主动驱动事件循环最多 500ms 等异步确认触发（不放宽断言），消除 CPU 繁忙时的偶发失败。
+    {
+        QElapsedTimer consentTimer;
+        consentTimer.start();
+        while (!host.consentRequested && consentTimer.elapsed() < 500) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(5);
+        }
+    }
     check(host.consentRequested, QStringLiteral("HELLO 阶段已请求 Windows 端人工确认"));
 
     socket.write(sealWith(pairKeys.keyC2S, pairKeys.saltC2S, 1, proto::MsgType::PairConfirm, pairBody));
@@ -3105,6 +3559,74 @@ void testStreamSender() {
     check(sawMarker, QStringLiteral("最后一片带 MARKER"));
     check(assembled == payload, QStringLiteral("重组后与原始帧一致"),
           QStringLiteral("%1/%2").arg(assembled.size()).arg(payload.size()));
+}
+
+// 回归测试（主模型验收修复）：
+// 1) 只填 packet.config、data 为空的编码器原生 CONFIG 包必须实际发出（此前被 isEmpty 静默丢弃）；
+// 2) 运行中切 codec（HEVC -> H264）后，数据分片与 CONFIG 包的线上 payloadType 必须跟随 packet.codec。
+void testStreamSenderConfigAndCodecSwitch() {
+    std::printf("StreamSender CONFIG payload and codec switch:\n");
+    QUdpSocket receiver;
+    if (!receiver.bind(QHostAddress::LocalHost, 0)) {
+        check(false, QStringLiteral("bind local UDP receiver"));
+        return;
+    }
+    const quint16 rxPort = receiver.localPort();
+    StreamSender::Config cfg;
+    cfg.address = QHostAddress(QHostAddress::LocalHost);
+    cfg.port = rxPort;
+    cfg.sessionTag = 0x55667788;
+    cfg.bitrateKbps = 16000;
+    cfg.payloadType = proto::PayloadType::H265;
+    cfg.encrypt = false;
+    cfg.protoVersion = proto::kProtocolVersionV2;
+    cfg.fecEnabled = false;
+
+    StreamSender sender(cfg);
+    sender.start();
+
+    EncodedPacket cp;
+    cp.config = QByteArray::fromHex("0000000140010c01ffff");
+    cp.data.clear();
+    cp.configPacket = true;
+    cp.keyframe = true;
+    cp.codec = Codec::H265;
+    cp.frameId = 0;
+    sender.enqueue(cp);
+
+    EncodedPacket hp;
+    hp.data = QByteArray(800, char(0x65));
+    hp.keyframe = true;
+    hp.codec = Codec::H264;
+    hp.frameId = 9;
+    sender.enqueue(hp);
+
+    bool gotConfigH265 = false, gotDataH264 = false;
+    int sawH265ConfigCopies = 0;
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < 2000 && !(gotConfigH265 && gotDataH264)) {
+        if (!receiver.waitForReadyRead(200)) continue;
+        while (receiver.hasPendingDatagrams()) {
+            QByteArray d;
+            d.resize(int(receiver.pendingDatagramSize()));
+            receiver.readDatagram(d.data(), d.size());
+            if (d.size() < proto::kMediaHeaderSize) continue;
+            proto::MediaHeader h;
+            if (!proto::MediaHeader::parse(d.left(proto::kMediaHeaderSize), &h)) continue;
+            const QByteArray body = d.mid(proto::kMediaHeaderSize);
+            if ((h.flags & proto::kFlagConfig) && h.payloadType == proto::PayloadType::H265) {
+                if (body == cp.config) { gotConfigH265 = true; ++sawH265ConfigCopies; }
+            }
+            if (!(h.flags & proto::kFlagConfig) && h.payloadType == proto::PayloadType::H264 && h.frameId == 9) {
+                gotDataH264 = true;
+            }
+        }
+    }
+    sender.stopSending();
+    check(gotConfigH265, QStringLiteral("native CONFIG with only config field is sent as H265 payloadType"));
+    check(sawH265ConfigCopies >= 3, QStringLiteral("CONFIG sent with 3x redundancy (got %1)").arg(sawH265ConfigCopies));
+    check(gotDataH264, QStringLiteral("data packet payloadType follows packet.codec=H264 after switch"));
 }
 
 // ---------------------------------------------------------------- NACK 重传 / IDR 插队 / lsc.tx 统计
@@ -4128,6 +4650,414 @@ void testQosMath() {    std::printf("\n== ABR 丢包计数换算（乱序回退�
     check(qosLossPermille(0, 0) == 0, QStringLiteral("无样本 → 0"));
     check(qosLossPermille(1, 9999) == 999, QStringLiteral("整数除法向下取整（999‰）"));
     check(qosLossPermille(0, 100) == 1000, QStringLiteral("全丢 → 1000‰"));
+}
+
+// ---------------------------------------------------------------- QoS V2 纯函数 + FEC/GF(256)
+void testQosV2(const QString& vectorsDirOverride) {
+    std::printf("\n== QoS V2 纯函数（QosMath） ==\n");
+
+    // --- qosLocalDropPermille（契约 §6.1）：dropped*1000/(sent+dropped)，分母 0 → 0 ---
+    check(qosLocalDropPermille(0, 0) == 0, QStringLiteral("localDrop 分母 0 → 0"));
+    check(qosLocalDropPermille(10, 0) == 1000, QStringLiteral("localDrop 全丢 → 1000‰"));
+    check(qosLocalDropPermille(0, 1000) == 0, QStringLiteral("localDrop 无丢弃 → 0"));
+    check(qosLocalDropPermille(10, 990) == 10, QStringLiteral("localDrop 10/(990+10) → 10‰"));
+    check(qosLocalDropPermille(150, 850) == 150, QStringLiteral("localDrop 150‰"));
+    check(qosLocalDropPermille(3, 1) == 750, QStringLiteral("localDrop 整数除法 3/4 → 750‰"));
+
+    // --- qosIsDelayOveruse ---
+    check(qosIsDelayOveruse(25) && !qosIsDelayOveruse(24),
+          QStringLiteral("delayOveruse 阈值 25ms（>= 触发）"));
+    check(!qosIsDelayOveruse(-10), QStringLiteral("delayOveruse 负值（排空）不触发"));
+    check(qosIsDelayOveruse(10, 10) && !qosIsDelayOveruse(9, 10),
+          QStringLiteral("delayOveruse 自定义阈值"));
+
+    // --- fecPercentForLoss（契约 §6.1 冻结分档）---
+    check(fecPercentForLoss(0, false) == 5 && fecPercentForLoss(10, false) == 5,
+          QStringLiteral("fecPercent loss<=10 → 5"));
+    check(fecPercentForLoss(11, false) == 10 && fecPercentForLoss(30, false) == 10,
+          QStringLiteral("fecPercent loss<=30 → 10"));
+    check(fecPercentForLoss(31, false) == 15 && fecPercentForLoss(80, false) == 15,
+          QStringLiteral("fecPercent loss<=80 → 15"));
+    check(fecPercentForLoss(81, false) == 20 && fecPercentForLoss(150, false) == 20,
+          QStringLiteral("fecPercent loss<=150 → 20"));
+    check(fecPercentForLoss(151, false) == 25 && fecPercentForLoss(1000, false) == 25,
+          QStringLiteral("fecPercent loss>150 → 25"));
+    check(fecPercentForLoss(0, true) == 15,
+          QStringLiteral("fecPercent IDR 至少 15"));
+    check(fecPercentForLoss(200, true) == 25,
+          QStringLiteral("fecPercent IDR 高丢包取基础值 25"));
+    check(fecPercentForLoss(1000, true) == 25,
+          QStringLiteral("fecPercent 上限 30 内"));
+
+    // --- GF(256)（fec_cases.json gf_cases 裁决：0x11D 本原多项式）---
+    std::printf("== GF(256) / Cauchy FEC（vectors/v2/fec_cases.json） ==\n");
+    {
+        // 与 testSharedVectors/testProtocolV2 相同的目录定位：--vectors= 覆盖优先
+        QString vecDir = vectorsDirOverride;
+        if (vecDir.isEmpty()) vecDir = QStringLiteral(LSC_VECTORS_DIR);
+        vecDir += QStringLiteral("/v2");
+        QFile gfFile(vecDir + QStringLiteral("/fec_cases.json"));
+        QJsonDocument gfDoc;
+        if (gfFile.open(QIODevice::ReadOnly)) {
+            gfDoc = QJsonDocument::fromJson(gfFile.readAll());
+        }
+        if (gfDoc.isObject()) {
+            const QJsonArray gfCases = gfDoc.object().value(QStringLiteral("gf_cases")).toArray();
+            bool gfOk = !gfCases.isEmpty();
+            for (const QJsonValue& v : gfCases) {
+                const QJsonObject c = v.toObject();
+                const quint8 a = quint8(c.value("a").toInt());
+                const quint8 b = quint8(c.value("b").toInt());
+                if (fec::gfMul(a, b) != quint8(c.value("mul").toInt())) gfOk = false;
+                if (fec::gfInv(a) != quint8(c.value("inv_a").toInt())) gfOk = false;
+            }
+            check(gfOk, QStringLiteral("GF 乘法/逆元 gf_cases（%1 条）").arg(gfCases.size()));
+            // gfInv 性质：a != 0 时 inv(a) 与 a 互逆
+            bool invOk = true;
+            for (const QJsonValue& v : gfCases) {
+                const quint8 a = quint8(v.toObject().value("a").toInt());
+                if (a != 0 && fec::gfMul(a, fec::gfInv(a)) != 1) invOk = false;
+            }
+            check(invOk, QStringLiteral("GF 互逆性质（a * inv(a) == 1）"));
+            check(fec::gfInv(0) == 0, QStringLiteral("gfInv(0) == 0"));
+
+            // Cauchy 系数矩阵（k=4, m=2 向量裁决）
+            const QJsonObject coeffs = gfDoc.object().value(QStringLiteral("cauchy_coeffs")).toObject();
+            const int ck = coeffs.value(QStringLiteral("k")).toInt();
+            const QJsonArray rows = coeffs.value(QStringLiteral("rows")).toArray();
+            bool cauchyOk = ck == 4 && rows.size() == 2;
+            for (int p = 0; cauchyOk && p < rows.size(); ++p) {
+                const QJsonArray row = rows.at(p).toArray();
+                for (int j = 0; j < row.size(); ++j) {
+                    if (fec::cauchyCoeff(p, j) != quint8(row.at(j).toInt())) cauchyOk = false;
+                }
+            }
+            check(cauchyOk, QStringLiteral("Cauchy 系数矩阵（k=4 m=2）"));
+            // 编码用例（k4_m3_partial_tail）
+            const QJsonArray encCases = gfDoc.object().value(QStringLiteral("encode_cases")).toArray();
+            bool encOk = !encCases.isEmpty();
+            for (const QJsonValue& v : encCases) {
+                const QJsonObject c = v.toObject();
+                const int k = c.value(QStringLiteral("k")).toInt();
+                const int m = c.value(QStringLiteral("m")).toInt();
+                const int shardLen = c.value(QStringLiteral("shardLen")).toInt();
+                std::vector<std::vector<std::uint8_t>> shards;
+                const QJsonArray dataArr = c.value(QStringLiteral("data_hex")).toArray();
+                for (const QJsonValue& d : dataArr) {
+                    const QByteArray raw = QByteArray::fromHex(d.toString().toLatin1());
+                    shards.emplace_back(raw.constData(), raw.constData() + raw.size());
+                }
+                const auto parity = fec::encodeParity(shards, quint16(shardLen), m);
+                const QJsonArray expectParity = c.value(QStringLiteral("parity_hex")).toArray();
+                if (parity.size() != expectParity.size()) encOk = false;
+                for (int p = 0; encOk && p < parity.size(); ++p) {
+                    const QByteArray got(reinterpret_cast<const char*>(parity[p].data()),
+                                         int(parity[p].size()));
+                    if (got != QByteArray::fromHex(
+                                   expectParity.at(p).toString().toLatin1())) {
+                        encOk = false;
+                    }
+                }
+                // 12B 前缀内容核对（packet_payload_hex = 前缀 + parity）
+                const QJsonArray packetPayloads =
+                    c.value(QStringLiteral("packet_payload_hex")).toArray();
+                if (packetPayloads.size() == m) {
+                    for (int p = 0; encOk && p < m; ++p) {
+                        const QByteArray want =
+                            QByteArray::fromHex(packetPayloads.at(p).toString().toLatin1());
+                        const QByteArray parityBytes(reinterpret_cast<const char*>(
+                                                         parity[std::size_t(p)].data()),
+                                                     int(parity[std::size_t(p)].size()));
+                        // 前缀：ver=1 | k | m | 0 | baseFrag | totalFragCount | shardLen | lastShardLen
+                        QByteArray prefix;
+                        prefix.append(char(1));
+                        prefix.append(char(quint8(k)));
+                        prefix.append(char(quint8(m)));
+                        prefix.append(char(0));
+                        const quint16 u16s[4] = {
+                            quint16(c.value("baseFrag").toInt()),
+                            quint16(c.value("totalFragCount").toInt()),
+                            quint16(shardLen),
+                            quint16(c.value("lastShardLen").toInt())};
+                        for (quint16 x : u16s) {
+                            prefix.append(char(x & 0xFF));
+                            prefix.append(char((x >> 8) & 0xFF));
+                        }
+                        if (prefix + parityBytes != want) encOk = false;
+                    }
+                }
+            }
+            check(encOk, QStringLiteral("RS 编码 parity + 12B 前缀 encode_cases"));
+
+            // 恢复用例（任意 k 行可逆）：fec::recover 返回 shardLen 全长的分片，
+            // 与向量比对前须按组尾真实长度（lastShardLen）截断最后一片。
+            const QJsonArray recCases = gfDoc.object().value(QStringLiteral("recover_cases")).toArray();
+            bool recOk = !recCases.isEmpty();
+            const int recK = encCases.isEmpty()
+                                 ? 4
+                                 : encCases.at(0).toObject().value(QStringLiteral("k")).toInt();
+            const int recShardLen =
+                encCases.isEmpty()
+                    ? 32
+                    : encCases.at(0).toObject().value(QStringLiteral("shardLen")).toInt();
+            const int recLastShardLen =
+                encCases.isEmpty()
+                    ? 32
+                    : encCases.at(0).toObject().value(QStringLiteral("lastShardLen")).toInt();
+            for (const QJsonValue& v : recCases) {
+                const QJsonObject c = v.toObject();
+                const QJsonArray rowsArr = c.value(QStringLiteral("row_indices")).toArray();
+                const QJsonArray shardArr = c.value(QStringLiteral("shard_hex_list")).toArray();
+                std::vector<int> rows;
+                std::vector<std::vector<std::uint8_t>> shards;
+                for (const QJsonValue& rv : rowsArr) rows.push_back(rv.toInt());
+                for (const QJsonValue& sv : shardArr) {
+                    const QByteArray raw = QByteArray::fromHex(sv.toString().toLatin1());
+                    shards.emplace_back(raw.constData(), raw.constData() + raw.size());
+                }
+                const auto recovered = fec::recover(rows, shards, recK, quint16(recShardLen));
+                const QJsonArray expectArr = c.value(QStringLiteral("expected_data_hex")).toArray();
+                if (recovered.size() != expectArr.size()) recOk = false;
+                for (int j = 0; recOk && j < int(recovered.size()); ++j) {
+                    // 组尾分片（j == k-1）按 lastShardLen 截断，其余为 shardLen 全长
+                    const int len = (j == recK - 1) ? recLastShardLen : recShardLen;
+                    const QByteArray got(reinterpret_cast<const char*>(recovered[std::size_t(j)].data()),
+                                         len);
+                    if (got != QByteArray::fromHex(expectArr.at(j).toString().toLatin1())) recOk = false;
+                }
+            }
+            check(recOk, QStringLiteral("Gauss-Jordan 恢复 recover_cases"));
+
+            // 丢片组合穷举（k=4 m=3，Cauchy 任意 k 行可逆）：
+            // 枚举每个数据片丢/不丢（16 种）× 每个 parity 片用/不用（8 种），
+            // 覆盖 3 数据+1 parity、2 数据+2 parity、1 数据+3 parity 等全部可恢复组合；
+            // 不可恢复（收到 <4 片）断言 recover 返回空。
+            {
+                const QJsonObject c0 = encCases.at(0).toObject();
+                std::vector<std::vector<std::uint8_t>> data;
+                const QJsonArray dataArr = c0.value(QStringLiteral("data_hex")).toArray();
+                for (const QJsonValue& d : dataArr) {
+                    const QByteArray raw = QByteArray::fromHex(d.toString().toLatin1());
+                    data.emplace_back(raw.constData(), raw.constData() + raw.size());
+                }
+                const auto parity = fec::encodeParity(data, 32, 3);
+                bool allOk = parity.size() == 3;
+                for (int mask = 0; allOk && mask < (1 << 7); ++mask) {
+                    // bit0..3 = 数据片 j 丢失；bit4..6 = parity p 参与
+                    std::vector<int> rows;
+                    std::vector<std::vector<std::uint8_t>> shards;
+                    int lostCount = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        if (mask & (1 << j)) { ++lostCount; continue; }
+                        rows.push_back(j);
+                        shards.push_back(data[std::size_t(j)]);
+                    }
+                    for (int p = 0; p < 3; ++p) {
+                        if (mask & (1 << (4 + p))) {
+                            rows.push_back(4 + p);
+                            shards.push_back(parity[std::size_t(p)]);
+                        }
+                    }
+                    const auto rec = fec::recover(rows, shards, 4, 32);
+                    if (int(rows.size()) >= 4) {
+                        // 收齐 k 行：必须完整恢复（末片按真实长度右补零比较）
+                        if (rec.size() != 4) { allOk = false; break; }
+                        for (int j = 0; j < 4; ++j) {
+                            const QByteArray got(
+                                reinterpret_cast<const char*>(rec[std::size_t(j)].data()), 32);
+                            const QByteArray want(
+                                reinterpret_cast<const char*>(data[std::size_t(j)].data()),
+                                int(std::min<size_t>(32, data[std::size_t(j)].size())));
+                            if (got != want.leftJustified(32, '\0')) allOk = false;
+                        }
+                    } else {
+                        // 不足 k 行：Cauchy 无法恢复，必须返回空
+                        if (!rec.empty()) allOk = false;
+                    }
+                }
+                check(allOk, QStringLiteral("丢片组合 128 种穷举（数据+parity 混合可恢复性）"));
+            }
+        } else {
+            check(false, QStringLiteral("fec_cases.json 可读（GF/编码/恢复）"));
+        }
+    }
+
+    // --- StreamSender V2 行为（环回 UDP）---
+    std::printf("== StreamSender V2（AAD 掩码 / FEC parity / V1 不产出 parity） ==\n");
+    {
+        QUdpSocket receiver;
+        const bool bound = receiver.bind(QHostAddress::LocalHost, 0);
+        check(bound, QStringLiteral("V2 sender 测试接收端口绑定"));
+        if (bound) {
+            // V2 + FEC：一个 3000B 帧 → 3 个数据分片（每组 k=3）+ parity
+            const crypto::SessionKeyMaterial keysV2 = crypto::SessionKeyMaterial::derive(
+                crypto::randomBytes(32), crypto::randomBytes(16), crypto::randomBytes(16), 2);
+            StreamSender::Config cfgV2;
+            cfgV2.address = QHostAddress(QHostAddress::LocalHost);
+            cfgV2.port = quint16(receiver.localPort());
+            cfgV2.sessionTag = 0xA2B2C2D2;
+            cfgV2.keys = keysV2;
+            cfgV2.bitrateKbps = 50000;
+            cfgV2.payloadType = proto::PayloadType::H264;
+            cfgV2.encrypt = true;
+            cfgV2.protoVersion = proto::kProtocolVersionV2;
+            cfgV2.fecEnabled = true;
+
+            StreamSender senderV2(cfgV2);
+            senderV2.start();
+            const QByteArray payloadV2 = crypto::randomBytes(3000);
+            EncodedPacket packetV2;
+            packetV2.data = payloadV2;
+            packetV2.keyframe = true;
+            packetV2.frameId = 21;
+            packetV2.ptsUs = 999;
+            packetV2.codec = Codec::H264;
+            senderV2.enqueue(packetV2);
+            senderV2.updateNetworkQuality(50, 12, 3);  // loss 50‰ → P 帧档 10% → k=3,m=1
+
+            int dataPackets = 0;
+            int fecPackets = 0;
+            bool v2HeaderOk = true;
+            bool aadOk = true;
+            bool fecPrefixOk = true;
+            bool fecCleartext = true;
+            QElapsedTimer timerV2;
+            timerV2.start();
+            const quint32 firstDataSeq = 1;  // sender 初始 packetSeq 从 1 递增
+            QVector<std::pair<quint32, QByteArray>> parityPayloads;
+            while (timerV2.elapsed() < 3000) {
+                if (!receiver.waitForReadyRead(200)) continue;
+                while (receiver.hasPendingDatagrams()) {
+                    QByteArray d;
+                    d.resize(int(receiver.pendingDatagramSize()));
+                    receiver.readDatagram(d.data(), d.size());
+                    if (d.size() < proto::kMediaHeaderSize) continue;
+                    proto::MediaHeader h;
+                    if (!proto::MediaHeader::parse(d.left(proto::kMediaHeaderSize), &h)) {
+                        v2HeaderOk = false;
+                        continue;
+                    }
+                    if (h.version != proto::kProtocolVersionV2) v2HeaderOk = false;
+                    if (h.flags & proto::kFlagFec) {
+                        ++fecPackets;
+                        if (h.flags & proto::kFlagEncryptedMedia) fecCleartext = false;
+                        if (h.packetSeq != firstDataSeq || h.frameId != 21 ||
+                            h.payloadType != proto::PayloadType::H264) {
+                            fecPrefixOk = false;
+                        }
+                        if (h.fragIndex != 0 || h.fragCount != 3) fecPrefixOk = false;
+                        const QByteArray pl = d.mid(proto::kMediaHeaderSize);
+                        if (pl.size() != 12 + 1160) fecPrefixOk = false;
+                        if (quint8(pl.at(0)) != 1 || quint8(pl.at(1)) != 3 ||
+                            quint8(pl.at(2)) != 1 || quint8(pl.at(3)) != 0) {
+                            fecPrefixOk = false;
+                        }
+                        parityPayloads.append({h.packetSeq, pl.mid(12)});
+                    } else {
+                        ++dataPackets;
+                        // 加密数据包：用掩码 AAD 解开（V2 核心性质）
+                        if (h.flags & proto::kFlagEncryptedMedia) {
+                            crypto::AesGcm aead(keysV2.videoKey);
+                            const QByteArray nonce = crypto::makeNonce(keysV2.videoSalt, h.packetSeq);
+                            QByteArray aad = d.left(proto::kMediaHeaderSize);
+                            aad[3] = char(quint8(aad.at(3)) & quint8(~proto::kFlagRetransmit));
+                            QByteArray plain;
+                            if (!aead.open(nonce, aad, d.mid(proto::kMediaHeaderSize), &plain)) {
+                                aadOk = false;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            senderV2.stopSending();
+            check(v2HeaderOk, QStringLiteral("V2 sender 媒体头 version=2"));
+            check(dataPackets == 3, QStringLiteral("3000B 帧 → 3 个数据分片"),
+                  QString::number(dataPackets));
+            check(aadOk, QStringLiteral("V2 数据分片均用掩码 AAD 解密成功"));
+            check(fecPackets == 1, QStringLiteral("k=3 loss=50‰ → 1 个 parity 包"),
+                  QString::number(fecPackets));
+            check(fecCleartext, QStringLiteral("parity 包恒明文（不置 ENCRYPTED）"));
+            check(fecPrefixOk,
+                  QStringLiteral("parity 头：packetSeq=组首/frameId/fragIndex=0/fragCount=3/"
+                                 "12B 前缀 + shardLen"));
+            // parity 数学：m=1 的 parity = c(0,0)*D0 ^ c(0,1)*D1 ^ c(0,2)*D2（补零到 1160）
+            if (fecPackets == 1 && !parityPayloads.isEmpty()) {
+                std::vector<std::vector<std::uint8_t>> shards;
+                for (int i = 0; i < 3; ++i) {
+                    const QByteArray part = payloadV2.mid(i * proto::kMediaPayloadMax,
+                                                         proto::kMediaPayloadMax);
+                    shards.emplace_back(part.constData(), part.constData() + part.size());
+                }
+                const auto parity = fec::encodeParity(shards, proto::kMediaPayloadMax, 1);
+                QByteArray want(reinterpret_cast<const char*>(parity[0].data()),
+                                int(parity[0].size()));
+                check(parityPayloads.first().second == want,
+                      QStringLiteral("parity 字节 == fec::encodeParity(3 片, 1160, m=1)"));
+            }
+
+            // V1：绝不产出 kFlagFec 包、头 version=1、AAD 未掩码
+            const crypto::SessionKeyMaterial keysV1 = crypto::SessionKeyMaterial::derive(
+                crypto::randomBytes(32), crypto::randomBytes(16), crypto::randomBytes(16));
+            StreamSender::Config cfgV1;
+            cfgV1.address = QHostAddress(QHostAddress::LocalHost);
+            cfgV1.port = quint16(receiver.localPort());
+            cfgV1.sessionTag = 0xB1C1D1E1;
+            cfgV1.keys = keysV1;
+            cfgV1.bitrateKbps = 50000;
+            cfgV1.payloadType = proto::PayloadType::H264;
+            cfgV1.encrypt = true;
+            cfgV1.protoVersion = proto::kProtocolVersion;
+            cfgV1.fecEnabled = false;
+            StreamSender senderV1(cfgV1);
+            senderV1.start();
+            EncodedPacket packetV1;
+            packetV1.data = crypto::randomBytes(3000);
+            packetV1.keyframe = true;
+            packetV1.frameId = 22;
+            packetV1.ptsUs = 1;
+            packetV1.codec = Codec::H264;
+            senderV1.enqueue(packetV1);
+            int v1Packets = 0;
+            int v1Fec = 0;
+            bool v1Ok = true;
+            bool v1DecryptOk = true;
+            QElapsedTimer timerV1;
+            timerV1.start();
+            while (timerV1.elapsed() < 2500) {
+                if (!receiver.waitForReadyRead(200)) continue;
+                while (receiver.hasPendingDatagrams()) {
+                    QByteArray d;
+                    d.resize(int(receiver.pendingDatagramSize()));
+                    receiver.readDatagram(d.data(), d.size());
+                    if (d.size() < proto::kMediaHeaderSize) continue;
+                    proto::MediaHeader h;
+                    if (!proto::MediaHeader::parse(d.left(proto::kMediaHeaderSize), &h)) {
+                        v1Ok = false;
+                        continue;
+                    }
+                    ++v1Packets;
+                    if (h.flags & proto::kFlagFec) ++v1Fec;
+                    if (h.version != proto::kProtocolVersion) v1Ok = false;
+                    if (h.flags & proto::kFlagEncryptedMedia) {
+                        crypto::AesGcm aead(keysV1.videoKey);
+                        const QByteArray nonce = crypto::makeNonce(keysV1.videoSalt, h.packetSeq);
+                        // V1 AAD = 原 24B 头（含 RETRANSMIT 位语义）；非重传包直接解
+                        QByteArray plain;
+                        if (!aead.open(nonce, d.left(proto::kMediaHeaderSize),
+                                       d.mid(proto::kMediaHeaderSize), &plain)) {
+                            v1DecryptOk = false;
+                        }
+                    }
+                }
+            }
+            senderV1.stopSending();
+            check(v1Ok, QStringLiteral("V1 sender 头 version=1"));
+            check(v1Fec == 0, QStringLiteral("V1 配置不产出 kFlagFec 包"));
+            check(v1Packets == 3, QStringLiteral("V1 数据分片 3 个"), QString::number(v1Packets));
+            check(v1DecryptOk, QStringLiteral("V1 AAD=原 24B 头解密成功"));
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 音频
@@ -5418,6 +6348,7 @@ int main(int argc, char* argv[]) {
     testProtocol();
     testCrypto();
     testSharedVectors(vectorsDir);
+    testProtocolV2(vectorsDir);   // V2 向量门禁（--skip-capture/--skip-encode 下也必须运行）
     testLayout();
     testUpdateVersionCompare();
     testUpdateAssetPick();
@@ -5425,6 +6356,7 @@ int main(int argc, char* argv[]) {
     testUpdateProxyFallback();
     testUpdateSha256Sums();
     testQosMath();
+    testQosV2(vectorsDir);        // V2 QoS 纯函数 + GF/Cauchy FEC + StreamSender V2 行为
     testDisplayMode();
     testCapture(skipCapture);
     testGdiCapture(skipCapture);
@@ -5448,6 +6380,7 @@ int main(int argc, char* argv[]) {
     testEncode(skipEncode);
     testDiscovery();
     testStreamSender();
+    testStreamSenderConfigAndCodecSwitch();
     testStreamSenderNack();
     testFeedbackKeyframe();
     testAudio(skipEncode);

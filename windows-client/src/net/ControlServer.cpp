@@ -120,6 +120,17 @@ void ControlSession::processBuffer() {
 
 void ControlSession::handleFrame(const QByteArray& rawHeader, proto::ControlFrame& frame) {
     Q_UNUSED(rawHeader)
+    // 契约 §1 精确规则：握手早期接受 1..2；握手完成后（密钥已建立，能解密意味着
+    // m_pskEstablished）严格校验 version == 本会话协商版本。RESUME 已在
+    // handlePlainMessage 的 ResumeReq 分支先按帧头 version 恢复 m_protoVersion。
+    if (m_pskEstablished && m_protoVersion != 0 &&
+        frame.version != m_protoVersion &&
+        frame.msgType() != proto::MsgType::ResumeReq) {
+        sendError(proto::ErrUnsupportedVersion, QStringLiteral("控制帧版本与会话协商版本不一致"));
+        m_socket->disconnectFromHost();
+        m_phase = Phase::Closing;
+        return;
+    }
     if (frame.encrypted()) {
         handleEncryptedMessage(frame);
     } else {
@@ -133,6 +144,15 @@ void ControlSession::handlePlainMessage(proto::ControlFrame& frame) {
             handleHello(frame.body);
             break;
         case proto::MsgType::ResumeReq:
+            // RESUME 不经 HELLO：TV 在新连接上直接发 RESUME_REQ，帧头 version =
+            // TV 保存的会话协商版本（ControlClient.kt startResume 用 hs.protoVersion 写头）。
+            // 新 ControlSession 的 m_protoVersion 默认 1，若不从这里恢复，V2 会话
+            // RESUME 后 PC 会按 V1 的 144B 密钥派生 → 与 TV 的 208B 密钥不一致，
+            // RESUME 后所有加密控制帧解密失败。限幅到 1..2 防伪造值。
+            if (frame.version == proto::kProtocolVersion ||
+                frame.version == proto::kProtocolVersionV2) {
+                m_protoVersion = frame.version;
+            }
             handleResumeReq(frame.body);
             break;
         case proto::MsgType::Ping:
@@ -260,8 +280,12 @@ void ControlSession::handleEncryptedMessage(proto::ControlFrame& frame) {
             quint16 err = 0;
             QString text;
             StreamConfig actual = m_server->host()->applyStreamConfig(this, requested, &err, &text);
+            // 协议 V2：ACK 携带 statsIntervalMs（0x0076，仅 V2 会话非默认值写出），
+            // TV 收到后按 200ms 周期上报 STATS_REPORT（不必重启会话）。
+            StreamConfig wireAck = actual;
+            wireAck.statsIntervalMs = m_protoVersion >= proto::kProtocolVersionV2 ? 200 : 500;
             sendControl(proto::MsgType::StreamConfigAck,
-                        proto::encodeStreamConfigAck(actual, err, text));
+                        proto::encodeStreamConfigAck(wireAck, err, text));
             // 0x1008 = 编解码能力不匹配：ACK 已回填"实际生效值"（协议允许）。
             // 例如显式请求 H.265 但 TV 未声明 H265_DEC / PC 无硬 HEVC → 实际 H.264，
             // 此时仍应启动串流，TV 按 ACK 的 codec 配置解码器，避免黑屏。
@@ -360,10 +384,13 @@ bool ControlSession::handleHello(const QByteArray& body) {
         sendError(proto::ErrMalformedMessage, QStringLiteral("HELLO 字段非法"));
         return false;
     }
-    if (hello.protoMin > proto::kProtocolVersion || hello.protoMax < 1) {
+    // 协议 V2 版本协商（契约 §1）：交集检查 protoMin <= 2 && protoMax >= 1；
+    // 协商版本 = min(client.protoMax, kProtocolVersionMax)（本端支持 [1,2]）。
+    if (hello.protoMax < proto::kProtocolVersionMin || hello.protoMin > proto::kProtocolVersionMax) {
         sendError(proto::ErrUnsupportedVersion, QString());
         return false;
     }
+    m_protoVersion = std::min<quint16>(hello.protoMax, proto::kProtocolVersionMax);
     if (m_server->isBanned(peerAddress().toString())) {
         sendControl(proto::MsgType::Error,
                     proto::encodeError(proto::ErrRateLimited,
@@ -404,7 +431,7 @@ bool ControlSession::handleHello(const QByteArray& body) {
     }
 
     proto::TranscriptInput ti;
-    ti.proto = 1;
+    ti.proto = m_protoVersion;  // u16 proto = 协商版本（V2 向量 proto=2；前缀仍 "LanScreen/1"）
     ti.serverId = m_serverId;
     ti.deviceId = m_deviceId;
     ti.identityPubS = m_identity.publicKey();
@@ -488,10 +515,11 @@ bool ControlSession::handleHello(const QByteArray& body) {
 
     // HELLO_ACK（明文）：TV 此时还没有配对密钥，必须显式按明文发送，
     // 不能让它走 sealControl 的相位判断（否则已配对设备会被加密成不可解）。
+    // 帧头 version 固定 1（旧 TV 必须能解析）；协商结果经 TLV proto_min/proto_max 传递。
     {
         proto::TlvWriter w;
-        w.addU16(proto::Tag::ProtoMin, 1);
-        w.addU16(proto::Tag::ProtoMax, 1);
+        w.addU16(proto::Tag::ProtoMin, proto::kProtocolVersionMin);
+        w.addU16(proto::Tag::ProtoMax, proto::kProtocolVersionMax);
         w.addBytes(proto::Tag::DeviceId, m_serverId);
         w.addBytes(proto::Tag::EphPub, m_eph.publicKey());
         w.addBytes(proto::Tag::Nonce, m_nonceS);
@@ -635,6 +663,7 @@ bool ControlSession::handlePairConfirm(const QByteArray& body) {
 
     // 加密（pairKeyS2C, seq=1）
     proto::ControlFrame f;
+    f.version = m_protoVersion;  // 配对相位帧头 version = 协商版本（附录 A.2）
     f.type = quint8(proto::MsgType::PairResult);
     f.seq = 1;
     f.flags = proto::kFlagEncrypted;
@@ -683,7 +712,8 @@ bool ControlSession::handleAuthReq(const QByteArray& body) {
     }
 
     m_nonceC2 = nonceC2;
-    m_sessionKeys = crypto::SessionKeyMaterial::derive(m_psk, m_nonceC2, m_nonceS);
+    // 会话密钥按协商版本派生（V2 = "LanScreen-Session-v2" 208B 含 fecKey/fecSalt）
+    m_sessionKeys = crypto::SessionKeyMaterial::derive(m_psk, m_nonceC2, m_nonceS, m_protoVersion);
     if (m_sessionKeys.ctrlKeyS2C.size() != 32) {
         sendError(proto::ErrAuthFailed, QStringLiteral("会话密钥派生失败"));
         return false;
@@ -708,6 +738,11 @@ bool ControlSession::handleAuthReq(const QByteArray& body) {
     w.addU32(proto::Tag::SessionId, m_sessionId);
     w.addU32(proto::Tag::SessionTag, m_sessionTag);
     quint64 capsGranted = 1ULL << 13;  // MULTI_TARGET
+    // 协议 V2：协商版本 == 2 时声明 CAP_LANSCREEN_V2_FEATURES（bit17）：
+    // FEC parity / STATS_FAST 快反馈 / 媒体头 RETRANSMIT 掩码 AAD（契约 §1）
+    if (m_protoVersion >= proto::kProtocolVersionV2) {
+        capsGranted |= (1ULL << 17);
+    }
     if (m_server->host() && m_server->host()->audioAvailable()) {
         capsGranted |= proto::caps::kCapAudioOpus;
     }
@@ -767,6 +802,9 @@ bool ControlSession::handleResumeReq(const QByteArray& body) {
 
     m_psk = it.value().psk;
     m_sessionTag = tag;
+    // RESUME 会话沿用原会话的协商版本：客户端支持 V2（本端新的 HELLO 已带 proto_max=2）
+    // 时允许 2，否则保持对象内当前值（新对象默认 1）。token 建立时两端版本未单独记录，
+    // 以本会话 HELLO 协商结果为准（同一次连接发起 RESUME）。
 
     // RESUME_OK 必须在派生新 epoch 密钥之前以明文发送：客户端还不知道 nonceS2，
     // 无法用新会话密钥解密；它需要用明文里的 nonceS2 派生密钥后，后续消息才加密。
@@ -781,8 +819,8 @@ bool ControlSession::handleResumeReq(const QByteArray& body) {
         sendControl(proto::MsgType::ResumeOk, w.take());
     }
 
-    // 发出后立即启用新 epoch：旧 tag/旧密钥作废
-    m_sessionKeys = crypto::SessionKeyMaterial::derive(m_psk, nonceC3, nonceS2);
+    // 发出后立即启用新 epoch：旧 tag/旧密钥作废（密钥按协商版本派生）
+    m_sessionKeys = crypto::SessionKeyMaterial::derive(m_psk, nonceC3, nonceS2, m_protoVersion);
     m_aesC2S = std::make_shared<crypto::AesGcm>(m_sessionKeys.ctrlKeyC2S);
     m_aesS2C = std::make_shared<crypto::AesGcm>(m_sessionKeys.ctrlKeyS2C);
     m_outSeq = 0;
@@ -808,7 +846,11 @@ void ControlSession::enterStreaming(const StreamConfig& config) {
         w.addU32(proto::Tag::SessionTag, m_sessionTag);
         merged = w.take();
     }
-    merged.append(proto::encodeStreamConfig(config));
+    // 协议 V2：V2 会话请求 200ms STATS 上报周期（写入 0x0076）；V1 保持 500（不写 tag，
+    // 保证 V1 线上字节与旧版完全一致，TV 旧端按默认 500ms 上报）。
+    StreamConfig wire = config;
+    wire.statsIntervalMs = m_protoVersion >= proto::kProtocolVersionV2 ? 200 : 500;
+    merged.append(proto::encodeStreamConfig(wire));
     sendControl(proto::MsgType::StreamStart, merged);
 }
 
@@ -846,6 +888,8 @@ bool ControlSession::acceptSequence(quint32 seq) {
 
 // 显式明文控制帧：只用于 HELLO/HELLO_ACK 与配对前必需的错误通知。
 // 不受当前相位/密钥状态影响，避免“已配对设备在 HELLO_ACK 阶段被加密”。
+// 帧头 version：HELLO/HELLO_ACK 固定 1（旧 TV 必须能解析，契约 §1 精确规则）；
+// 其它明文帧（如 psk_mismatch 的 ERROR/Disconnect）按协商版本写。
 void ControlSession::sendPlainControl(proto::MsgType type, const QByteArray& body, quint16 status) {
     if (!m_socket || m_socket->state() != QAbstractSocket::ConnectedState) return;
     proto::ControlFrame f;
@@ -854,6 +898,9 @@ void ControlSession::sendPlainControl(proto::MsgType type, const QByteArray& bod
     f.seq = 0;
     f.status = status;
     f.body = body;
+    f.version = (type == proto::MsgType::Hello || type == proto::MsgType::HelloAck)
+                    ? proto::kProtocolVersion
+                    : m_protoVersion;
     m_socket->write(f.encodeHeader() + body);
 }
 
@@ -863,6 +910,10 @@ QByteArray ControlSession::sealControl(proto::MsgType type, const QByteArray& bo
     f.type = quint8(type);
     f.status = status;
     f.flags = flags;
+    // 帧头 version（附录 A.2）：HELLO/HELLO_ACK 固定 1；其它控制帧按会话协商版本。
+    f.version = (type == proto::MsgType::Hello || type == proto::MsgType::HelloAck)
+                    ? proto::kProtocolVersion
+                    : m_protoVersion;
 
     const bool useSession = m_aesS2C && m_aesS2C->isValid() &&
                             (m_phase == Phase::Authenticated || m_phase == Phase::Streaming ||

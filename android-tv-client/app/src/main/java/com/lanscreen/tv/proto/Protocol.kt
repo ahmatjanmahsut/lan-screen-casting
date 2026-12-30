@@ -7,8 +7,11 @@ package com.lanscreen.tv.proto
  */
 object Protocol {
     // ---- 协议版本 ----
+    // PROTO_V1/PROTO_V2 = 具体版本；PROTO_MIN/PROTO_MAX = 支持范围（用于 HELLO TLV 协商）。
+    const val PROTO_V1: Int = 1
+    const val PROTO_V2: Int = 2
     const val PROTO_MIN: Int = 1
-    const val PROTO_MAX: Int = 1
+    const val PROTO_MAX: Int = 2
 
     // ---- 端口（见 spec/ports.md）----
     const val PORT_DISCOVERY = 47820   // UDP 发现
@@ -44,8 +47,11 @@ object Protocol {
     const val MFLAG_MARKER = 4
     const val MFLAG_RETRANSMIT = 8
     const val MFLAG_ENCRYPTED = 16
-    // bits5-7 payloadType
+    // bit7：FEC parity 包（载荷不是媒体分片，见协议 V2 §5）
+    const val MFLAG_FEC = 0x80
+    // bits5-6 payloadType（bit7 为 FEC，不能并入 payloadType 位域）
     const val MFLAG_PAYLOAD_SHIFT = 5
+    const val MFLAG_PAYLOAD_MASK = 0x03
     const val PAYLOAD_H264 = 1
     const val PAYLOAD_H265 = 2
     const val PAYLOAD_OPUS = 3
@@ -190,6 +196,10 @@ object Protocol {
     const val TAG_T1_US = 0x0073
     const val TAG_T2_US = 0x0074
     const val TAG_CLIPBOARD_MODE = 0x0075
+    // V2：STATS_REPORT 周期 / 编码器实际输出码率 / 流内动态降级标志
+    const val TAG_STATS_INTERVAL_MS = 0x0076
+    const val TAG_ENCODER_OUT_KBPS = 0x0077
+    const val TAG_QOS_ACTION = 0x0079
 
     // ---- TLV 解析上限 ----
     const val MAX_TLV_COUNT = 128
@@ -230,6 +240,8 @@ object Protocol {
     const val CAP_MOUSE_MODE = 1L shl 11
     const val CAP_UHD_60 = 1L shl 12
     const val CAP_PIN_PAIRING = 1L shl 16
+    /** V2 传输特性：FEC / STATS_FAST / RETRANSMIT 掩码 AAD / sendTs 64 位扩展 */
+    const val CAP_V2_FEATURES = 1L shl 17
 
     // ---- 配对策略 ----
     const val POLICY_SAS = 1
@@ -241,6 +253,7 @@ object Protocol {
     const val INFO_PSK_COMBINE = "LanScreen-PSK-Combine-v1"
     const val INFO_PAIR = "LanScreen-Pair-v1"
     const val INFO_SESSION = "LanScreen-Session-v1"
+    const val INFO_SESSION_V2 = "LanScreen-Session-v2"
     const val HMAC_PAIR_CONTEXT_CLIENT = "LSPAIR1/client"
     const val HMAC_PAIR_CONTEXT_SERVER = "LSPAIR1/server"
     const val HMAC_AUTH_CONTEXT = "LSAUTH1"
@@ -255,4 +268,10 @@ object Protocol {
     const val SALT_CTRL_S2C_OFF = 132
     const val SALT_VIDEO_OFF = 136
     const val SALT_AUDIO_OFF = 140
+    // V2 追加 64B（仅协商版本 >= 2 使用）
+    const val SESSION_KEY_LEN_V2 = 208
+    const val FEC_KEY_OFF = 144
+    const val FEC_KEY_LEN = 32
+    const val FEC_SALT_OFF = 176
+    const val FEC_SALT_LEN = 4
 }

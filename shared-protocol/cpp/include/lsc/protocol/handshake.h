@@ -53,10 +53,14 @@ struct SessionKeys {
     std::array<std::uint8_t, 4> ctrlSaltS2C{};
     std::array<std::uint8_t, 4> videoSalt{};
     std::array<std::uint8_t, 4> audioSalt{};
+    Bytes fecKey;   // 仅 V2（[144,176)）；V1 为空
+    Bytes fecSalt;  // 仅 V2（[176,180)）；V1 为空
 };
 
 // salt = nonceC || nonceS（AUTH 为 nonceC2||nonceS；RESUME 为 nonceC3||nonceS2）。
-Result<SessionKeys> deriveSessionKeys(ByteView psk, ByteView nonceC, ByteView nonceS);
+// protoVersion >= 2 时用 "LanScreen-Session-v2" 派生 208B（前 144B 布局同 V1）。
+Result<SessionKeys> deriveSessionKeys(ByteView psk, ByteView nonceC, ByteView nonceS,
+                                      std::uint16_t protoVersion = 1);
 
 // proofC/proofS：type 为 0x03/0x04，client 决定 "LSPAIR1/client" 或 "/server"。
 Result<Bytes> pairProof(ByteView psk, ByteView transcript, MessageType type,
@@ -82,6 +86,10 @@ public:
     bool hasKey() const noexcept { return !key_.empty(); }
     std::uint32_t nextSeq() const noexcept { return seq_; }
 
+    // 控制帧头 version（默认 1；V2 会话设为 2）。HELLO/HELLO_ACK 明文帧恒为 1。
+    void setVersion(std::uint8_t version) noexcept;
+    std::uint8_t version() const noexcept { return version_; }
+
     // 加密并组帧：bodyLen = plaintext.size() + 16。
     Result<Bytes> seal(MessageType type, ByteView plaintextBody, std::uint16_t status = 0,
                        std::uint8_t extraFlags = 0);
@@ -94,6 +102,7 @@ private:
     Bytes key_;
     std::array<std::uint8_t, 4> salt_{};
     std::uint32_t seq_ = 1;
+    std::uint8_t version_ = kProtocolVersion;
 };
 
 struct OpenedControl {

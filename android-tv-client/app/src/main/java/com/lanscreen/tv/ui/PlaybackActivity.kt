@@ -100,7 +100,7 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
     @Volatile private var session: SessionController? = null
     private var receiver: StreamReceiver? = null
     private var feedback: FeedbackSender? = null
-    private var decoder: VideoDecoder? = null
+    @Volatile private var decoder: VideoDecoder? = null
     @Volatile private var audioPlayer: AudioPlayer? = null
     /** 最近一次下发给服务端的 audio 请求值（onResume 检测设置页开关变化用） */
     private var lastRequestedAudio: Boolean? = null
@@ -135,6 +135,13 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
     @Volatile private var lastConfig: StreamConfig = StreamConfig()
     /** 最近一个配置帧声明的视频编码（C1(c) 数据面守卫判定源；AUTO 时不拦截） */
     @Volatile private var lastVideoCodec: Codec = Codec.AUTO
+    /** 最近缓存 csd 对应的编码（V2 热切换时判断旧 csd 是否可复用） */
+    @Volatile private var lastCsdCodec: Codec = Codec.AUTO
+    /** V2 服务端下发的当前流参数（StreamParamsUpdate）；0 表示尚未下发 */
+    @Volatile private var ackedWidth: Int = 0
+    @Volatile private var ackedHeight: Int = 0
+    @Volatile private var ackedFps: Int = 0
+    @Volatile private var ackedBitrate: Int = 0
 
     /** H.265 能力只探测一次（避免每 500ms 在主线程枚举 MediaCodecList） */
     private val supportsHevc: Boolean by lazy { VideoDecoder.probeHardwareDecoder("video/hevc") }
@@ -173,7 +180,9 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
     private val statsHandler = object : Runnable {
         override fun run() {
             updateStats()
-            handler.postDelayed(this, STATS_INTERVAL_MS)
+            // V2：上报周期可由服务端 0x0076 动态协商（默认 500ms，范围 [50,2000]）
+            val period = (session?.statsIntervalMs ?: 500).coerceIn(50, 2000).toLong()
+            handler.postDelayed(this, period)
         }
     }
 
@@ -336,6 +345,7 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
                 Protocol.PAYLOAD_H265 -> Codec.H265
                 else -> Codec.AUTO
             }
+            lastCsdCodec = fromPacket
             try {
                 val requested = currentConfig()
                 val effective = when {
@@ -343,7 +353,14 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
                     session?.negotiatedCodec != Codec.AUTO -> session?.negotiatedCodec ?: Codec.AUTO
                     else -> requested.codec
                 }
-                lastConfig = requested.copy(codec = effective)
+                // V2：若服务端已下发流参数（降档/自适应后的宽高/fps/码率），CONFIG 不得把其覆盖回本地预设
+                lastConfig = requested.copy(
+                    codec = effective,
+                    width = if (ackedWidth > 0) ackedWidth else requested.width,
+                    height = if (ackedHeight > 0) ackedHeight else requested.height,
+                    fps = if (ackedFps > 0) ackedFps else requested.fps,
+                    bitrateKbps = if (ackedBitrate > 0) ackedBitrate else requested.bitrateKbps,
+                )
                 lastVideoCodec = effective   // C1(c)：数据面守卫的判定源（onVideoFrame）
                 Log.i("PlaybackActivity", "lsc.rx: 配置帧 payloadType=$payloadType → 解码 codec=$effective")
             } catch (_: Exception) {}
@@ -429,27 +446,7 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
         val existing = decoder
         if (existing == null) {
             decoder = VideoDecoder(surface).also { d ->
-                d.listener = object : VideoDecoder.Listener {
-                    override fun onFirstFrame() {
-                        com.lanscreen.tv.diagnostics.AppLog.event("decoder", "★onFirstFrame 回调 → 隐藏 overlay 露出画面")
-                        firstFrameShown = true
-                        handler.post {
-                            overlay.visibility = View.GONE
-                            if (settings.showStats()) setStatsVisible(true)
-                        }
-                    }
-                    override fun onDecodeTime(ms: Int) {
-                        jitter.onDecodeTime(ms, firstFrameLate = false)
-                    }
-                    override fun onError(attempt: Int) {
-                        handler.post { showOverlay(getString(R.string.playback_decoder_fail), showRetry = false) }
-                    }
-                    override fun onCodecException(errorCode: Int, recoverable: Boolean) {
-                        // 解码异常（含重建）：立即请求一个 IDR；UDP 反馈 100ms 无响应会自动回退 TCP
-                        feedback?.requestKeyframe(KEYFRAME_REASON_DECODE_ERROR)
-                    }
-                    override fun onReconfigured(codec: Codec) {}
-                }
+                d.listener = makeDecoderListener()
             }
         }
         // surface 重建后按缓存的 csd 重新配置（参数未变则跳过，避免无谓重建）
@@ -465,12 +462,94 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
         if (existing == null) drainJitter()
     }
 
+    /** 解码器回调（ensureDecoder 与 V2 参数热切换重建共用） */
+    private fun makeDecoderListener(): VideoDecoder.Listener = object : VideoDecoder.Listener {
+        override fun onFirstFrame() {
+            com.lanscreen.tv.diagnostics.AppLog.event("decoder", "★onFirstFrame 回调 → 隐藏 overlay 露出画面")
+            firstFrameShown = true
+            handler.post {
+                overlay.visibility = View.GONE
+                if (settings.showStats()) setStatsVisible(true)
+            }
+        }
+        override fun onDecodeTime(ms: Int) {
+            jitter.onDecodeTime(ms, firstFrameLate = false)
+            // 供 SessionController 的 STATS_FAST decode_ms_avg 使用
+            session?.lastDecodeMsAvg = decoder?.lastDecodeMsAvg() ?: ms
+        }
+        override fun onError(attempt: Int) {
+            handler.post { showOverlay(getString(R.string.playback_decoder_fail), showRetry = false) }
+        }
+        override fun onCodecException(errorCode: Int, recoverable: Boolean) {
+            // 解码异常（含重建）：立即请求一个 IDR；UDP 反馈 100ms 无响应会自动回退 TCP
+            feedback?.requestKeyframe(KEYFRAME_REASON_DECODE_ERROR)
+        }
+        override fun onReconfigured(codec: Codec) {}
+    }
+
     private fun releaseDecoder() {
         val d = decoder ?: return
         decoder = null
         firstFrameShown = false   // 新会话重新等待首帧
         decodeExecutor.execute { d.release() }
         jitter.clear()
+    }
+
+    /**
+     * V2 StreamParamsUpdate 解码器热切换：仅在宽/高/codec 变化时重建（fps 变化不重建）。
+     * 沿用 decodeExecutor 线程执行释放与重建，避免阻塞主线程；等待新 CONFIG/关键帧配置新解码器。
+     */
+    private fun applyStreamParams(params: com.lanscreen.tv.session.StreamParams) {
+        if (params.width <= 0 || params.height <= 0) return
+        val old = lastConfig
+        val newCodec = when {
+            params.codec != Codec.AUTO -> params.codec
+            lastVideoCodec != Codec.AUTO -> lastVideoCodec
+            else -> old.codec
+        }
+        val newW = params.width
+        val newH = params.height
+        val newFps = if (params.fps > 0) params.fps else old.fps
+        val newBitrate = if (params.bitrateKbps > 0) params.bitrateKbps else old.bitrateKbps
+        ackedWidth = newW
+        ackedHeight = newH
+        ackedFps = newFps
+        ackedBitrate = newBitrate
+        val changed = newW != old.width || newH != old.height ||
+            (newCodec != Codec.AUTO && newCodec != old.codec)
+        lastConfig = old.copy(
+            width = newW, height = newH, fps = newFps, bitrateKbps = newBitrate,
+            codec = if (newCodec != Codec.AUTO) newCodec else old.codec,
+        )
+        if (newCodec != Codec.AUTO) lastVideoCodec = newCodec
+        if (!changed) return
+        // 尚未建解码器或尚未收到 CONFIG：新 CONFIG/ensureDecoder 会直接用新参数，无需重建
+        if (decoder == null || lastCsd == null) return
+        com.lanscreen.tv.diagnostics.AppLog.event("decoder",
+            "StreamParamsUpdate 变化 → 解码器热切换 ${newW}x${newH}@${newFps} codec=$newCodec qos=${params.qosAction}")
+        scheduleDecoderRebuild(newW, newH, newCodec, newFps)
+    }
+
+    private fun scheduleDecoderRebuild(width: Int, height: Int, codec: Codec, fps: Int) {
+        val gen = sessionGeneration
+        val surface = surfaceView.holder.surface
+        if (surface == null || !surface.isValid) return
+        decodeExecutor.execute {
+            if (gen != sessionGeneration) return@execute
+            val old = decoder
+            decoder = null
+            old?.release()
+            jitter.clear()
+            val d = VideoDecoder(surface)
+            d.listener = makeDecoderListener()
+            decoder = d
+            // 仅当缓存 csd 属于同一编码时复用；编码变化时旧 csd 不可用 → 等新 CONFIG/关键帧带内参数
+            val csd = lastCsd.takeIf { lastCsdCodec == codec || lastCsdCodec == Codec.AUTO }
+            if (csd != null) {
+                if (!d.configure(codec, width, height, csd, fps)) d.requestRebuild()
+            }
+            // csd 不匹配/为空时：等待新 CONFIG（onVideoConfig）或首个关键帧无 csd 兜底配置
+        }
     }
 
     /** 从抖动缓冲出帧 → 解码（显式传入目标缓冲，旧会话回调不会读到新会话缓冲） */
@@ -612,6 +691,16 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
                 applyAudioActive(active)
             }
         }
+        // V2 流参数变化（STREAM_CONFIG_ACK / STREAM_START）：STREAMING 下按宽高/codec 热切换解码器
+        observeJobs += uiScope.launch {
+            s.streamParams.collect { params ->
+                if (gen != sessionGeneration) return@collect
+                if (s.sessionProtoVersion() < Protocol.PROTO_V2) return@collect
+                if (params.width <= 0 || params.height <= 0) return@collect
+                if (s.state.value != SessionState.STREAMING) return@collect
+                applyStreamParams(params)
+            }
+        }
         // AUTH_OK 后启动媒体接收（session tag + 反馈端口 + 密钥）。
         // 回调在 SessionController 的 IO 线程执行：必须捕获局部引用 + 代际校验，
         // 否则重定向并发时旧回调会把旧 tag/旧反馈参数写进新一轮 receiver/feedback。
@@ -625,8 +714,9 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
             com.lanscreen.tv.diagnostics.AppLog.event("media",
                 "onSessionReady tag=$tag feedbackPort=$feedbackPort keys=${if (keys != null) "OK" else "null"}")
             if (r != null && keys != null) {
-                r.applySession(tag, keys)
-                fb?.setSession(tag, keys.ctrlKeyC2S)
+                val pv = s.sessionProtoVersion()
+                r.applySession(tag, keys, pv)
+                fb?.setSession(tag, keys.ctrlKeyC2S, pv)
                 fb?.retarget(s.currentHost(), feedbackPort)
                 // 新会话：清关键帧请求限流窗口（否则首帧 IDR 请求会被上一会话的 1s 窗口挡掉）
                 fb?.resetKeyframeThrottle()
@@ -831,7 +921,7 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
         statBitrate.text = getString(R.string.stats_bitrate, "%.1f".format(cfg.bitrateKbps / 1000.0))
 
         s.reportStats(
-            intervalMs = STATS_INTERVAL_MS.toInt(),
+            intervalMs = s.statsIntervalMs.coerceIn(50, 2000),
             recv = stats.recvPackets, lost = stats.lostPackets, recovered = stats.recoveredPackets,
             decodeAvg = decodeAvg, decodeMax = d.lastDecodeMsMax(),
             fps = currentFps, jitterMs = stats.jitterMs, rttMs = rttMs, bufferMs = bufferMs,
@@ -917,6 +1007,11 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
         lastCsd = null
         lastConfig = StreamConfig()
         lastVideoCodec = Codec.AUTO
+        lastCsdCodec = Codec.AUTO
+        ackedWidth = 0
+        ackedHeight = 0
+        ackedFps = 0
+        ackedBitrate = 0
         lastRequestedAudio = null
         rttMs = 0
         lastFrameCount = 0L
@@ -997,6 +1092,25 @@ class PlaybackActivity : AppCompatActivity(), com.lanscreen.tv.ui.ExitDialog.Lis
         fb.start()
         feedback = fb
         r.listener = mediaListener()
+
+        // V2 STATS_FAST：SessionController 150ms 循环采集 receiver 统计/trend/缓冲深度 → feedbackSender 单发
+        s.statsFastSource = {
+            val rr = receiver
+            if (rr == null) null else {
+                val st = rr.currentStats()
+                com.lanscreen.tv.session.StatsFastSource(
+                    recvPackets = st.recvPackets,
+                    lostPackets = st.lostPackets,
+                    jitterMs = st.jitterMs,
+                    trendDelayMs = rr.currentTrendDelayMs(),
+                    bufferFrames = jitter.size(),
+                    highestFrameId = rr.highestFrameId(),
+                )
+            }
+        }
+        s.statsFastSink = { loss, lost, recv, jitterMs, trend, decodeMs, bufferFrames, frameId ->
+            feedback?.sendStatsFast(loss, lost, recv, jitterMs, trend, decodeMs, bufferFrames, frameId)
+        }
 
         // 顶部 lsc.rx 状态条：立即显示 0，之后每秒刷新
         handler.post(rxTicker)

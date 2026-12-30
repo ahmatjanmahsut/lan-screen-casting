@@ -13,7 +13,7 @@ import org.junit.Test
 class GapNackTrackerTest {
 
     private fun tracker() = GapNackTracker(
-        maxWindow = 512, firstDelayMs = 5, maxRetries = 4, ttlMs = 400,
+        maxWindow = 512, firstDelayMs = 5, maxRetries = 4,
     )
 
     /** 把一批 (seq, frameId, fragIndex, fragCount) 依次喂进去，返回期间产生的全部 NACK */
@@ -92,16 +92,64 @@ class GapNackTrackerTest {
     @Test
     fun retryBackoffThenGiveUp() {
         val t = tracker()
+        // 动态 TTL 上限 120ms：用 rtt=30/帧间隔=30 触发上限，覆盖完整 4 次退避 15/30/60/100
+        t.updateTiming(30, 30)
+        assertEquals(120L, t.effectiveTtlMs())
         t.onPacket(10, 0, 0, 3, nowMs = 1000)
         t.onPacket(12, 0, 2, 3, nowMs = 1000)
 
         val sent = ArrayList<Long>()
-        // 5 / 25 / 65 / 145ms 各一次（20/40/80ms 退避），共 4 次后放弃
-        for (at in longArrayOf(1005, 1025, 1065, 1145, 1250, 1400)) {
+        // 5 / 20 / 50 / 110ms 各一次（5ms 首延迟 + 15/30/60 退避），共 4 次后放弃
+        for (at in longArrayOf(1005, 1020, 1050, 1110, 1250)) {
             if (t.poll(at).isNotEmpty()) sent.add(at)
         }
-        assertEquals(listOf(1005L, 1025L, 1065L, 1145L), sent)
+        assertEquals(listOf(1005L, 1020L, 1050L, 1110L), sent)
         assertEquals(0, t.pendingHoles())
+    }
+
+    @Test
+    fun cancelHoleRemovesOnlyThatHole() {
+        val t = tracker()
+        // 帧 0：seq 10..14，丢 11 和 13
+        t.onPacket(10, 0, 0, 5, nowMs = 1000)
+        t.onPacket(12, 0, 2, 5, nowMs = 1000)
+        t.onPacket(14, 0, 4, 5, nowMs = 1000)
+        assertEquals(2, t.pendingHoles())
+        t.cancelHole(11)   // 例如 FEC 恢复出第 1 片
+        assertEquals(1, t.pendingHoles())
+        val nacks = t.poll(1005)
+        assertEquals(1, nacks.size)
+        assertTrue(nacks[0].missingFrags.contentEquals(intArrayOf(3)))
+        t.cancelHole(999) // 不存在的 seq 无副作用
+        assertEquals(1, t.pendingHoles())
+    }
+
+    @Test
+    fun dynamicTtlFromRttAndFrameIntervalExpiresHole() {
+        val t = tracker()
+        // rtt=5, frameInterval=10 → ttl = 10 + 30 = 40ms < 旧固定 400ms
+        t.updateTiming(5, 10)
+        assertEquals(40L, t.effectiveTtlMs())
+        t.onPacket(10, 0, 0, 3, nowMs = 1000)
+        t.onPacket(12, 0, 2, 3, nowMs = 1000)   // 发现缺 11，expire=1040
+        // 首个 NACK 在 1005 发出
+        assertEquals(1, t.poll(1005).size)
+        // 超过 expire 后空洞被清理，不再为死帧重传
+        assertTrue(t.poll(1041).isEmpty())
+        assertEquals(0, t.pendingHoles())
+        // 增大 rtt 后 TTL 夹在 120ms
+        t.updateTiming(100, 100)
+        assertEquals(120L, t.effectiveTtlMs())
+        val t2 = tracker()
+        t2.updateTiming(100, 100)
+        t2.onPacket(10, 0, 0, 3, nowMs = 2000)
+        t2.onPacket(12, 0, 2, 3, nowMs = 2000)   // expire=2120
+        assertEquals(1, t2.poll(2005).size)
+        assertEquals(1, t2.pendingHoles())
+        // 2119ms 仍在 TTL 内（可重发）；超过 120ms 后清理
+        assertEquals(1, t2.poll(2119).size)
+        assertTrue(t2.poll(2121).isEmpty())
+        assertEquals(0, t2.pendingHoles())
     }
 
     @Test

@@ -140,3 +140,16 @@
 | PING/PONG/DISCONNECT | 任意 |
 
 标签永久不复用；已废弃标签不得重新分配。
+
+## 9. V2 新增标签（协议 V2 会话可用，V1 端忽略）
+
+所有新增标签均为可选；**编码时仅在值非默认值时写出**，保证 V1 向量默认编码逐字节不变。
+
+| tag | 名称（C++ / Kotlin） | 类型 | max | 默认 | 所在消息 | 说明 |
+|---|---|---|---|---|---|---|
+| 0x0076 | `StatsIntervalMs` / `TAG_STATS_INTERVAL_MS` | u16 | 2 | 500 | STREAM_CONFIG / STREAM_CONFIG_ACK / STREAM_START | 期望 TV 发送 STATS_REPORT 的周期 ms，合法 `[50,2000]`；解码越界按 500 |
+| 0x0077 | `EncoderOutKbps` / `TAG_ENCODER_OUT_KBPS` | u32 | 4 | 0 | STATS_SNAPSHOT（可选） | PC 编码器近 1s 实际输出码率 kbps（0=未知）；仅非 0 写出 |
+| 0x0078 | `StatsFastPayload`（保留，不使用） | bytes | — | — | — | 保留；STATS_FAST 直接放 UDP 反馈包 bitmap 区（protocol.md §17.6） |
+| 0x0079 | `QosAction` / `TAG_QOS_ACTION` | u8 | 1 | 0 | STREAM_START / STREAM_CONFIG_ACK（可选） | 0 normal / 1 bitrate_only / 2 degrade_fps / 3 degrade_resolution；仅非 0 写出，解码 >3 按 0 |
+
+能力位新增：bit17 `V2_FEATURES`（`1ULL << 17` / `1L shl 17`）。

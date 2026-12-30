@@ -34,11 +34,17 @@ class ControlCrypto {
     private val replayCtrl = ReplayWindow(Protocol.REPLAY_WINDOW)
 
     /** 一次加密后的帧要素：调用方必须用它构造线上头，保证 AAD 与线上头逐字节一致。 */
-    data class Sealed(val seq: Int, val flags: Int, val status: Int, val body: ByteArray)
+    data class Sealed(
+        val seq: Int, val flags: Int, val status: Int, val body: ByteArray,
+        val version: Int = Protocol.PROTO_V1,
+    )
 
     /** 当前配对密钥集（PSK 派生后可用） */
     private fun pairKeys(): PairKeys = hs?.pairKeys ?: throw ProtocolException("pair keys 未就绪")
     private fun sessionKeys(): SessionKeys = hs?.sessionKeys ?: throw ProtocolException("session keys 未就绪")
+
+    /** 会话协商版本（HELLO_ACK 后生效；默认 1） */
+    private fun sessionVersion(): Int = hs?.protoVersion ?: Protocol.PROTO_V1
 
     // ---- epoch 管理 ----
 
@@ -71,11 +77,13 @@ class ControlCrypto {
         val pk = pairKeys()
         pairSeqC2S += 1
         val seq = pairSeqC2S
+        val ver = sessionVersion()
         return Sealed(
             seq = seq,
             flags = Protocol.FLAG_ENCRYPTED,
             status = status,
-            body = encryptWith(type, status, pk.pairKeyC2S, pk.pairSaltC2S, seq, tlvBody),
+            body = encryptWith(type, status, pk.pairKeyC2S, pk.pairSaltC2S, seq, tlvBody, ver),
+            version = ver,
         )
     }
 
@@ -98,11 +106,13 @@ class ControlCrypto {
         val sk = sessionKeys()
         ctrlSeqC2S += 1
         val seq = ctrlSeqC2S
+        val ver = sessionVersion()
         return Sealed(
             seq = seq,
             flags = Protocol.FLAG_ENCRYPTED,
             status = status,
-            body = encryptWith(type, status, sk.ctrlKeyC2S, sk.ctrlSaltC2S, seq, tlvBody),
+            body = encryptWith(type, status, sk.ctrlKeyC2S, sk.ctrlSaltC2S, seq, tlvBody, ver),
+            version = ver,
         )
     }
 
@@ -116,27 +126,28 @@ class ControlCrypto {
     // ---- 底层 ----
 
     private fun encryptWith(type: Int, status: Int, key: ByteArray, salt: ByteArray, seq: Int,
-                            plaintext: ByteArray): ByteArray {
+                            plaintext: ByteArray, version: Int): ByteArray {
         val cipherLen = plaintext.size + 16
-        // AAD = 与线上完全一致的 16B 头（含真实 type/status/seq/bodyLen/flags）
-        val head = buildHeader(type, status, cipherLen, seq, Protocol.FLAG_ENCRYPTED)
+        // AAD = 与线上完全一致的 16B 头（含真实 type/status/seq/bodyLen/flags/version）
+        val head = buildHeader(type, status, cipherLen, seq, Protocol.FLAG_ENCRYPTED, version)
         val nonce = Crypto.gcmNonce(salt, seq.toLong())
         return Gcm.encrypt(key, nonce, head, plaintext)
     }
 
     private fun decryptWith(key: ByteArray, salt: ByteArray, frame: ControlFrame): ByteArray {
-        // AAD = 收到的 16B 头逐字节重建（字段全部来自已解析帧；reserved 规范恒为 0）
-        val head = buildHeader(frame.type, frame.status, frame.body.size, frame.seq, frame.flags)
+        // AAD = 收到的 16B 头逐字节重建（含收到的 version 字节；reserved 规范恒为 0）
+        val head = buildHeader(frame.type, frame.status, frame.body.size, frame.seq, frame.flags, frame.version)
         val nonce = Crypto.gcmNonce(salt, frame.seq.toLong())
         return Gcm.decrypt(key, nonce, head, frame.body)
     }
 
-    /** 构造真实 16B 控制帧头（LE）。 */
-    fun buildHeader(type: Int, status: Int, bodyLen: Int, seq: Int, flags: Int): ByteArray {
+    /** 构造真实 16B 控制帧头（LE）。version 默认 1（HELLO/HELLO_ACK 固定 1）。 */
+    fun buildHeader(type: Int, status: Int, bodyLen: Int, seq: Int, flags: Int,
+                    version: Int = Protocol.PROTO_V1): ByteArray {
         val out = ByteArray(Protocol.CTRL_HEADER_LEN)
         val b = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
         b.putShort(Protocol.CTRL_MAGIC.toShort())
-        b.put(Protocol.PROTO_MAX.toByte())   // version
+        b.put(version.toByte())   // version（HANDSHAKE 后 = 会话协商版本）
         b.put(type.toByte())
         b.putInt(bodyLen)
         b.putInt(seq)

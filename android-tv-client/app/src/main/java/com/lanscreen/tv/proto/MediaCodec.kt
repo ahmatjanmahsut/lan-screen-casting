@@ -18,13 +18,18 @@ data class MediaPacket(
     val fragCount: Int,
     val sendTsUs: Int,
     val payload: ByteArray,
+    /** 线头 version 字节（1 或 2；默认 1 保持 V1 位置参数构造兼容） */
+    val version: Int = Protocol.PROTO_V1,
 ) {
     val keyframe: Boolean get() = flags and Protocol.MFLAG_KEYFRAME != 0
     val config: Boolean get() = flags and Protocol.MFLAG_CONFIG != 0
     val marker: Boolean get() = flags and Protocol.MFLAG_MARKER != 0
     val retransmit: Boolean get() = flags and Protocol.MFLAG_RETRANSMIT != 0
     val encrypted: Boolean get() = flags and Protocol.MFLAG_ENCRYPTED != 0
-    val payloadType: Int get() = (flags shr Protocol.MFLAG_PAYLOAD_SHIFT) and 0x07
+    /** FEC parity 包（bit7）：不走重放窗口/空洞 NACK/丢包统计 */
+    val fec: Boolean get() = (flags and Protocol.MFLAG_FEC) != 0
+    /** bits5-6（H264=1/H265=2/Opus=3）；bit7 是 FEC，不并入 payloadType 位域 */
+    val payloadType: Int get() = (flags shr Protocol.MFLAG_PAYLOAD_SHIFT) and Protocol.MFLAG_PAYLOAD_MASK
 }
 
 object MediaCodec {
@@ -38,7 +43,7 @@ object MediaCodec {
         val magic = b.short.toInt() and 0xFFFF
         if (magic != Protocol.MEDIA_MAGIC) throw ProtocolException("媒体包 magic 非法")
         val version = b.get().toInt() and 0xFF
-        if (version != 1) throw ProtocolException("媒体协议版本不支持: $version")
+        if (version != Protocol.PROTO_V1 && version != Protocol.PROTO_V2) throw ProtocolException("媒体协议版本不支持: $version")
         val flags = b.get().toInt() and 0xFF
         val sessionTag = b.int
         val packetSeq = b.int
@@ -48,14 +53,14 @@ object MediaCodec {
         val sendTsUs = b.int
         if (fragCount < 1 || fragCount > Protocol.MAX_FRAG_COUNT) throw ProtocolException("fragCount 非法: $fragCount")
         if (fragIndex >= fragCount) throw ProtocolException("fragIndex 越界: $fragIndex/$fragCount")
-        val payloadType = (flags shr Protocol.MFLAG_PAYLOAD_SHIFT) and 0x07
+        val payloadType = (flags shr Protocol.MFLAG_PAYLOAD_SHIFT) and Protocol.MFLAG_PAYLOAD_MASK
         if (payloadType != Protocol.PAYLOAD_H264 && payloadType != Protocol.PAYLOAD_H265 &&
             payloadType != Protocol.PAYLOAD_OPUS) {
             throw ProtocolException("payloadType 非法: $payloadType")
         }
         val payload = ByteArray(len - Protocol.MEDIA_HEADER_LEN)
         System.arraycopy(data, Protocol.MEDIA_HEADER_LEN, payload, 0, payload.size)
-        return MediaPacket(flags, sessionTag, packetSeq, frameId, fragIndex, fragCount, sendTsUs, payload)
+        return MediaPacket(flags, sessionTag, packetSeq, frameId, fragIndex, fragCount, sendTsUs, payload, version)
     }
 
     /** 重建 24B 媒体头（用于 GCM AAD；发送端 AAD 就是收到的这段头）。 */
@@ -63,7 +68,7 @@ object MediaCodec {
         val head = ByteArray(Protocol.MEDIA_HEADER_LEN)
         val b = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN)
         b.putShort(Protocol.MEDIA_MAGIC.toShort())
-        b.put(1)                                  // version
+        b.put(p.version.toByte())                 // version
         b.put(p.flags.toByte())
         b.putInt(p.sessionTag)
         b.putInt(p.packetSeq)
@@ -74,10 +79,19 @@ object MediaCodec {
         return head
     }
 
-    /** 用视频/音频密钥解密载荷；规范 §7：AAD = 完整 24B 头。 */
+    /**
+     * 用视频/音频密钥解密载荷。
+     * V1：AAD = 完整 24B 头（逐字节与 V1 一致）。
+     * V2（pkt.version >= 2）：AAD 副本的 flags 字节清除 bit3 RETRANSMIT（aad[3] &= 0xF7），
+     * 线头仍保留真实 RETRANSMIT 位；加密/重传共用同一 AAD。
+     */
     fun decryptPayload(p: MediaPacket, key: ByteArray, salt4: ByteArray): ByteArray {
         val nonce = Crypto.gcmNonce(salt4, p.packetSeq.toLong() and 0xFFFFFFFFL)
-        return Gcm.decrypt(key, nonce, encodeHeader(p), p.payload)
+        val aad = encodeHeader(p)
+        if (p.version >= Protocol.PROTO_V2) {
+            aad[3] = (aad[3].toInt() and 0xF7).toByte()
+        }
+        return Gcm.decrypt(key, nonce, aad, p.payload)
     }
 
     // ---- 反馈包（TV→PC UDP 47824）----
@@ -90,14 +104,20 @@ object MediaCodec {
         val frameId: Int,
         val reason: Int,
         val bitmap: ByteArray,
+        /** 反馈包 version 字节（默认 1 保持 V1；V2 会话由 FeedbackSender 传会话版本） */
+        val version: Int = Protocol.PROTO_V1,
     )
 
     /** 编码反馈包（含尾部 8B HMAC） */
     fun encodeFeedback(fb: Feedback, ctrlKeyC2S: ByteArray): ByteArray {
+        // V2 STATS_FAST 允许在 bitmap 区携带 18B 扩展载荷（≤480B）；NACK 非空规则不变
+        if (fb.type == Protocol.FEEDBACK_TYPE_STATS && fb.bitmap.size > 480) {
+            throw ProtocolException("STATS_FAST 载荷超长: " + fb.bitmap.size)
+        }
         val head = ByteArray(Protocol.FEEDBACK_HEADER_LEN)
         val b = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN)
         b.putShort(Protocol.FEEDBACK_MAGIC.toShort())
-        b.put(1.toByte())                              // version
+        b.put(fb.version.toByte())                     // version
         b.put(fb.type.toByte())
         b.putInt(fb.sessionTag)
         b.putInt(fb.feedbackSeq)

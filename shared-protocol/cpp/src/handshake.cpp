@@ -103,13 +103,17 @@ Result<PairKeys> derivePairKeys(ByteView psk, ByteView transcript) {
     return keys;
 }
 
-Result<SessionKeys> deriveSessionKeys(ByteView psk, ByteView nonceC, ByteView nonceS) {
+Result<SessionKeys> deriveSessionKeys(ByteView psk, ByteView nonceC, ByteView nonceS,
+                                      std::uint16_t protoVersion) {
     if (psk.size() != 32 || !validNonce(nonceC) || !validNonce(nonceS)) return Status::OutOfRange;
+    if (protoVersion == 0) return Status::OutOfRange;
     Bytes salt;
     salt.reserve(32);
     writeBytes(salt, nonceC);
     writeBytes(salt, nonceS);
-    auto material = derive(psk, salt, "LanScreen-Session-v1", 144);
+    const bool v2 = protoVersion >= 2;
+    auto material = v2 ? derive(psk, salt, "LanScreen-Session-v2", 208)
+                       : derive(psk, salt, "LanScreen-Session-v1", 144);
     secureZero(salt);
     if (!material.ok()) return material.status();
     const Bytes &m = material.value();
@@ -122,6 +126,10 @@ Result<SessionKeys> deriveSessionKeys(ByteView psk, ByteView nonceC, ByteView no
     std::copy(m.begin() + 132, m.begin() + 136, keys.ctrlSaltS2C.begin());
     std::copy(m.begin() + 136, m.begin() + 140, keys.videoSalt.begin());
     std::copy(m.begin() + 140, m.begin() + 144, keys.audioSalt.begin());
+    if (v2) {
+        keys.fecKey.assign(m.begin() + 144, m.begin() + 176);
+        keys.fecSalt.assign(m.begin() + 176, m.begin() + 180);
+    }
     return keys;
 }
 
@@ -184,6 +192,10 @@ bool ControlSealer::resetEpoch(ByteView key, ByteView salt4) {
     return true;
 }
 
+void ControlSealer::setVersion(std::uint8_t version) noexcept {
+    if (version == kProtocolVersion || version == kProtocolVersionV2) version_ = version;
+}
+
 Result<Bytes> ControlSealer::seal(MessageType type, ByteView plaintextBody, std::uint16_t status,
                                   std::uint8_t extraFlags) {
     if (key_.empty()) return Status::Internal;
@@ -193,6 +205,7 @@ Result<Bytes> ControlSealer::seal(MessageType type, ByteView plaintextBody, std:
     if (seq_ == 0xFFFFFFFFu) return Status::OutOfRange;  // 回绕前必须重新握手
 
     ControlHeader header;
+    header.version = version_;
     header.type = static_cast<std::uint8_t>(type);
     header.bodyLen = static_cast<std::uint32_t>(plaintextBody.size() + kGcmTagSize);
     header.seq = seq_;
@@ -220,6 +233,10 @@ Result<Bytes> ControlSealer::seal(MessageType type, ByteView plaintextBody, std:
 Result<Bytes> ControlSealer::sealPlaintext(MessageType type, ByteView body, std::uint16_t status,
                                            std::uint8_t flags) {
     ControlHeader header;
+    // HELLO/HELLO_ACK 帧头版本必须恒为 1，旧端才能解析（版本通过 TLV 协商）。
+    header.version = (type == MessageType::Hello || type == MessageType::HelloAck)
+                         ? kProtocolVersion
+                         : version_;
     header.type = static_cast<std::uint8_t>(type);
     header.bodyLen = static_cast<std::uint32_t>(body.size());
     header.seq = 0;

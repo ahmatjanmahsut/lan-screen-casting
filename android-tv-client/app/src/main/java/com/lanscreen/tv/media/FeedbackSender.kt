@@ -10,6 +10,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * UDP 反馈通道（A17）：NACK / KEYFRAME_REQ → PC 端 47824。
@@ -40,8 +41,11 @@ class FeedbackSender(
     private var socket: DatagramSocket? = null
     private var ctrlKeyC2S: ByteArray = ByteArray(0)
     private var sessionTag: Int = 0
+    /** 会话协商版本（1 或 2）；V2 会话反馈包 version=2 且发送 STATS_FAST */
+    @Volatile private var protoVersion: Int = Protocol.PROTO_V1
 
-    @Volatile private var feedbackSeq: Int = 0
+    /** 严格递增（多线程：10ms 聚合线程 / STATS_FAST 协程 / UDP 接收线程都会分配 seq） */
+    private val feedbackSeq = AtomicInteger(0)
 
     private val pendingNacks = ConcurrentLinkedQueue<PendingNack>()
 
@@ -57,9 +61,10 @@ class FeedbackSender(
     /** 目标地址预先解析，避免每 10ms 都 InetAddress.getByName */
     @Volatile private var targetAddress: InetAddress? = null
 
-    fun setSession(tag: Int, ctrlKeyC2S: ByteArray) {
+    fun setSession(tag: Int, ctrlKeyC2S: ByteArray, protoVersion: Int = Protocol.PROTO_V1) {
         this.sessionTag = tag
         this.ctrlKeyC2S = ctrlKeyC2S
+        this.protoVersion = protoVersion
     }
 
     @Volatile private var targetHost: String = serverHost
@@ -110,10 +115,11 @@ class FeedbackSender(
             val fb = MediaCodec.Feedback(
                 type = Protocol.FEEDBACK_TYPE_NACK,
                 sessionTag = sessionTag,
-                feedbackSeq = ++feedbackSeq,
+                feedbackSeq = feedbackSeq.incrementAndGet(),
                 frameId = n.frameId,
                 reason = 0,
                 bitmap = n.bitmap,
+                version = protoVersion,
             )
             send(fb)
             n.sends++
@@ -170,14 +176,44 @@ class FeedbackSender(
     }
 
     private fun sendKeyframeOnce(reason: Int) {
-        feedbackSeq += 1
         val fb = MediaCodec.Feedback(
             type = Protocol.FEEDBACK_TYPE_KEYFRAME,
             sessionTag = sessionTag,
-            feedbackSeq = feedbackSeq,
+            feedbackSeq = feedbackSeq.incrementAndGet(),
             frameId = 0,
             reason = reason,
             bitmap = ByteArray(0),
+            version = protoVersion,
+        )
+        send(fb)
+    }
+
+    /**
+     * V2 STATS_FAST 快反馈（18B 载荷直接放 bitmap 区）：立即单发一次，不进 10ms NACK 聚合队列。
+     * V1 会话（protoVersion < 2）不发送，保持 V1 线上行为不变。
+     */
+    fun sendStatsFast(
+        lossPermille: Int, intervalLost: Int, intervalRecv: Int, jitterMs: Int,
+        trendDelayMs: Int, decodeMsAvg: Int, bufferFrames: Int, highestFrameId: Int,
+    ) {
+        if (protoVersion < Protocol.PROTO_V2) return
+        val payload = FastFeedbackCodec.encode(
+            lossPermille = lossPermille,
+            intervalLost = intervalLost,
+            intervalRecv = intervalRecv,
+            jitterScaled = (jitterMs.coerceAtLeast(0) * 10).coerceIn(0, 0xFFFF),
+            trendDelayMs = trendDelayMs,
+            decodeMsAvg = decodeMsAvg,
+            bufferFrames = bufferFrames,
+        )
+        val fb = MediaCodec.Feedback(
+            type = Protocol.FEEDBACK_TYPE_STATS,
+            sessionTag = sessionTag,
+            feedbackSeq = feedbackSeq.incrementAndGet(),
+            frameId = highestFrameId,
+            reason = 0,
+            bitmap = payload,
+            version = protoVersion,
         )
         send(fb)
     }

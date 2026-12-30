@@ -26,6 +26,22 @@ sealed interface ControlEvent {
     ) : ControlEvent
     /** 流开始（STREAM_START，等待 IDR） */
     data class StreamStart(val sessionTag: Int) : ControlEvent
+    /**
+     * V2 流参数更新（STREAM_CONFIG_ACK / STREAM_START 携带 width/height 时发出）。
+     * qosAction: 0 normal / 1 bitrate_only / 2 degrade_fps / 3 degrade_resolution；
+     * statsIntervalMs: 0 表示未携带（保持当前值），否则 [50,2000]。
+     */
+    data class StreamParamsUpdate(
+        val sessionTag: Int,
+        val codec: Int,
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val bitrateKbps: Int,
+        val audio: Boolean,
+        val qosAction: Int = 0,
+        val statsIntervalMs: Int = 0,
+    ) : ControlEvent
     /** 布局/源状态更新（LAYOUT_UPDATE：0 STARTING/1 ACTIVE/2 SUSPENDED/3 FALLBACK/4 LOST） */
     data class LayoutUpdate(val sourceState: Int, val reason: Int) : ControlEvent
     /** 统计快照（PC 端 STATS_SNAPSHOT） */

@@ -90,6 +90,31 @@ class StreamReceiver(
     @Volatile var audioKey: ByteArray = ByteArray(0)
     @Volatile var audioSalt: ByteArray = ByteArray(0)
 
+    /** 会话协商协议版本（1/2）；V2 启用 FEC 恢复与 V2 AAD 掩码语义（由 applySession 设置） */
+    @Volatile var protoVersion: Int = 1
+    @Volatile private var highestVideoFrameId: Int = -1
+
+    /**
+     * frameId → 该帧已展开的 64 位 sendTs 缓存（重传包复用原帧时间戳，不重复喂 unwrapper）。
+     * 只在视频接收线程/IO 锁下访问，加锁保证与 FEC 恢复回调线程安全。
+     */
+    private val sendTsLock = Any()
+    private val recentFrameSendTs = LinkedHashMap<Int, Long>()
+    @Volatile private var lastUnwrappedSendTs: Long = 0L
+
+    private fun recordFrameSendTs(frameId: Int, ts: Long) {
+        synchronized(sendTsLock) {
+            recentFrameSendTs[frameId] = ts
+            while (recentFrameSendTs.size > 256) {
+                val oldest = recentFrameSendTs.keys.firstOrNull() ?: break
+                recentFrameSendTs.remove(oldest)
+            }
+        }
+    }
+
+    private fun lookupFrameSendTs(frameId: Int): Long? =
+        synchronized(sendTsLock) { recentFrameSendTs[frameId] }
+
     /** 实际绑定端口（可能因冲突回退，必须用它通告 media_port） */
     @Volatile var actualVideoPort: Int = preferredVideoPort; private set
     @Volatile var actualAudioPort: Int = preferredAudioPort; private set
@@ -211,6 +236,28 @@ class StreamReceiver(
     /** 包级空洞检测（RTT 级 NACK） */
     private val gapNack = GapNackTracker()
 
+    /** V2 FEC 恢复器（恢复出的缺失分片直接喂组帧器 + 消洞） */
+    private val fecDecoder = FecDecoder(object : FecDecoder.Listener {
+        override fun onRecoveredFragment(
+            frameId: Int, fragIndex: Int, fragCount: Int, data: ByteArray,
+            keyframe: Boolean, marker: Boolean, sendTsUs: Long, baseSeq: Int,
+        ) {
+            val wasMissing = videoAssembler.offerIfMissing(
+                frameId, fragIndex, fragCount, data, keyframe, false, marker, sendTsUs,
+            )
+            if (wasMissing) recoveredCount.incrementAndGet()
+            // 与重传路径一致：offerIfMissing 只做接受判定，实际写入仍走 offer
+            videoAssembler.offer(frameId, fragIndex, fragCount, data, keyframe, false, marker, sendTsUs)
+            gapNack.cancelHole(baseSeq + fragIndex)
+        }
+    })
+
+    /** 到达延迟趋势（STATS_FAST trend_delay_ms） */
+    private val trendEstimator = ArrivalTrendEstimator()
+
+    /** 32 位 sendTsUs → 会话内单调 64 位微秒（回绕安全） */
+    private val timestampUnwrapper = TimestampUnwrapper()
+
     /** 连续丢帧计数：≥3 帧组不出来说明参考链已断，主动要 IDR（否则要等下一个 GOP） */
     private var consecutiveLostFrames = 0
     private var lastChainIdrMs = 0L
@@ -314,7 +361,8 @@ class StreamReceiver(
     }
 
     /** AUTH_OK/RESUME_OK 后注入会话标签与密钥；surface 重建后调用可恢复解码。 */
-    fun applySession(tag: Int, keys: SessionKeys) {
+    fun applySession(tag: Int, keys: SessionKeys, protoVersion: Int = 1) {
+        this.protoVersion = protoVersion
         videoKey = keys.videoKey
         videoSalt = keys.videoSalt
         audioKey = keys.audioKey
@@ -327,6 +375,12 @@ class StreamReceiver(
         videoAssembler.reset()
         keyframeGate.reset()
         gapNack.reset()
+        fecDecoder.reset()
+        trendEstimator.reset()
+        timestampUnwrapper.reset()
+        highestVideoFrameId = -1
+        synchronized(sendTsLock) { recentFrameSendTs.clear() }
+        lastUnwrappedSendTs = 0L
         consecutiveLostFrames = 0
         expectedPackets.set(0)
         uniqueReceived.set(0)
@@ -336,7 +390,7 @@ class StreamReceiver(
         audioDecryptFail.set(0)
         sessionTag = tag
         // 只打印长度，绝不打印密钥内容：用于判断"密钥没注入"导致的解密失败
-        Log.i(TAG, "lsc.rx: 注入会话 tag=${hex32(tag)} videoKey=${keys.videoKey.size}B " +
+        Log.i(TAG, "lsc.rx: 注入会话 tag=${hex32(tag)} proto=v$protoVersion videoKey=${keys.videoKey.size}B " +
             "videoSalt=${keys.videoSalt.size}B audioKey=${keys.audioKey.size}B " +
             "videoPort=$actualVideoPort")
     }
@@ -344,12 +398,19 @@ class StreamReceiver(
     /** 会话结束：清空标签与密钥，避免旧包被误收 */
     fun clearSession() {
         sessionTag = 0
+        protoVersion = 1
         videoKey = ByteArray(0); videoSalt = ByteArray(0)
         audioKey = ByteArray(0); audioSalt = ByteArray(0)
         videoReplay.reset(); audioReplay.reset()
         videoAssembler.reset()
         keyframeGate.reset()
         gapNack.reset()
+        fecDecoder.reset()
+        trendEstimator.reset()
+        timestampUnwrapper.reset()
+        highestVideoFrameId = -1
+        synchronized(sendTsLock) { recentFrameSendTs.clear() }
+        lastUnwrappedSendTs = 0L
         consecutiveLostFrames = 0
         expectedPackets.set(0)
         uniqueReceived.set(0)
@@ -431,7 +492,32 @@ class StreamReceiver(
             }
             return
         }
-        // 抖动统计
+        // V2 FEC parity 包：恒明文；不走解密/重放窗口/空洞 NACK/丢包与抖动统计，直接进 FEC 恢复器
+        if (pkt.fec) {
+            if (!pkt.encrypted && protoVersion >= Protocol.PROTO_V2) {
+                try {
+                    // parity 包的 sendTs 不在 unwrapper 主序列里推进；优先复用同帧已展开时间戳，
+                    // 无数据帧记录时退回最近展开值（最终兜底原始 u32）
+                    val cachedTs = lookupFrameSendTs(pkt.frameId)
+                    val paritySendTs = cachedTs
+                        ?: lastUnwrappedSendTs.takeIf { it > 0L }
+                        ?: (pkt.sendTsUs.toLong() and 0xFFFFFFFFL)
+                    fecDecoder.offerParity(
+                        frameId = pkt.frameId,
+                        parityIndex = pkt.fragIndex,
+                        payload = pkt.payload,
+                        packetSeq = pkt.packetSeq,
+                        nowMs = System.currentTimeMillis(),
+                        keyframe = pkt.keyframe,
+                        sendTsUs = paritySendTs,
+                    )
+                } catch (_: Exception) {
+                }
+            }
+            return
+        }
+
+        // 抖动统计（仅正常数据分片；FEC parity 已在上方 return）
         val now = System.nanoTime() / 1000
         val last = lastArrivalUs.getAndSet(now)
         if (last > 0) {
@@ -497,14 +583,39 @@ class StreamReceiver(
         }
         val isNew = videoReplay.accept(seq64)
         if (isNew) uniqueReceived.incrementAndGet()
-        val sendTs = pkt.sendTsUs.toLong() and 0xFFFFFFFFL
         if (!isNew) {
             // 已见过：仅 RETRANSMIT/CONFIG 且组帧仍缺失时接受（组帧器去重）
             if (!(pkt.retransmit || pkt.config)) return
-            if (!videoAssembler.offerIfMissing(pkt.frameId, pkt.fragIndex, pkt.fragCount, payload, pkt.keyframe, pkt.config, pkt.marker, sendTs)) {
+            // 重传包重新用已缓存的该帧 64 位 sendTs（绝不重复喂 unwrapper 打乱基准）
+            val sendTsRetx = lookupFrameSendTs(pkt.frameId)
+                ?: lastUnwrappedSendTs.takeIf { it > 0L }
+                ?: (pkt.sendTsUs.toLong() and 0xFFFFFFFFL)
+            if (!videoAssembler.offerIfMissing(pkt.frameId, pkt.fragIndex, pkt.fragCount, payload, pkt.keyframe, pkt.config, pkt.marker, sendTsRetx)) {
                 return
             }
             recoveredCount.incrementAndGet()
+            if (protoVersion >= Protocol.PROTO_V2) {
+                fecDecoder.offerData(
+                    pkt.frameId, pkt.fragIndex, pkt.fragCount, payload, pkt.keyframe,
+                    sendTsRetx, pkt.packetSeq - pkt.fragIndex, System.currentTimeMillis(),
+                )
+            }
+            videoAssembler.offer(pkt.frameId, pkt.fragIndex, pkt.fragCount, payload, pkt.keyframe, pkt.config, pkt.marker, sendTsRetx)
+            return
+        }
+        // 32 位 sendTsUs 展开为会话内单调 64 位微秒（回绕安全，JitterBuffer 按 Long 比较天然免疫回绕）
+        val sendTs = timestampUnwrapper.unwrap(pkt.sendTsUs)
+        lastUnwrappedSendTs = sendTs
+        recordFrameSendTs(pkt.frameId, sendTs)
+        if (pkt.frameId > highestVideoFrameId) highestVideoFrameId = pkt.frameId
+        // 到达延迟趋势（trendline）：记录到达时刻与展开后的发送时刻
+        trendEstimator.onPacket(sendTs, now)
+        // V2：数据分片喂给 FEC 恢复器（正常组帧路径仍走 videoAssembler.offer）
+        if (protoVersion >= Protocol.PROTO_V2) {
+            fecDecoder.offerData(
+                pkt.frameId, pkt.fragIndex, pkt.fragCount, payload, pkt.keyframe,
+                sendTs, pkt.packetSeq - pkt.fragIndex, System.currentTimeMillis(),
+            )
         }
         videoAssembler.offer(pkt.frameId, pkt.fragIndex, pkt.fragCount, payload, pkt.keyframe, pkt.config, pkt.marker, sendTs)
     }
@@ -561,6 +672,12 @@ class StreamReceiver(
 
     /** 通过 Listener 周期回调统计（由调用方定时触发） */
     fun emitStats() = listener?.onStats(currentStats())
+
+    /** 当前到达延迟趋势估计（ms，正=排队延迟上升，负=排空），用于 STATS_FAST */
+    fun currentTrendDelayMs(): Int = trendEstimator.currentTrendDelayMs()
+
+    /** 当前已见最大视频帧号（STATS_FAST frameId 诊断用） */
+    fun highestFrameId(): Int = highestVideoFrameId
 
     /** lsc.rx 诊断快照（播放页状态条按两次采样差算 rx= pkts/s） */
     fun rxSnapshot(): RxSnapshot = RxSnapshot(

@@ -130,5 +130,7 @@ fun tvCaps(h265: Boolean, h264: Boolean, gamepad: Boolean, wideRes: Boolean, low
     if (mouse) caps = caps or Protocol.CAP_MOUSE_MODE
     if (uhd) caps = caps or Protocol.CAP_RES_2160P
     if (uhd60) caps = caps or Protocol.CAP_UHD_60
+    // V2 传输特性声明（FEC / STATS_FAST / RETRANSMIT 掩码 AAD）
+    caps = caps or Protocol.CAP_V2_FEATURES
     return caps
 }

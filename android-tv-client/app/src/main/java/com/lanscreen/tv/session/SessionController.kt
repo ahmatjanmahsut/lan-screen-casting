@@ -128,6 +128,31 @@ class SessionController(
     private val _audioActive = MutableStateFlow(false)
     val audioActive: StateFlow<Boolean> get() = _audioActive
 
+    /** V2 流参数（STREAM_CONFIG_ACK / STREAM_START 携带 width/height 时更新；驱动解码器热切换） */
+    private val _streamParams = MutableStateFlow(StreamParams())
+    val streamParams: StateFlow<StreamParams> get() = _streamParams
+
+    /** STATS_REPORT 上报周期 ms（默认 500；收到 0x0076 在 [50,2000] 时更新） */
+    @Volatile var statsIntervalMs: Int = 500
+
+    /** 最近解码耗时均值（PlaybackActivity onDecodeTime 回写，供 STATS_FAST decode_ms_avg） */
+    @Volatile var lastDecodeMsAvg: Int = 0
+
+    /** STATS_FAST 数据源（PlaybackActivity 注入：读 receiver.currentStats/trend/深度） */
+    @Volatile var statsFastSource: (() -> StatsFastSource?)? = null
+
+    /** STATS_FAST 发送端（PlaybackActivity 注入：调 feedbackSender.sendStatsFast） */
+    @Volatile var statsFastSink: ((lossPermille: Int, intervalLost: Int, intervalRecv: Int, jitterMs: Int,
+        trendDelayMs: Int, decodeMsAvg: Int, bufferFrames: Int, highestFrameId: Int) -> Unit)? = null
+
+    /** 会话协商版本（HELLO_ACK/RESUME 后 1 或 2） */
+    @Volatile private var sessionProtoVersion: Int = Protocol.PROTO_V1
+    @Volatile private var currentSessionTag: Int = 0
+    private var statsFastJob: Job? = null
+
+    fun sessionProtoVersion(): Int = sessionProtoVersion
+    fun currentSessionTag(): Int = currentSessionTag
+
     @Volatile private var client: ControlClient? = null
     private var device: DeviceInfo? = null
     private val reconnect = ReconnectPolicy()
@@ -143,6 +168,15 @@ class SessionController(
     /** 外部可注入的回调：拿到视频流端口/会话 tag 后启动媒体接收 */
     var onSessionReady: ((sessionTag: Int, feedbackPort: Int) -> Unit)? = null
     var onClosed: (() -> Unit)? = null
+
+    // 所有属性（尤其 _state/_streamParams/statsFastJob）初始化完成后再启动状态订阅，
+    // 避免 init 文本顺序早于 _state 赋值导致 IO 线程读到未初始化字段。
+    init {
+        // V2 STATS_FAST 循环：仅 STREAMING 且会话版本 >= 2 时运行，否则停止
+        scope.launch {
+            _state.collect { st -> syncStatsFastLoop(st) }
+        }
+    }
 
     // ---- 网络监听：网络恢复立即重试 ----
     fun registerNetworkCallback() {
@@ -205,8 +239,8 @@ class SessionController(
                     // 有 resume token：新 TCP 上直接 RESUME_REQ（明文），成功后派生新会话密钥
                     val nonceC3 = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
                     resumeNonceC3 = nonceC3
-                    Log.i(TAG, "尝试 RESUME")
-                    val started = c.startResume(dev, token, nonceC3)
+                    Log.i(TAG, "尝试 RESUME proto=$sessionProtoVersion")
+                    val started = c.startResume(dev, token, nonceC3, videoPort, sessionProtoVersion)
                     if (!started) {
                         resumeToken = ByteArray(0)
                         startClient()
@@ -269,9 +303,11 @@ class SessionController(
                     }
                     is ControlEvent.AuthOk -> {
                         com.lanscreen.tv.diagnostics.AppLog.event("session",
-                            "状态→STREAMING sessionTag=${ev.sessionTag} feedbackPort=${ev.feedbackPort} resumeToken=${ev.resumeToken.size}B")
+                            "状态→STREAMING sessionTag=${ev.sessionTag} feedbackPort=${ev.feedbackPort} resumeToken=${ev.resumeToken.size}B proto=${c.protoVersion()}")
                         reconnect.reset()
                         resumeToken = if (ev.resumeToken.isNotEmpty()) ev.resumeToken else ByteArray(0)
+                        currentSessionTag = ev.sessionTag
+                        sessionProtoVersion = c.protoVersion()
                         _state.value = SessionState.STREAMING
                         _stateText.value = "已连接"
                         // 新会话尚未下发配置：音频等待 STREAM_CONFIG_ACK 的实际值
@@ -288,6 +324,34 @@ class SessionController(
                     is ControlEvent.StreamStart -> {
                         com.lanscreen.tv.diagnostics.AppLog.event("session", "STREAM_START（等待视频流）")
                         _stateText.value = "等待视频流…"
+                    }
+                    is ControlEvent.StreamParamsUpdate -> {
+                        // 仅 V2 会话处理（V1 无 0x0079/0x0076，保持既有 STREAM_CONFIG_ACK 路径，不触发解码器重建）
+                        if (sessionProtoVersion >= Protocol.PROTO_V2 &&
+                            (ev.sessionTag == 0 || currentSessionTag == 0 || ev.sessionTag == currentSessionTag)) {
+                            val codec = if (ev.codec != 0) com.lanscreen.tv.proto.Codec.from(ev.codec) else negotiatedCodec
+                            if (ev.codec != 0) negotiatedCodec = codec
+                            _audioActive.value = ev.audio
+                            if (ev.statsIntervalMs in 50..2000) statsIntervalMs = ev.statsIntervalMs
+                            val prev = _streamParams.value
+                            val next = StreamParams(
+                                width = if (ev.width > 0) ev.width else prev.width,
+                                height = if (ev.height > 0) ev.height else prev.height,
+                                fps = if (ev.fps > 0) ev.fps else prev.fps,
+                                bitrateKbps = if (ev.bitrateKbps > 0) ev.bitrateKbps else prev.bitrateKbps,
+                                codec = if (ev.codec != 0) codec else prev.codec,
+                                qosAction = ev.qosAction,
+                                sessionTag = ev.sessionTag,
+                            )
+                            _streamParams.value = next
+                            _stateText.value = when {
+                                ev.qosAction > 0 -> "画质已自适应 ${next.width}x${next.height}@${next.fps}"
+                                else -> "画质已生效 ${next.width}x${next.height}@${next.fps}"
+                            }
+                            com.lanscreen.tv.diagnostics.AppLog.event("session",
+                                "StreamParamsUpdate codec=${next.codec} ${next.width}x${next.height}@${next.fps} " +
+                                    "bitrate=${next.bitrateKbps} qos=${ev.qosAction} statsInterval=${statsIntervalMs}")
+                        }
                     }
                     is ControlEvent.LayoutUpdate -> {
                         _stateText.value = when (ev.sourceState) {
@@ -439,7 +503,7 @@ class SessionController(
         }
     }
 
-    /** 统计上报（STATS_REPORT，500ms 周期）；仅在已认证后发送，避免密钥未就绪抛异常 */
+    /** 统计上报（STATS_REPORT，周期由 statsIntervalMs 决定）；仅在已认证后发送，避免密钥未就绪抛异常 */
     fun reportStats(intervalMs: Int, recv: Long, lost: Long, recovered: Long,
                     decodeAvg: Int, decodeMax: Int, fps: Int, jitterMs: Int, rttMs: Int, bufferMs: Int) {
         val st = _state.value
@@ -452,6 +516,50 @@ class SessionController(
             } catch (e: Exception) {
                 Log.w(TAG, "STATS_REPORT 发送失败", e)
             }
+        }
+    }
+
+    /** 更新 STATS_FAST 150ms 快反馈循环的启停（仅 STREAMING 且会话版本 >= 2） */
+    private fun syncStatsFastLoop(st: SessionState) {
+        if (st == SessionState.STREAMING && sessionProtoVersion >= Protocol.PROTO_V2) {
+            if (statsFastJob?.isActive == true) return
+            statsFastJob = scope.launch {
+                val self = kotlin.coroutines.coroutineContext[Job]
+                var prevRecv = -1L
+                var prevLost = -1L
+                while (isActive && _state.value == SessionState.STREAMING &&
+                    sessionProtoVersion >= Protocol.PROTO_V2) {
+                    delay(150)
+                    val src = statsFastSource?.invoke() ?: continue
+                    if (prevRecv < 0) {
+                        prevRecv = src.recvPackets
+                        prevLost = src.lostPackets
+                        continue
+                    }
+                    val recvDelta = (src.recvPackets - prevRecv).coerceAtLeast(0)
+                    val lostDelta = (src.lostPackets - prevLost).coerceAtLeast(0)
+                    prevRecv = src.recvPackets
+                    prevLost = src.lostPackets
+                    val total = recvDelta + lostDelta
+                    val lossPermille = if (total > 0) {
+                        ((lostDelta * 1000L) / total).toInt().coerceIn(0, 1000)
+                    } else 0
+                    statsFastSink?.invoke(
+                        lossPermille,
+                        lostDelta.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                        recvDelta.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                        src.jitterMs,
+                        src.trendDelayMs,
+                        lastDecodeMsAvg,
+                        src.bufferFrames,
+                        src.highestFrameId,
+                    )
+                }
+                if (statsFastJob === self) statsFastJob = null
+            }
+        } else {
+            statsFastJob?.cancel()
+            statsFastJob = null
         }
     }
 
@@ -499,3 +607,24 @@ class SessionController(
         onClosed?.invoke()
     }
 }
+
+/** V2 流参数（STREAM_CONFIG_ACK / STREAM_START 下发） */
+data class StreamParams(
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Int = 0,
+    val bitrateKbps: Int = 0,
+    val codec: com.lanscreen.tv.proto.Codec = com.lanscreen.tv.proto.Codec.AUTO,
+    val qosAction: Int = 0,
+    val sessionTag: Int = 0,
+)
+
+/** STATS_FAST 数据源快照（PlaybackActivity 从 StreamReceiver 采集） */
+data class StatsFastSource(
+    val recvPackets: Long,
+    val lostPackets: Long,
+    val jitterMs: Int,
+    val trendDelayMs: Int,
+    val bufferFrames: Int,
+    val highestFrameId: Int,
+)

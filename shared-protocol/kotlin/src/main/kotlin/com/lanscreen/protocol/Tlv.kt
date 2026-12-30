@@ -76,6 +76,9 @@ class TlvWriter {
         Tag.TEXT -> 256
         Tag.FRAG_BITMAP -> 1024
         Tag.DATA -> 262144
+        Tag.STATS_INTERVAL_MS -> 2
+        Tag.ENCODER_OUT_KBPS -> 4
+        Tag.QOS_ACTION -> 1
         else -> 0
     }
 }

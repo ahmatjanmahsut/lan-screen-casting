@@ -53,6 +53,24 @@ inline jsonmin::Value load(const std::string &name) {
     return *document;
 }
 
+// V2 向量位于 <vectorsDir>/v2/；若 --vectors 直接指向 v2 目录也能工作。
+inline std::filesystem::path v2Dir() {
+    std::error_code ec;
+    const std::filesystem::path candidate = dir() / "v2";
+    if (std::filesystem::exists(candidate / "handshake_v2.json", ec)) return candidate;
+    return dir();
+}
+
+inline jsonmin::Value loadV2(const std::string &name) {
+    std::ifstream input(v2Dir() / name, std::ios::binary);
+    if (!input) throw std::runtime_error("无法打开 V2 向量文件（用 --vectors=<目录> 指定）: " + name);
+    std::ostringstream buffer;
+    buffer << input.rdbuf();
+    auto document = jsonmin::parse(buffer.str());
+    if (!document) throw std::runtime_error("JSON 解析失败: v2/" + name);
+    return *document;
+}
+
 inline lsc::protocol::Bytes hexOf(const jsonmin::Value &value) {
     auto parsed = lsc::protocol::fromHex(value.asString());
     if (!parsed) throw std::runtime_error("向量十六进制非法");

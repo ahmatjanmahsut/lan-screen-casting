@@ -31,10 +31,16 @@ void setBitmapBit(Bytes &bitmap, std::uint16_t index) {
 }
 
 Result<Bytes> encodeFeedbackPacket(const FeedbackPacket &packet, ByteView hmacKey) {
+    if (packet.version != kProtocolVersion && packet.version != kProtocolVersionV2)
+        return Status::BadVersion;
     if (packet.bitmap.size() > kFeedbackMaxBitmapLen) return Status::OutOfRange;
     const bool isNack = packet.type == FeedbackType::Nack;
-    if (!isNack && !packet.bitmap.empty()) return Status::OutOfRange;
     if (isNack && packet.bitmap.empty()) return Status::OutOfRange;
+    if (packet.type == FeedbackType::KeyframeRequest && !packet.bitmap.empty())
+        return Status::OutOfRange;
+    if (packet.type == FeedbackType::StatsFast && !packet.bitmap.empty() &&
+        packet.bitmap.size() != 18)
+        return Status::BadLength;
     // spec §8：NACK reason 填 0；KEYFRAME_REQ reason ∈ 1..5
     if (isNack && packet.reason != 0) return Status::OutOfRange;
     if (packet.type == FeedbackType::KeyframeRequest && (packet.reason < 1 || packet.reason > 5)) {
@@ -47,7 +53,7 @@ Result<Bytes> encodeFeedbackPacket(const FeedbackPacket &packet, ByteView hmacKe
     Bytes out;
     out.reserve(kFeedbackHeaderSize + packet.bitmap.size() + kFeedbackHmacSize);
     writeU16(out, kFeedbackMagic);
-    writeU8(out, kProtocolVersion);
+    writeU8(out, packet.version);
     writeU8(out, static_cast<std::uint8_t>(packet.type));
     writeU32(out, packet.sessionTag);
     writeU32(out, packet.feedbackSeq);
@@ -86,7 +92,9 @@ Result<FeedbackPacket> decodeFeedbackPacket(ByteView datagram, ByteView hmacKey)
     std::uint16_t bitmapLen = 0;
     std::uint16_t reason = 0;
     if (!reader.readU16(magic) || magic != kFeedbackMagic) return Status::BadMagic;
-    if (!reader.readU8(version) || version != kProtocolVersion) return Status::BadVersion;
+    if (!reader.readU8(version) ||
+        (version != kProtocolVersion && version != kProtocolVersionV2))
+        return Status::BadVersion;
     if (!reader.readU8(type)) return Status::Truncated;
     if (type < 1 || type > 3) return Status::BadType;
     if (!reader.readU32(sessionTag) || !reader.readU32(feedbackSeq) || !reader.readU32(frameId))
@@ -102,9 +110,14 @@ Result<FeedbackPacket> decodeFeedbackPacket(ByteView datagram, ByteView hmacKey)
     packet.frameId = frameId;
     packet.reason = reason;
     packet.bitmap.assign(body.begin(), body.end());
+    packet.version = version;
 
     if (packet.type == FeedbackType::Nack && packet.bitmap.empty()) return Status::BadLength;
-    if (packet.type != FeedbackType::Nack && !packet.bitmap.empty()) return Status::BadLength;
+    if (packet.type == FeedbackType::KeyframeRequest && !packet.bitmap.empty())
+        return Status::BadLength;
+    if (packet.type == FeedbackType::StatsFast && !packet.bitmap.empty() &&
+        packet.bitmap.size() != 18)
+        return Status::BadLength;
     return packet;
 }
 

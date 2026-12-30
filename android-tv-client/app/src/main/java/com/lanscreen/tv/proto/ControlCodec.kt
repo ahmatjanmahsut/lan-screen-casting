@@ -15,6 +15,8 @@ data class ControlFrame(
     val flags: Int,
     val status: Int,
     val body: ByteArray,
+    /** 帧头 version 字节（V1=1 / V2=2；默认 1 保持 V1 向量逐字节一致） */
+    val version: Int = Protocol.PROTO_V1,
 ) {
     fun isEncrypted(): Boolean = flags and Protocol.FLAG_ENCRYPTED != 0
 }
@@ -26,7 +28,7 @@ object ControlCodec {
         val out = ByteArray(Protocol.CTRL_HEADER_LEN + frame.body.size)
         val b = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
         b.putShort(Protocol.CTRL_MAGIC.toShort())
-        b.put(Protocol.PROTO_MAX.toByte())          // version
+        b.put(frame.version.toByte())               // version
         b.put(frame.type.toByte())
         b.putInt(frame.body.size)
         b.putInt(frame.seq)
@@ -44,7 +46,7 @@ object ControlCodec {
         val magic = b.short.toInt() and 0xFFFF
         if (magic != Protocol.CTRL_MAGIC) throw ProtocolException("控制帧 magic 非法: $magic")
         val version = b.get().toInt() and 0xFF
-        if (version != Protocol.PROTO_MAX) throw ProtocolException("控制协议版本不支持: $version")
+        if (version !in Protocol.PROTO_MIN..Protocol.PROTO_MAX) throw ProtocolException("控制协议版本不支持: $version")
         val type = b.get().toInt() and 0xFF
         val bodyLen = b.int
         if (bodyLen < 0 || bodyLen > Protocol.MAX_CTRL_BODY) throw ProtocolException("body 长度非法: $bodyLen")
@@ -58,7 +60,7 @@ object ControlCodec {
         val magic = b.short.toInt() and 0xFFFF
         if (magic != Protocol.CTRL_MAGIC) throw ProtocolException("控制帧 magic 非法")
         val version = b.get().toInt() and 0xFF
-        if (version != Protocol.PROTO_MAX) throw ProtocolException("控制协议版本不支持: $version")
+        if (version !in Protocol.PROTO_MIN..Protocol.PROTO_MAX) throw ProtocolException("控制协议版本不支持: $version")
         val type = b.get().toInt() and 0xFF
         val bodyLen = b.int
         if (bodyLen < 0 || len - Protocol.CTRL_HEADER_LEN < bodyLen) throw ProtocolException("body 长度非法")
@@ -68,7 +70,7 @@ object ControlCodec {
         val status = b.short.toInt() and 0xFFFF
         val body = ByteArray(bodyLen)
         System.arraycopy(data, Protocol.CTRL_HEADER_LEN, body, 0, bodyLen)
-        return ControlFrame(type, seq, flags, status, body)
+        return ControlFrame(type, seq, flags, status, body, version)
     }
 
     // ---- 消息构造辅助：TLV body 组装 ----

@@ -75,6 +75,8 @@ public:
     bool clipboardEnabled() const { return m_clipboard; }
     Phase phase() const { return m_phase; }
     QString deviceName() const { return m_deviceName; }
+    /// 本会话协商出的协议版本（1=V1 / 2=V2；HELLO proto_min/proto_max 交集，契约 §1）
+    quint16 protoVersion() const { return m_protoVersion; }
     /// TV 能力位（HELLO 或 PAIR_CONFIRM 中最近一次声明，协议 §12）
     quint64 clientCaps() const { return m_clientCaps; }
     /// TV 显示模式（HELLO 0x002B，可选；旧端为 0）：屏幕最高 宽x高@刷新率
@@ -125,6 +127,7 @@ private:
     QByteArray m_readBuffer;
     Phase m_phase = Phase::Handshaking;
     Phase m_nextPhase = Phase::Pairing;  // 人工确认通过后进入的相位（Pairing / AuthPending）
+    quint16 m_protoVersion = 1;          // 本会话协商版本（min(client.protoMax, kProtocolVersionMax)）
     qint64 m_createdAtMs = 0;
     qint64 m_lastPacketMs = 0;
 

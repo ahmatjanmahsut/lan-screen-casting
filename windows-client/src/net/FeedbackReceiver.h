@@ -41,7 +41,10 @@ signals:
     void nackReceived(quint32 sessionTag, quint32 frameId, const QByteArray& bitmap);
     // KEYFRAME_REQ 已通过 HMAC 校验，且通过了 1s 合并窗口
     void keyframeRequested(quint32 sessionTag, quint8 reason);
-    void statsFastReceived(quint32 sessionTag, quint32 frameId);
+    // V2：STATS_FAST 携带 18B payload（bitmap 区承载；V1 空载荷兼容）。
+    // 18B 布局（LE）：loss_permille u16 | interval_lost u32 | interval_recv u32 |
+    // arrival_jitter_us u16(0.1ms) | trend_delay_ms i16 | decode_ms_avg u16 | buffer_frames u16
+    void statsFastReceived(quint32 sessionTag, quint32 frameId, const QByteArray& payload);
     void receiveError(const QString& text);
 
 protected:

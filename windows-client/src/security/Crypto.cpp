@@ -524,10 +524,28 @@ QByteArray Dpapi::unprotect(const QByteArray& data, const QByteArray& entropy) {
 
 // ---------------------------------------------------------------- 密钥布局
 SessionKeyMaterial SessionKeyMaterial::derive(const QByteArray& psk, const QByteArray& nonceC2,
-                                             const QByteArray& nonceS) {
+                                             const QByteArray& nonceS, quint16 protoVersion) {
     SessionKeyMaterial m;
     QByteArray salt = nonceC2;
     salt.append(nonceS);
+    // 协商版本 >= 2 时用 "LanScreen-Session-v2" 派生 208B（契约 §1）：
+    // 前 144B 布局与 V1 相同，新增 fecKey=[144,176)、fecSalt=[176,180)。
+    if (protoVersion >= 2) {
+        const QByteArray k =
+            hkdfSha256(psk, salt, QByteArrayLiteral("LanScreen-Session-v2"), 208);
+        if (k.size() != 208) return m;
+        m.ctrlKeyC2S = k.mid(0, 32);
+        m.ctrlKeyS2C = k.mid(32, 32);
+        m.videoKey = k.mid(64, 32);
+        m.audioKey = k.mid(96, 32);
+        m.ctrlSaltC2S = k.mid(128, 4);
+        m.ctrlSaltS2C = k.mid(132, 4);
+        m.videoSalt = k.mid(136, 4);
+        m.audioSalt = k.mid(140, 4);
+        m.fecKey = k.mid(144, 32);
+        m.fecSalt = k.mid(176, 4);
+        return m;
+    }
     const QByteArray k = hkdfSha256(psk, salt, QByteArrayLiteral("LanScreen-Session-v1"), 144);
     if (k.size() != 144) return m;
     m.ctrlKeyC2S = k.mid(0, 32);

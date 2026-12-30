@@ -23,6 +23,7 @@ data class FeedbackPacket(
     val frameId: Long,
     val reason: Int = 0,
     val bitmap: ByteArray = ByteArray(0),
+    val version: Int = Protocol.VERSION,
 )
 
 fun bitmapBytesForFragments(fragCount: Int): Int = (fragCount + 7) / 8
@@ -41,17 +42,27 @@ fun setBitmapBit(bitmap: ByteArray, index: Int) {
 
 /** 编码并追加 HMAC（key 为 ctrlKeyC2S，截断前 8 B）。 */
 fun encodeFeedbackPacket(packet: FeedbackPacket, hmacKey: ByteArray): ByteArray {
+    if (packet.version != Protocol.PROTO_V1 && packet.version != Protocol.PROTO_V2) {
+        fail(Status.BAD_VERSION)
+    }
     if (packet.bitmap.size > Feedback.MAX_BITMAP_LEN) fail(Status.OUT_OF_RANGE)
     val isNack = packet.type == FeedbackType.NACK
-    if (!isNack && packet.bitmap.isNotEmpty()) fail(Status.OUT_OF_RANGE)
     if (isNack && packet.bitmap.isEmpty()) fail(Status.OUT_OF_RANGE)
+    if (packet.type == FeedbackType.KEYFRAME_REQUEST && packet.bitmap.isNotEmpty()) {
+        fail(Status.OUT_OF_RANGE)
+    }
+    if (packet.type == FeedbackType.STATS_FAST && packet.bitmap.isNotEmpty() &&
+        packet.bitmap.size != 18
+    ) {
+        fail(Status.BAD_LENGTH)
+    }
     // spec §8：NACK reason 填 0；KEYFRAME_REQ reason ∈ 1..5
     if (isNack && packet.reason != 0) fail(Status.OUT_OF_RANGE)
     if (packet.type == FeedbackType.KEYFRAME_REQUEST && packet.reason !in 1..5) fail(Status.OUT_OF_RANGE)
 
     val writer = ByteWriter()
     writer.u16(Protocol.FEEDBACK_MAGIC)
-    writer.u8(Protocol.VERSION)
+    writer.u8(packet.version)
     writer.u8(packet.type.code)
     writer.u32(packet.sessionTag)
     writer.u32(packet.feedbackSeq)
@@ -77,7 +88,8 @@ fun decodeFeedbackPacket(datagram: ByteArray, hmacKey: ByteArray): FeedbackPacke
 
     val reader = ByteReader(datagram)
     if (reader.u16() != Protocol.FEEDBACK_MAGIC) fail(Status.BAD_MAGIC)
-    if (reader.u8() != Protocol.VERSION) fail(Status.BAD_VERSION)
+    val version = reader.u8()
+    if (version != Protocol.PROTO_V1 && version != Protocol.PROTO_V2) fail(Status.BAD_VERSION)
     val type = FeedbackType.fromCode(reader.u8()) ?: fail(Status.BAD_TYPE)
     val sessionTag = reader.u32()
     val feedbackSeq = reader.u32()
@@ -90,6 +102,9 @@ fun decodeFeedbackPacket(datagram: ByteArray, hmacKey: ByteArray): FeedbackPacke
     val bitmap = if (bitmapLen == 0) ByteArray(0) else reader.bytes(bitmapLen)
 
     if (type == FeedbackType.NACK && bitmap.isEmpty()) fail(Status.BAD_LENGTH)
-    if (type != FeedbackType.NACK && bitmap.isNotEmpty()) fail(Status.BAD_LENGTH)
-    return FeedbackPacket(type, sessionTag, feedbackSeq, frameId, reason, bitmap)
+    if (type == FeedbackType.KEYFRAME_REQUEST && bitmap.isNotEmpty()) fail(Status.BAD_LENGTH)
+    if (type == FeedbackType.STATS_FAST && bitmap.isNotEmpty() && bitmap.size != 18) {
+        fail(Status.BAD_LENGTH)
+    }
+    return FeedbackPacket(type, sessionTag, feedbackSeq, frameId, reason, bitmap, version)
 }

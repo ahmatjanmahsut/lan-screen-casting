@@ -7,9 +7,17 @@
 
 | 端 | 已发布版本 | 产物 |
 |---|---|---|
-| Windows 服务端 | `1.7.1` | [`LanScreen-Setup-1.7.1.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.7.1) |
-| Android TV 客户端 | `1.4.0`（versionCode 31） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.4.0) |
+| Windows 服务端 | `1.8.0` | [`LanScreen-Setup-1.8.0.exe`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/windows-v1.8.0) |
+| Android TV 客户端 | `1.5.0`（versionCode 32） | [`app-release.apk`](https://github.com/ahmatjanmahsut/lan-screen-casting/releases/tag/android-v1.5.0) |
 
+> 1.8.0 / 1.5.0：**传输协议 V2**——双端升级后会话自动协商到协议版本 2（旧端仍可互通，自动回落 V1）：
+> 新增 Reed-Solomon 前向纠错（FEC parity 随视频流发送，丢包无需等重传即可恢复，IDR 额外保护）、
+> STATS_FAST 快反馈（TV 每 150ms 上报丢包/延迟趋势/解码耗时，PC 亚秒级降码率）、
+> 到达延迟趋势（WiFi 拥塞先于丢包感知）、NACK 重传死线对齐参考链（不再为过期帧浪费重传预算）、
+> 重传包 GCM AAD 掩码（消除 nonce/AAD 分叉）、编码器码率不生效自愈（实测输出校验 → 重建/切 H264 → fps/分辨率降级阶梯，修复 HEVC MFT 忽略码率死循环）、
+> 多会话共享编码器取最小码率、媒体发送 socket 绑定同网卡、sendTsUs 回绕安全。
+> 需双端同时升级获得完整 V2 能力（新 PC + 旧 TV 自动走 V1，向后兼容）。
+>
 > 1.7.1（仅 Windows）：**界面视觉与层级刷新**——品牌蓝对齐 Android Daylight v3（浅色 `#2563EB` / 深色 `#5B8DEF`），
 > 侧栏/标题栏/工具栏与内容区分层、卡片带投影与描边、分段控件选中改主色实心、侧栏选中改内缩胶囊+左高亮条、
 > 副屏页精简文案（说明收进「?」提示）并在副屏未开启时置灰输出档位/旋转。协议未变，TV 端无需升级。
@@ -328,8 +336,8 @@ gap NACK + ABR 丢包自适应、DLNA 投送（免装 App 的电视/盒子）、
 推送 tag 触发 CI 构建并挂到 GitHub Release：
 
 ```bash
-git tag windows-v1.7.1 && git push origin windows-v1.7.1   # Windows 安装包
-git tag android-v1.4.0 && git push origin android-v1.4.0   # TV APK
+git tag windows-v1.8.0 && git push origin windows-v1.8.0   # Windows 安装包
+git tag android-v1.5.0 && git push origin android-v1.5.0   # TV APK
 ```
 
 Windows 发版必须同时改三处版本号（漏改会让 CI 因找不到对应安装包而失败）：

@@ -11,6 +11,8 @@ add_executable(lsc_protocol_tests
     test_feedback.cpp
     test_discovery.cpp
     test_vectors.cpp
+    test_fec.cpp
+    test_v2.cpp
 )
 
 target_link_libraries(lsc_protocol_tests PRIVATE lsc_protocol)
@@ -39,7 +41,7 @@ set(LSC_VECTORS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../vectors"
     CACHE PATH "测试向量目录（必须能被测试进程以原生路径访问）")
 set(LSC_VECTORS_ARG "--vectors=${LSC_VECTORS_DIR}")
 
-foreach(_group bytes tlv codec crypto handshake media feedback discovery vectors)
+foreach(_group bytes tlv codec crypto handshake media feedback discovery vectors fec v2)
     add_test(NAME protocol_${_group}
              COMMAND lsc_protocol_tests --filter=${_group} ${LSC_VECTORS_ARG})
 endforeach()

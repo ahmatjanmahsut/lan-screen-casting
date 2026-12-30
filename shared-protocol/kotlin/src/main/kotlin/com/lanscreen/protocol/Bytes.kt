@@ -40,6 +40,10 @@ internal fun fail(status: Status, detail: String = ""): Nothing =
 
 object Protocol {
     const val VERSION = 1
+    const val PROTO_V1 = 1
+    const val PROTO_V2 = 2
+    const val PROTO_MIN = 1
+    const val PROTO_MAX = 2
     const val CONTROL_MAGIC = 0x4C53
     const val MEDIA_MAGIC = 0x5653
     const val FEEDBACK_MAGIC = 0x4C46

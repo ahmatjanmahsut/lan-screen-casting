@@ -146,7 +146,8 @@ Result<ControlHeader> ControlHeader::decode(ByteView data) {
     ControlHeader header;
     if (!reader.readU16(magic) || magic != kControlMagic) return Status::BadMagic;
     if (!reader.readU8(header.version)) return Status::Truncated;
-    if (header.version != kProtocolVersion) return Status::BadVersion;
+    if (header.version != kProtocolVersion && header.version != kProtocolVersionV2)
+        return Status::BadVersion;
     if (!reader.readU8(header.type)) return Status::Truncated;
     if (!isKnownMessageType(header.type)) return Status::BadType;
     if (!reader.readU32(header.bodyLen)) return Status::Truncated;
@@ -181,7 +182,8 @@ bool isValidStreamConfig(const StreamConfig &c) noexcept {
            c.height >= 360 && c.height <= 2160 && c.fps >= 24 && c.fps <= 60 &&
            c.bitrateKbps >= 1000 && c.bitrateKbps <= 50000 && c.gopMs <= 10000 &&
            static_cast<std::uint8_t>(c.rc) <= 1 && c.quality >= 1 && c.quality <= 5 &&
-           static_cast<std::uint8_t>(c.scale) <= 2 && isValidRotation(c.rotation);
+           static_cast<std::uint8_t>(c.scale) <= 2 && isValidRotation(c.rotation) &&
+           c.statsIntervalMs >= 50 && c.statsIntervalMs <= 2000 && c.qosAction <= 3;
 }
 
 // ---------- 内部读取辅助 ----------
@@ -243,6 +245,9 @@ void writeStreamConfig(TlvWriter &writer, const StreamConfig &c) {
     writer.putBool(Tag::Audio, c.audio);
     writer.putU8(Tag::ScaleMode, static_cast<std::uint8_t>(c.scale));
     writer.putU16(Tag::Rotation, c.rotation);
+    // V2 可选字段：仅非默认值才写，保证 V1 向量重编码逐字节一致。
+    if (c.statsIntervalMs != 500) writer.putU16(Tag::StatsIntervalMs, c.statsIntervalMs);
+    if (c.qosAction != 0) writer.putU8(Tag::QosAction, c.qosAction);
 }
 
 Result<StreamConfig> readStreamConfig(const TlvReader &reader) {
@@ -291,6 +296,16 @@ Result<StreamConfig> readStreamConfig(const TlvReader &reader) {
     if (st != Status::Ok) return st;
 
     if (auto v = tlvU16(reader, Tag::Rotation, st)) c.rotation = *v;
+    if (st != Status::Ok) return st;
+
+    if (auto v = tlvU16(reader, Tag::StatsIntervalMs, st)) {
+        if (*v >= 50 && *v <= 2000) c.statsIntervalMs = *v;
+    }
+    if (st != Status::Ok) return st;
+
+    if (auto v = tlvU8(reader, Tag::QosAction, st)) {
+        if (*v <= 3) c.qosAction = *v;
+    }
     if (st != Status::Ok) return st;
 
     if (!isValidStreamConfig(c)) return Status::OutOfRange;
@@ -752,6 +767,7 @@ Bytes encodeStatsSnapshot(const StatsSnapshot &msg) {
     w.putU32(Tag::SendKbps, msg.sendKbps);
     w.putU16(Tag::EncoderMs, msg.encoderMs);
     w.putU16(Tag::QueueMs, msg.queueMs);
+    if (msg.encoderOutKbps != 0) w.putU32(Tag::EncoderOutKbps, msg.encoderOutKbps);
     return w.bytes();
 }
 
@@ -773,6 +789,8 @@ Result<StatsSnapshot> decodeStatsSnapshot(ByteView body) {
     if (auto v = tlvU16(r, Tag::RttMs, st)) m.rttMs = *v;
     if (st != Status::Ok) return st;
     if (auto v = tlvU32(r, Tag::SendKbps, st)) m.sendKbps = *v;
+    if (st != Status::Ok) return st;
+    if (auto v = tlvU32(r, Tag::EncoderOutKbps, st)) m.encoderOutKbps = *v;
     if (st != Status::Ok) return st;
     return m;
 }

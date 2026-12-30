@@ -72,11 +72,17 @@ struct StreamConfig {
     RateControl rc = RateControl::CBR;
     quint8 quality = 3;
     bool audio = false;
+    // 协议 V2 可选字段（tags 0x0076 / 0x0079）：默认值不写 TLV，保证 V1 向量重编码逐字节一致。
+    // statsIntervalMs：期望 TV 发 STATS_REPORT 的周期 ms（范围 [50,2000]，默认 500）；
+    // qosAction：流内动态降级标志（0=normal 1=bitrate_only 2=degrade_fps 3=degrade_resolution）。
+    quint16 statsIntervalMs = 500;
+    quint8 qosAction = 0;
 
     bool operator==(const StreamConfig& o) const {
         return codec == o.codec && width == o.width && height == o.height && fps == o.fps &&
                bitrateKbps == o.bitrateKbps && gopMs == o.gopMs && rc == o.rc &&
-               quality == o.quality && audio == o.audio;
+               quality == o.quality && audio == o.audio && statsIntervalMs == o.statsIntervalMs &&
+               qosAction == o.qosAction;
     }
     bool operator!=(const StreamConfig& o) const { return !(*this == o); }
 };
@@ -106,6 +112,10 @@ struct SessionStats {
     quint64 lostPackets = 0;
     quint64 recoveredPackets = 0;
     quint32 intervalMs = 0;
+    // 协议 V2：STATS_FAST（18B）扩展字段，STATS_REPORT 不写这些 TLV（保持 0x0060-0x0069 兼容）。
+    qint32 trendDelayMs = 0;      // 到达延迟趋势估计 ms（正=拥塞排队上升，负=排空）
+    quint32 intervalLost = 0;     // 本统计间隔丢失包数
+    quint32 intervalRecv = 0;     // 本统计间隔唯一接收包数（不含重传重复）
 };
 
 // ---------------------------------------------------------------- 编码容量

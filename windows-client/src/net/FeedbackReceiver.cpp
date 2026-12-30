@@ -114,7 +114,9 @@ void FeedbackReceiver::handleDatagram(const QByteArray& datagram) {
             break;
         }
         case proto::FeedbackPacket::StatsFast:
-            emit statsFastReceived(pkt.sessionTag, pkt.frameId);
+            // V2：18B payload 在 bitmap 区（HMAC 已校验、≤480B 检查已通过）；
+            // V1 的空载荷（bitmapLen=0）同样经此路径，由上层按 payload.size()<18 忽略。
+            emit statsFastReceived(pkt.sessionTag, pkt.frameId, pkt.bitmap);
             break;
         default:
             break;

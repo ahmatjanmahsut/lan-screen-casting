@@ -27,7 +27,12 @@ inline constexpr quint16 kControlMagic = 0x4C53;      // 'LS'
 inline constexpr quint16 kMediaMagic = 0x5653;        // 'VS'
 inline constexpr quint16 kFeedbackMagic = 0x4C46;     // 'LF'
 inline constexpr quint32 kDiscoveryMagic = 0x4C534431;  // 'LSD1'
+// 协议版本：kProtocolVersion 保持 1（默认值/基础版本常量，保护所有 V1 向量逐字节不变）；
+// V2 新增常量按协商结果写入各帧头 version 字节（docs/protocol-v2-contract.md §1/附录 A.3）。
 inline constexpr quint8 kProtocolVersion = 1;
+inline constexpr quint8 kProtocolVersionV2 = 2;
+inline constexpr quint8 kProtocolVersionMin = 1;
+inline constexpr quint8 kProtocolVersionMax = 2;
 
 inline constexpr int kControlHeaderSize = 16;
 inline constexpr int kMediaHeaderSize = 24;
@@ -54,6 +59,8 @@ inline constexpr quint8 kFlagConfig = 0x02;
 inline constexpr quint8 kFlagMarker = 0x04;
 inline constexpr quint8 kFlagRetransmit = 0x08;
 inline constexpr quint8 kFlagEncryptedMedia = 0x10;
+// bit7：FEC parity 包（载荷为 12B FEC 前缀 + parity 字节，恒明文，不置 ENCRYPTED）
+inline constexpr quint8 kFlagFec = 0x80;
 
 enum class PayloadType : quint8 { H264 = 1, H265 = 2, Opus = 3 };
 
@@ -182,7 +189,12 @@ enum class Tag : quint16 {
     T0Us = 0x0072,
     T1Us = 0x0073,
     T2Us = 0x0074,
-    ClipboardMode = 0x0075
+    ClipboardMode = 0x0075,
+
+    // 协议 V2 新增（tags.md 0x0076-0x0079；全部可选，未知 tag 跳过）
+    StatsIntervalMs = 0x0076,   // u16：STREAM_CONFIG/ACK/START，期望 TV 上报 STATS 周期（[50,2000]，默认 500）
+    EncoderOutKbps = 0x0077,    // u32：STATS_SNAPSHOT，PC 编码器近 1s 实际输出 kbps（诊断）
+    QosAction = 0x0079          // u8：STREAM_START/STREAM_CONFIG_ACK 流内动态降级标志（0..3）
 };
 
 // ---------------------------------------------------------------- 错误码
@@ -385,6 +397,7 @@ QByteArray tlvBytes(const QVector<TlvField>& fields, Tag tag);
 
 // ---------------------------------------------------------------- 控制帧头
 struct ControlFrame {
+    quint8 version = kProtocolVersion;  // 帧头 version 字节（V1=1；V2 会话握手后=2，HELLO/HELLO_ACK 固定 1）
     quint8 type = 0;
     quint32 seq = 0;
     quint8 flags = 0;
@@ -398,10 +411,12 @@ struct ControlFrame {
     MsgType msgType() const { return MsgType(type); }
 };
 
-QByteArray buildControlFrame(MsgType type, quint32 seq, quint8 flags, quint16 status, const QByteArray& body);
+QByteArray buildControlFrame(MsgType type, quint32 seq, quint8 flags, quint16 status, const QByteArray& body,
+                             quint8 version = kProtocolVersion);
 
 // ---------------------------------------------------------------- 媒体包
 struct MediaHeader {
+    quint8 version = kProtocolVersion;  // 头 version 字节（V1=1；V2 会话=2，同时决定 GCM AAD 是否掩 RETRANSMIT）
     quint8 flags = 0;
     PayloadType payloadType = PayloadType::H264;
     quint32 sessionTag = 0;
@@ -426,6 +441,7 @@ MediaFragmentPlan planFragments(int frameBytes);
 // ---------------------------------------------------------------- 反馈包
 struct FeedbackPacket {
     enum Type : quint8 { Nack = 1, KeyframeReq = 2, StatsFast = 3 };
+    quint8 version = kProtocolVersion;  // 头 version 字节：接受 1/2（TV V2 会话发 STATS_FAST 用 2）
     quint8 type = Nack;
     quint32 sessionTag = 0;
     quint32 feedbackSeq = 0;

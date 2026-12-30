@@ -19,6 +19,7 @@ add_library(lsc_protocol STATIC
     src/discovery.cpp
     src/crypto_cng.cpp
     src/handshake.cpp
+    src/fec.cpp
 )
 
 target_include_directories(lsc_protocol PUBLIC

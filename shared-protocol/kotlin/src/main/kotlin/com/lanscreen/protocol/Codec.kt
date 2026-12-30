@@ -29,7 +29,9 @@ object Codec {
             config.rc.code in 0..1 &&
             config.quality in 1..5 &&
             config.scale.code in 0..2 &&
-            isValidRotation(config.rotation)
+            isValidRotation(config.rotation) &&
+            config.statsIntervalMs in 50..2000 &&
+            config.qosAction in 0..3
 
     // ---------- 流配置 ----------
 
@@ -45,6 +47,9 @@ object Codec {
         writer.putBool(Tag.AUDIO, config.audio)
         writer.putU8(Tag.SCALE_MODE, config.scale.code)
         writer.putU16(Tag.ROTATION, config.rotation)
+        // V2 可选字段：仅非默认值才写，保证 V1 向量重编码逐字节一致。
+        if (config.statsIntervalMs != 500) writer.putU16(Tag.STATS_INTERVAL_MS, config.statsIntervalMs)
+        if (config.qosAction != 0) writer.putU8(Tag.QOS_ACTION, config.qosAction)
     }
 
     fun readStreamConfig(reader: TlvReader): StreamConfig {
@@ -53,6 +58,11 @@ object Codec {
         reader.require(Tag.HEIGHT)
         reader.require(Tag.FPS)
         reader.require(Tag.BITRATE_KBPS)
+
+        val rawStats = reader.u16(Tag.STATS_INTERVAL_MS)
+        val statsIntervalMs = if (rawStats != null && rawStats in 50..2000) rawStats else 500
+        val rawQos = reader.u8(Tag.QOS_ACTION)
+        val qosAction = if (rawQos != null && rawQos in 0..3) rawQos else 0
 
         val config = StreamConfig(
             codec = VideoCodec.entries.firstOrNull { it.code == (reader.u8(Tag.CODEC) ?: 0) }
@@ -69,6 +79,8 @@ object Codec {
             scale = ScaleMode.entries.firstOrNull { it.code == (reader.u8(Tag.SCALE_MODE) ?: 0) }
                 ?: fail(Status.OUT_OF_RANGE, "scale_mode"),
             rotation = reader.u16(Tag.ROTATION) ?: 0,
+            statsIntervalMs = statsIntervalMs,
+            qosAction = qosAction,
         )
         if (!isValidStreamConfig(config)) fail(Status.OUT_OF_RANGE)
         return config
@@ -390,6 +402,7 @@ object Codec {
         writer.putU32(Tag.SEND_KBPS, msg.sendKbps)
         writer.putU16(Tag.ENCODER_MS, msg.encoderMs)
         writer.putU16(Tag.QUEUE_MS, msg.queueMs)
+        if (msg.encoderOutKbps != 0L) writer.putU32(Tag.ENCODER_OUT_KBPS, msg.encoderOutKbps)
         return writer.toByteArray()
     }
 
@@ -403,6 +416,7 @@ object Codec {
             queueMs = reader.u16(Tag.QUEUE_MS) ?: 0,
             rttMs = reader.u16(Tag.RTT_MS) ?: 0,
             lostPackets = reader.u32(Tag.LOST_PACKETS) ?: 0,
+            encoderOutKbps = reader.u32(Tag.ENCODER_OUT_KBPS) ?: 0,
         )
     }
 

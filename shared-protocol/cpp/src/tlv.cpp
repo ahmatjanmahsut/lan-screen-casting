@@ -22,6 +22,9 @@ std::size_t maxValueLen(Tag tag) noexcept {
         case Tag::Text: return 256;
         case Tag::FragBitmap: return 1024;
         case Tag::Data: return 262144;
+        case Tag::StatsIntervalMs: return 2;
+        case Tag::EncoderOutKbps: return 4;
+        case Tag::QosAction: return 1;
         default: return 0;
     }
 }

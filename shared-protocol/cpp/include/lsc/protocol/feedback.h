@@ -31,7 +31,8 @@ struct FeedbackPacket {
     std::uint32_t feedbackSeq = 0;
     std::uint32_t frameId = 0;
     std::uint16_t reason = 0;
-    Bytes bitmap;  // 仅 NACK
+    Bytes bitmap;  // NACK bitmap / STATS_FAST 18B payload（V1 可空）
+    std::uint8_t version = kProtocolVersion;
 };
 
 // 编码并追加 HMAC（key 为 ctrlKeyC2S）。

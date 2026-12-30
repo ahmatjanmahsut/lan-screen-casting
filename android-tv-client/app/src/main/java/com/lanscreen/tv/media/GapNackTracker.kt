@@ -7,8 +7,9 @@ package com.lanscreen.tv.media
  * 1080p30 帧间隔只有 33ms，丢一个分片就等于丢一帧。
  *
  * 这里改成收到包就检查序号空洞：发现缺包后先等 [firstDelayMs]（容忍乱序），
- * 仍未到就立即按 (frameId, fragIndex) 请求重传；之后按 20/40/80ms 退避，最多 [maxRetries] 次。
- * 一个 RTT（局域网 5–20ms）内就能补齐，帧还来得及在解码顺序里。
+ * 仍未到就立即按 (frameId, fragIndex) 请求重传；之后按 15/30/60/100ms 退避，最多 [maxRetries] 次。
+ * 过期 TTL 动态化（P0-3 重传死线对齐）：(rttMs*2 + frameIntervalMs*3) 夹在 [30,120]ms，
+ * 不再为 300ms 前的死帧重传。一个 RTT（局域网 5–20ms）内就能补齐，帧还来得及在解码顺序里。
  *
  * 为什么能算出缺失包的 frameId/fragIndex：发送端按分片顺序单调分配 packetSeq，
  * 一帧的分片在序号上连续，因此用相邻两个已收包即可反推：
@@ -20,12 +21,31 @@ class GapNackTracker(
     private val maxWindow: Int = 512,
     private val firstDelayMs: Long = 5,
     private val maxRetries: Int = 4,
-    private val ttlMs: Long = 400,
+    rttMs: Long = 15,
+    frameIntervalMs: Long = 17,
 ) {
     companion object {
-        /** 退避间隔（第 n 次重发前的等待） */
-        private val BACKOFF_MS = longArrayOf(20, 40, 80, 160)
+        /** 退避间隔（第 n 次重发前的等待，P0-3） */
+        private val BACKOFF_MS = longArrayOf(15, 30, 60, 100)
+        const val TTL_MIN_MS = 30L
+        const val TTL_MAX_MS = 120L
     }
+
+    @Volatile private var rttMs: Long = rttMs.coerceAtLeast(0)
+    @Volatile private var frameIntervalMs: Long = frameIntervalMs.coerceAtLeast(0)
+
+    /** 动态过期 TTL：覆盖 2*RTT + 3 帧间隔，夹在 [30,120]ms */
+    fun effectiveTtlMs(): Long =
+        (rttMs * 2 + frameIntervalMs * 3).coerceIn(TTL_MIN_MS, TTL_MAX_MS)
+
+    /** 更新链路时序参数（RTT 与帧间隔，单位 ms） */
+    fun updateTiming(rttMs: Long, frameIntervalMs: Long) {
+        this.rttMs = rttMs.coerceAtLeast(0)
+        this.frameIntervalMs = frameIntervalMs.coerceAtLeast(0)
+    }
+
+    /** 别名：对齐协议 V2 契约 §7.2 的命名 */
+    fun updateNetworkTiming(rttMs: Long, frameIntervalMs: Long) = updateTiming(rttMs, frameIntervalMs)
 
     /** 一次 NACK 请求（同一帧的缺失分片合并成一张位图） */
     data class NackRequest(val frameId: Int, val fragCount: Int, val missingFrags: IntArray) {
@@ -51,6 +71,7 @@ class GapNackTracker(
     @Volatile var lastResync = false
         private set
 
+    @Synchronized
     fun reset() {
         holes.clear()
         lastSeq = -1
@@ -64,6 +85,7 @@ class GapNackTracker(
      * 收到一个已解密视频包。返回**立即可发**的 NACK（首轮前已等待 firstDelayMs 的除外，见 [poll]）。
      * 调用方应对每个成功解析的视频包调用（包括 RETRANSMIT 包——它们正好用来消除空洞）。
      */
+    @Synchronized
     fun onPacket(seq: Int, frameId: Int, fragIndex: Int, fragCount: Int, nowMs: Long): List<NackRequest> {
         lastResync = false
         // 重传/重复包：直接消除对应空洞，不参与空洞推断
@@ -87,6 +109,7 @@ class GapNackTracker(
     }
 
     /** 取出所有到期需要（重）发的 NACK */
+    @Synchronized
     fun poll(nowMs: Long): List<NackRequest> {
         if (holes.isEmpty()) return emptyList()
         val due = ArrayList<Hole>()
@@ -122,7 +145,14 @@ class GapNackTracker(
         }
     }
 
+    /** FEC 恢复/外部补齐某 seq：直接消除对应空洞（不存在则无操作） */
+    @Synchronized
+    fun cancelHole(seq: Int) {
+        holes.remove(seq)
+    }
+
     /** 未消除的空洞数（诊断） */
+    @Synchronized
     fun pendingHoles(): Int = holes.size
 
     private fun updateLast(seq: Int, frameId: Int, fragIndex: Int, fragCount: Int) {
@@ -136,6 +166,7 @@ class GapNackTracker(
         fromSeq: Int, curSeq: Int, curFrameId: Int, curFragIndex: Int, curFragCount: Int, nowMs: Long,
     ) {
         val toSeq = curSeq - 1
+        val expireAt = nowMs + effectiveTtlMs()
         // 前驱帧信息：baseLast = 上一包所在帧的第 0 片序号
         val baseLast = lastSeq - lastFragIndex
         // 当前帧信息：baseCur = 当前包所在帧的第 0 片序号
@@ -148,9 +179,9 @@ class GapNackTracker(
             val fragCur = m - baseCur
             val hole = when {
                 fragLast in 0 until lastFragCount ->
-                    Hole(m, lastFrameId, fragLast, lastFragCount, expireMs = nowMs + ttlMs)
+                    Hole(m, lastFrameId, fragLast, lastFragCount, expireMs = expireAt)
                 fragCur in 0 until curFragCount ->
-                    Hole(m, curFrameId, fragCur, curFragCount, expireMs = nowMs + ttlMs)
+                    Hole(m, curFrameId, fragCur, curFragCount, expireMs = expireAt)
                 else -> null
             } ?: continue
             hole.nextDueMs = nowMs + firstDelayMs

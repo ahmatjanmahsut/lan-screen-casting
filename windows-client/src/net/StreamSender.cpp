@@ -1,4 +1,5 @@
 #include "StreamSender.h"
+#include "core/QosMath.h"
 #include "encode/AnnexB.h"
 
 #include <QDateTime>
@@ -31,6 +32,17 @@ constexpr double kBurstWindowSeconds = 0.020;  // burst 不超过 20ms
 constexpr double kQueueWindowSeconds = 0.400;  // 发送队列积压上限 = 400ms 的码率
 constexpr qint64 kRetransWindowMs = 250;       // 重传预算刷新周期
 constexpr double kRetransBudgetRatio = 0.25;   // 每周期最多用 25% 码率做 NACK 重传
+
+// V2 NACK 重传死线（契约 §6.2 / P0-3）：
+constexpr int kNackMinDeadlineMs = 80;        // 非关键帧死线下限
+constexpr int kNackRttMultiplier = 3;
+constexpr int kNackRttAddMs = 30;
+constexpr int kNackStaleFrameGap = 12;        // 帧号落后最新发送帧 >12 视为参考链多半已重建
+constexpr qint64 kKeyframeRtxMaxAgeMs = 600;  // 关键帧缓存超龄仍重传的放宽上限
+
+// V2 FEC parity 包头（媒体头 24B）+ 12B FEC 前缀，恒明文（契约 §5.1）。
+constexpr int kFecParityPrefixSize = 12;
+constexpr std::uint8_t kFecFormatVersion = 1;
 }  // namespace
 
 StreamSender::StreamSender(const Config& config, QObject* parent)
@@ -69,6 +81,7 @@ void StreamSender::resendConfig(const QByteArray& configData) {
     p.config = configData;
     p.configPacket = true;
     p.keyframe = true;
+    p.codec = (m_config.payloadType == proto::PayloadType::H265) ? Codec::H265 : Codec::H264;
     p.ptsUs = 0;
     p.frameId = 0;
     enqueue(p);   // fragmentAndSeal 对 configPacket 自带连发 3 次 + 优先队列
@@ -80,6 +93,13 @@ void StreamSender::updateBitrate(quint32 kbps) {
     // 速率下调时桶容量同步收缩，避免用旧的大容量瞬间灌一梭子
     m_tokens = std::min(m_tokens, tokenCapacityBytes());
     m_waitCondition.wakeOne();
+}
+
+void StreamSender::updateNetworkQuality(quint32 lossPermille, qint64 rttMs, int trendDelayMs) {
+    QMutexLocker lock(&m_mutex);
+    m_lossPermille = std::min<quint32>(1000u, lossPermille);
+    if (rttMs > 0) m_peerRttMs = std::min<qint64>(1000, rttMs);
+    m_trendDelayMs = trendDelayMs;
 }
 
 void StreamSender::stopSending() {
@@ -104,10 +124,16 @@ QByteArray StreamSender::buildDatagram(const proto::MediaHeader& inHeader,
     QByteArray body = payload;
     if (m_config.encrypt && m_aes && m_aes->isValid()) {
         header.flags = quint8(header.flags | proto::kFlagEncryptedMedia);
-        const QByteArray finalHeader = header.encode();
         const QByteArray nonce = crypto::makeNonce(m_config.keys.videoSalt, header.packetSeq);
+        // 协议 V2 AAD 掩码（契约 §4 唯一判据 header.version >= 2）：副本头 flags 字节
+        // 清除 bit3 RETRANSMIT——重传包与原包密文+tag 完全一致；线上头保留真实位。
+        // V1（version==1）：AAD = 24B 头原样，与 V1 向量/测试逐字节兼容。
+        QByteArray aad = header.encode();
+        if (header.version >= proto::kProtocolVersionV2) {
+            aad[3] = char(quint8(aad.at(3)) & quint8(~proto::kFlagRetransmit));
+        }
         bool sealed = false;
-        body = m_aes->seal(nonce, finalHeader, payload, &sealed);
+        body = m_aes->seal(nonce, aad, payload, &sealed);
         if (!sealed) {
             if (ok) *ok = false;
             return {};
@@ -148,12 +174,18 @@ void StreamSender::eraseCachedSeq(quint32 seq) {
 void StreamSender::dropQueuedDatagram(const QueuedDatagram& q) {
     // 从未发出的分片：它的 packetSeq 已经在 TV 眼里形成缺口，但这是**发送端主动丢弃**，
     // 不是网络丢包。计数后由 applyQos 从丢包率里剔除（否则 ABR 会一路误降到地板）。
+    // FEC parity 包从未入重传缓存、也不占数据 seq，被裁剪时不计 droppedQueued。
+    if (q.fec) return;
     ++m_stats.droppedQueued;
     eraseCachedSeq(q.seq);
 }
 
 void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
-    const QByteArray payload = packet.data;
+    // CONFIG 包载荷兼容两种填充方式：编码器原生 CONFIG 包只填 packet.config（data 为空），
+    // 而 resendConfig/会话补发会同时填 data。原先只读 data 会把编码器的 CONFIG 包静默丢弃！
+    const QByteArray payload = packet.configPacket
+                                   ? (!packet.data.isEmpty() ? packet.data : packet.config)
+                                   : packet.data;
     if (payload.isEmpty()) return;
     const proto::MediaFragmentPlan plan = proto::planFragments(int(payload.size()));
     if (plan.fragCount > kMaxFragIndex) {
@@ -164,12 +196,24 @@ void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
 
     const quint32 frameId = quint32(packet.frameId);
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    // V2 FEC：收集本帧每个数据分片的 seq / 明文 / 头，分片入队完成后按组生成 parity
+    std::deque<quint32> fecSeqs;
+    std::deque<QByteArray> fecPlains;
+    std::deque<proto::MediaHeader> fecHeaders;
+    // 优先按编码包实际 codec 写线上 payloadType：编码器运行中切 codec（如 HEVC→H264 自愈）
+    // 时，sender 无需重建也能让接收端 onVideoConfig 选对解码器 mime；codec==Auto 才回退 Config。
+    proto::PayloadType framePayloadType = m_config.payloadType;
+    if (packet.codec == Codec::H265) framePayloadType = proto::PayloadType::H265;
+    else if (packet.codec == Codec::H264) framePayloadType = proto::PayloadType::H264;
+
+    const bool wantFec = m_config.fecEnabled && !packet.configPacket;
     // 关键帧分片走优先队列（插到 P 帧前面发）；P 帧保持严格按序。
     for (int i = 0; i < plan.fragCount; ++i) {
         const int offset = i * proto::kMediaPayloadMax;
         const QByteArray part = payload.mid(offset, proto::kMediaPayloadMax);
         proto::MediaHeader header;
-        header.payloadType = m_config.payloadType;
+        header.version = m_config.protoVersion;
+        header.payloadType = framePayloadType;
         header.sessionTag = m_config.sessionTag;
         header.packetSeq = ++m_packetSeq;
         header.frameId = frameId;
@@ -186,6 +230,12 @@ void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
         if (!ok) {
             emit sendError(QStringLiteral("媒体包加密失败"));
             return;
+        }
+
+        if (wantFec) {
+            fecSeqs.push_back(header.packetSeq);
+            fecPlains.push_back(part);
+            fecHeaders.push_back(header);
         }
 
         // CONFIG 包虽然 keyframe=true，但不是 IDR：它绝不能参与 IDR 合并，也享受不到
@@ -236,11 +286,19 @@ void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
         const double rateBytes = effectiveRateBytesPerSec();
         const size_t maxPend = std::max<size_t>(
             64, size_t(rateBytes * kQueueWindowSeconds / proto::kMediaDatagramMax));
-        // 超限时丢**整帧**（从队首最老的帧开始），绝不把某一帧的分片拦腰截断：
-        // 半帧到 TV 只会重组超时，而且已分配的 packetSeq 会让 TV 把本地主动丢弃
-        // 统计成网络丢包 → ABR 误降码率（真机死循环根因）。
+        // 超限裁剪：先丢 **fec parity**（冗余包，丢了接收端还能靠剩余分片恢复，
+        // 也避免把电视端还没收到的数据分片先裁掉），再按整帧丢非 fec 分片。
+        // 绝不把某一帧的数据分片拦腰截断：半帧到 TV 只会重组超时，而且已分配的
+        // packetSeq 会让 TV 把本地主动丢弃统计成网络丢包 → ABR 误降码率（真机死循环根因）。
         while (m_pending.size() > maxPend && !m_pending.empty() &&
-               m_pending.front().frameId != frameId) {
+               (m_pending.front().fec || m_pending.front().frameId != frameId)) {
+            const bool dropFecOnly = m_pending.front().fec;
+            if (dropFecOnly) {
+                // 只丢队首连续的 parity 包；dropQueuedDatagram 对 fec 包不清重传缓存
+                // 也不计 droppedQueued（parity 从未入缓存）
+                m_pending.pop_front();
+                continue;
+            }
             const quint32 oldFrame = m_pending.front().frameId;
             while (!m_pending.empty() && m_pending.front().frameId == oldFrame) {
                 dropQueuedDatagram(m_pending.front());
@@ -262,6 +320,7 @@ void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
         cached.plaintext = part;
         cached.header = header;
         cached.timestampMs = nowMs;
+        cached.keyframe = packet.keyframe;
         cached.cost = datagram.size() + part.size();
         auto it = m_cache.find(header.packetSeq);
         if (it != m_cache.end()) {
@@ -284,7 +343,103 @@ void StreamSender::fragmentAndSeal(const EncodedPacket& packet) {
             }
         }
     }
+
+    // V2 FEC：本帧全部数据分片入队完成后按组生成 parity（紧跟本帧数据之后入 m_pending，
+    // 带 fec 标记；不进 m_urgent、不进 m_cache——parity 丢失不重传，接收端靠剩余分片恢复）
+    if (wantFec) {
+        buildFecParity(packet, plan.fragCount, fecSeqs, fecPlains, fecHeaders);
+    }
     ++m_stats.frames;
+}
+
+void StreamSender::buildFecParity(const EncodedPacket& packet, int fragCount,
+                                  const std::deque<quint32>& dataSeqs,
+                                  const std::deque<QByteArray>& dataPlains,
+                                  const std::deque<proto::MediaHeader>& dataHeaders) {
+    if (fragCount < 2) return;  // 单分片帧不值得为它生成 parity（浪费 1 个整包带宽）
+    if (dataSeqs.size() != static_cast<std::size_t>(fragCount)) return;
+
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const quint32 frameId = quint32(packet.frameId);
+    // 组参数（契约 §5.2）：每组最多 64 个数据分片；m 按 k 向上取整百分比
+    for (int base = 0; base < fragCount; base = base + fec::kGroupMaxData) {
+        const int k = std::min(fec::kGroupMaxData, fragCount - base);
+        if (k < 1) break;
+        const bool isIdr = packet.keyframe;
+        const int percent = fecPercentForLoss(m_lossPermille, isIdr);
+        int m = std::min(100, (k * percent + 99) / 100);  // 向上取整
+        if (percent > 0 && k >= 2 && m == 0) m = 1;
+        if (m == 0) continue;
+        if (m < 1) m = 1;
+
+        // shardLen = 组内最大数据分片长度；lastShardLen = 组尾分片有效长度。
+        // 发送端分片规则保证除最后一片外长度都 == kMediaPayloadMax。
+        std::uint16_t shardLen = 0;
+        for (int j = 0; j < k; ++j) {
+            shardLen = std::max<quint16>(
+                shardLen, quint16(dataPlains[static_cast<std::size_t>(base + j)].size()));
+        }
+        const std::uint16_t lastShardLen =
+            quint16(dataPlains[static_cast<std::size_t>(base + k - 1)].size());
+        if (shardLen == 0) continue;
+
+        std::vector<std::vector<std::uint8_t>> shards;
+        shards.reserve(static_cast<std::size_t>(k));
+        for (int j = 0; j < k; ++j) {
+            const QByteArray& plain = dataPlains[static_cast<std::size_t>(base + j)];
+            shards.emplace_back(plain.constData(),
+                                plain.constData() + plain.size());
+        }
+        const std::vector<std::vector<std::uint8_t>> parity =
+            fec::encodeParity(shards, shardLen, m);
+        if (parity.empty() || parity.size() != static_cast<std::size_t>(m)) continue;
+
+        const quint32 firstSeqOfGroup = dataSeqs[static_cast<std::size_t>(base)];
+        const qint64 frameTs = dataHeaders[static_cast<std::size_t>(base)].sendTsUs;
+        for (int p = 0; p < m; ++p) {
+            const std::vector<std::uint8_t>& parityBytes = parity[static_cast<std::size_t>(p)];
+            // 12B FEC 前缀（契约 §5.1）：version | k | m | reserved | baseFrag |
+            // totalFragCount | shardLen | lastShardLen，全部小端
+            QByteArray prefix;
+            prefix.reserve(int(kFecParityPrefixSize) + shardLen);
+            prefix.append(char(kFecFormatVersion));
+            prefix.append(char(quint8(k)));
+            prefix.append(char(quint8(m)));
+            prefix.append(char(0));
+            const std::uint16_t baseFrag = quint16(dataHeaders[static_cast<std::size_t>(base)].fragIndex);
+            const quint16 u16s[4] = {baseFrag, quint16(fragCount), shardLen, lastShardLen};
+            for (quint16 v : u16s) {
+                prefix.append(char(v & 0xFF));
+                prefix.append(char((v >> 8) & 0xFF));
+            }
+            prefix.append(reinterpret_cast<const char*>(parityBytes.data()),
+                          int(parityBytes.size()));
+
+            proto::MediaHeader header;
+            header.version = m_config.protoVersion;
+            header.payloadType = (dataHeaders[static_cast<std::size_t>(base)].payloadType == proto::PayloadType::H265)
+                                     ? proto::PayloadType::H265
+                                     : proto::PayloadType::H264;
+            header.sessionTag = m_config.sessionTag;
+            header.packetSeq = firstSeqOfGroup;  // 复用组首数据分片 seq（不走 replayWindow，无 nonce 冲突）
+            header.frameId = frameId;
+            header.fragIndex = quint16(p);       // parity 序号 0..m-1
+            header.fragCount = quint16(fragCount);
+            header.sendTsUs = quint32(frameTs & 0xFFFFFFFF);
+            header.flags = proto::kFlagFec;      // 恒明文：不置 ENCRYPTED（契约 §5.1）
+
+            QueuedDatagram q;
+            q.bytes = proto::buildMediaDatagram(header, prefix);
+            q.enqueuedMs = nowMs;
+            q.idr = false;
+            q.config = false;
+            q.fec = true;
+            q.frameId = frameId;
+            q.seq = header.packetSeq;  // 语义上与数据分片无关：dropQueued 对 fec 包不清缓存计数
+            m_pending.push_back(q);
+            // fecPackets 统计**实际发出**的 parity：入队后被裁剪的不计（发送循环里 ++）
+        }
+    }
 }
 
 void StreamSender::processNacks() {
@@ -294,6 +449,18 @@ void StreamSender::processNacks() {
     if (m_lastRetransRefillMs < 0 || budgetNowMs - m_lastRetransRefillMs >= kRetransWindowMs) {
         m_retransTokens = effectiveRateBytesPerSec() * kRetransBudgetRatio;
         m_lastRetransRefillMs = budgetNowMs;
+    }
+    // V2 重传死线（契约 §6.2 / P0-3）：非关键帧超过 max(80, rtt*3+30)ms 且帧号落后
+    // 最新发送帧 >12 视为参考链多半已重建，跳过重传；关键帧放宽到 600ms。
+    // 仅 V2 会话启用：V1 重传语义保持与旧版完全一致（现有 V1 测试不放宽断言）。
+    const bool v2NackDeadline = m_config.protoVersion >= proto::kProtocolVersionV2;
+    const qint64 deadlineMs =
+        std::max<qint64>(kNackMinDeadlineMs, m_peerRttMs * kNackRttMultiplier + kNackRttAddMs);
+    quint32 highestSentFrameId = 0;
+    if (v2NackDeadline) {
+        for (const auto& c : m_cache) {
+            highestSentFrameId = std::max(highestSentFrameId, c.header.frameId);
+        }
     }
     while (!m_nacks.empty()) {
         const quint32 frameId = m_nacks.front().first;
@@ -316,6 +483,24 @@ void StreamSender::processNacks() {
             const int frag = c.header.fragIndex;
             if (frag >= maxFrags) continue;
             if ((quint8(bitmap.at(frag / 8)) & (1u << (frag % 8))) == 0) continue;
+
+            const qint64 ageMs = budgetNowMs - c.timestampMs;
+            if (v2NackDeadline) {
+                if (c.keyframe) {
+                    // 关键帧：参考链重建代价高，保留重传至 600ms
+                    if (ageMs > kKeyframeRtxMaxAgeMs) {
+                        ++m_stats.nackExpiredSkipped;
+                        continue;
+                    }
+                } else {
+                    // 非关键帧：明显过期（超死线且帧号大幅落后）不再重传
+                    if (ageMs > deadlineMs &&
+                        highestSentFrameId - c.header.frameId > quint32(kNackStaleFrameGap)) {
+                        ++m_stats.nackExpiredSkipped;
+                        continue;
+                    }
+                }
+            }
 
             bool ok = false;
             const QByteArray datagram = buildDatagram(c.header, c.plaintext, true, &ok);
@@ -410,6 +595,15 @@ void StreamSender::run() {
     socket.setSocketOption(QAbstractSocket::LowDelayOption, 1);
     // 4K60 高码率：1MB 发送缓冲在 IDR 突发时容易溢出丢包，放大到 4MB
     socket.setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 4 * 1024 * 1024);
+    // P1-8 出口地址绑定：多网卡机器上让 UDP 与会话 TCP 走同一出口（NAT/防火墙一致性）。
+    // 绑定失败不阻断（打警告继续，退回系统默认路由）。
+    if (!m_config.localAddress.isNull()) {
+        if (!socket.bind(m_config.localAddress, 0)) {
+            qCWarning(lcSender).noquote()
+                << QStringLiteral("lsc.tx: 本地出口地址绑定失败 %1（%2），继续用默认路由")
+                       .arg(m_config.localAddress.toString(), socket.errorString());
+        }
+    }
 
     // STREAM_START 后 sender 才启动：启动即请求一个 IDR，保证新会话第一帧可解码
     // （attachSession 也会请求一次；这里保证 sender 自身启动路径也覆盖）
@@ -469,6 +663,7 @@ void StreamSender::run() {
                 if (writeDatagram(socket, head.bytes)) {
                     m_stats.bytes += quint64(head.bytes.size());
                     ++m_stats.packets;
+                    if (head.fec) ++m_stats.fecPackets;  // 只统计实际发出的 parity
                 }
                 queue->pop_front();
             }
@@ -512,7 +707,8 @@ void StreamSender::run() {
                                         : 0;
                 txLine = QStringLiteral(
                              "lsc.tx: frames=%1 pkts=%2 bytes=%3 fps=%4 kbps=%5 keyframe=%6 "
-                             "retrans=%7 nackReq=%8 dropOld=%9 queueMs=%10 dropQ=%11 nackDrop=%12")
+                             "retrans=%7 nackReq=%8 dropOld=%9 queueMs=%10 dropQ=%11 nackDrop=%12"
+                             "fec=%13 nackExp=%14 loss=%15")
                              .arg(m_stats.frames)
                              .arg(m_stats.packets)
                              .arg(m_stats.bytes)
@@ -524,7 +720,10 @@ void StreamSender::run() {
                              .arg(m_stats.droppedOld)
                              .arg(m_stats.queueMs)
                              .arg(m_stats.droppedQueued)
-                             .arg(m_stats.nackThrottled);
+                             .arg(m_stats.nackThrottled)
+                             .arg(m_stats.fecPackets)
+                             .arg(m_stats.nackExpiredSkipped)
+                             .arg(m_lossPermille);
                 m_lastTxFrames = m_stats.frames;
                 m_lastTxLogMs = nowMs;
             }

@@ -28,17 +28,18 @@ enum MediaFlag : std::uint8_t {
     kMediaMarker = 0x04,
     kMediaRetransmit = 0x08,
     kMediaEncrypted = 0x10,
+    kMediaFec = 0x80,
 };
 
 inline constexpr unsigned kMediaPayloadTypeShift = 5;
 
 inline std::uint8_t mediaFlagsWithPayloadType(std::uint8_t flags, PayloadType type) {
-    return static_cast<std::uint8_t>((flags & 0x1F) |
+    return static_cast<std::uint8_t>((flags & 0x9F) |
                                      (static_cast<std::uint8_t>(type) << kMediaPayloadTypeShift));
 }
 
 inline PayloadType mediaPayloadType(std::uint8_t flags) {
-    return static_cast<PayloadType>((flags >> kMediaPayloadTypeShift) & 0x07);
+    return static_cast<PayloadType>((flags >> kMediaPayloadTypeShift) & 0x03);
 }
 
 inline bool isValidPayloadType(PayloadType type) {
@@ -60,6 +61,7 @@ struct MediaHeader {
     bool marker() const noexcept { return (flags & kMediaMarker) != 0; }
     bool retransmit() const noexcept { return (flags & kMediaRetransmit) != 0; }
     bool encrypted() const noexcept { return (flags & kMediaEncrypted) != 0; }
+    bool fec() const noexcept { return (flags & kMediaFec) != 0; }
     PayloadType payloadType() const noexcept { return mediaPayloadType(flags); }
 
     Bytes encode() const;
@@ -77,18 +79,22 @@ Result<std::vector<MediaFragment>> fragmentFrame(std::uint32_t sessionTag,
                                                  std::uint32_t firstPacketSeq,
                                                  std::uint32_t frameId, PayloadType type,
                                                  std::uint8_t extraFlags, ByteView frame,
-                                                 std::uint32_t sendTsUs);
+                                                 std::uint32_t sendTsUs,
+                                                 std::uint8_t version = kProtocolVersion);
 
 // 构造一个 CONFIG 包（Annex-B 的 VPS/SPS/PPS）：CONFIG|KEYFRAME|MARKER，单包。
 Result<MediaFragment> makeConfigPacket(std::uint32_t sessionTag, std::uint32_t packetSeq,
                                        std::uint32_t frameId, PayloadType type,
-                                       ByteView config, std::uint32_t sendTsUs);
+                                       ByteView config, std::uint32_t sendTsUs,
+                                       std::uint8_t version = kProtocolVersion);
 
-// 加密封装：返回 24B 头 || 密文 || 16B tag；nonce = salt4 || u64(packetSeq) LE；AAD = 24B 头。
+// 加密封装：返回 24B 头 || 密文 || 16B tag；nonce = salt4 || u64(packetSeq) LE。
+// AAD = 24B 头；header.version >= 2 时 AAD 副本的 flags 字节清除 bit3 RETRANSMIT。
 Result<Bytes> sealMediaPacket(const MediaHeader &header, ByteView plaintext, ByteView key,
                               ByteView salt4);
 
 // 解封：校验头、解密；headerOut 为解密后的头（含 ENCRYPTED 标志）。
+// header.version >= 2 时 AAD 副本的 flags 字节清除 bit3 RETRANSMIT。
 Result<Bytes> openMediaPacket(ByteView datagram, ByteView key, ByteView salt4,
                               MediaHeader &headerOut);
 

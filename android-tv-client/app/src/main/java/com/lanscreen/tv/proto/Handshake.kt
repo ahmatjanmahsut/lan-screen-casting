@@ -7,15 +7,18 @@ import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * 会话密钥集（协议 §7.2 session HKDF 输出 144B）：
+ * 会话密钥集（V1：HKDF 输出 144B；V2：208B 追加 fecKey/fecSalt）：
  * [0..32) ctrlKeyC2S [32..64) ctrlKeyS2C [64..96) videoKey [96..128) audioKey
  * [128..132) ctrlSaltC2S [132..136) ctrlSaltS2C [136..140) videoSalt [140..144) audioSalt
+ * V2: [144..176) fecKey [176..180) fecSalt
  */
 data class SessionKeys(
     val ctrlKeyC2S: ByteArray, val ctrlKeyS2C: ByteArray,
     val videoKey: ByteArray, val audioKey: ByteArray,
     val ctrlSaltC2S: ByteArray, val ctrlSaltS2C: ByteArray,
     val videoSalt: ByteArray, val audioSalt: ByteArray,
+    val fecKey: ByteArray = ByteArray(0),
+    val fecSalt: ByteArray = ByteArray(0),
 )
 
 /**
@@ -54,6 +57,8 @@ class HandshakeState {
     var heartbeatMs: Int = 2000; private set
     var capsGranted: Long = 0; private set
     var mediaPort: Int = Protocol.PORT_VIDEO; private set
+    /** 协商后的会话协议版本（HELLO/HELLO_ACK 头仍为 1；RESUME 沿用保存值，默认 1） */
+    var protoVersion: Int = Protocol.PROTO_V1; private set
 
     /** 阶段 1：准备 HELLO 的本地材料 */
     fun initHello(deviceId: ByteArray, identityPriv: PrivateKey, mediaPort: Int) {
@@ -85,6 +90,7 @@ class HandshakeState {
         this.serverIdentityPub65 = serverIdentityPub65
         this.nonceS = nonceS
         this.serverPolicy = policy
+        this.protoVersion = protoVersion
         val idPubC65 = Crypto.encodePublicKey(identityKeyPub())
         this.transcript = Crypto.transcript(
             protoVersion, serverId, deviceId,
@@ -128,11 +134,15 @@ class HandshakeState {
 
     /**
      * 阶段 4：AUTH_OK 后派生会话密钥。
-     * session = HKDF(psk, salt=nonceC2||nonceS, info=Session-v1, 144B)
+     * protoVersion == 1：info=Session-v1，144B（与 V1 逐字节一致）。
+     * protoVersion >= 2：info=Session-v2，208B，追加 fecKey=[144,176)、fecSalt=[176,180)。
      */
     fun deriveSessionKeys(nonceC2: ByteArray) {
         val salt = nonceC2 + nonceS
-        val s = Crypto.hkdfSha256(psk, salt, Protocol.INFO_SESSION.toByteArray(), Protocol.SESSION_KEY_LEN)
+        val v2 = protoVersion >= Protocol.PROTO_V2
+        val info = if (v2) Protocol.INFO_SESSION_V2 else Protocol.INFO_SESSION
+        val len = if (v2) Protocol.SESSION_KEY_LEN_V2 else Protocol.SESSION_KEY_LEN
+        val s = Crypto.hkdfSha256(psk, salt, info.toByteArray(), len)
         this.sessionKeys = SessionKeys(
             ctrlKeyC2S = s.copyOfRange(0, 32),
             ctrlKeyS2C = s.copyOfRange(32, 64),
@@ -142,6 +152,8 @@ class HandshakeState {
             ctrlSaltS2C = s.copyOfRange(132, 136),
             videoSalt = s.copyOfRange(136, 140),
             audioSalt = s.copyOfRange(140, 144),
+            fecKey = if (v2) s.copyOfRange(Protocol.FEC_KEY_OFF, Protocol.FEC_KEY_OFF + Protocol.FEC_KEY_LEN) else ByteArray(0),
+            fecSalt = if (v2) s.copyOfRange(Protocol.FEC_SALT_OFF, Protocol.FEC_SALT_OFF + Protocol.FEC_SALT_LEN) else ByteArray(0),
         )
     }
 
@@ -161,11 +173,13 @@ class HandshakeState {
      * RESUME 阶段：新连接没有 transcript，只需 psk 与本次 nonceC3。
      * 规范 §10 的恢复密钥为 HKDF(psk, salt=nonceC3||nonceS2, info=Session-v1)。
      */
-    fun initResume(deviceId: ByteArray, psk: ByteArray, nonceC3: ByteArray, mediaPort: Int) {
+    fun initResume(deviceId: ByteArray, psk: ByteArray, nonceC3: ByteArray, mediaPort: Int,
+                   protoVersion: Int = Protocol.PROTO_V1) {
         this.deviceId = deviceId
         this.psk = psk.copyOf()
         this.nonceC = nonceC3.copyOf()
         this.mediaPort = mediaPort
+        this.protoVersion = protoVersion
     }
 
     /** RESUME_OK 后按 nonceC3||nonceS2 重派生会话密钥（新 epoch） */
@@ -222,6 +236,7 @@ class HandshakeState {
         nonceS: ByteArray,
         pair: PairKeys,
         session: SessionKeys,
+        protoVersion: Int = Protocol.PROTO_V1,
     ) {
         this.deviceId = deviceId.copyOf()
         this.transcript = transcript.copyOf()
@@ -229,5 +244,6 @@ class HandshakeState {
         this.nonceS = nonceS.copyOf()
         this.pairKeys = pair
         this.sessionKeys = session
+        this.protoVersion = protoVersion
     }
 }

@@ -72,6 +72,9 @@ class ControlClient(
     /** 会话密钥只读访问（媒体通道解密/反馈 HMAC 用） */
     fun sessionKeys(): com.lanscreen.tv.proto.SessionKeys? = hs.sessionKeys
 
+    /** 协商后的会话协议版本（HELLO_ACK 后为 1 或 2；RESUME 沿用传入的已保存值） */
+    fun protoVersion(): Int = hs.protoVersion
+
     /** 当前主机（反馈通道 retarget 用） */
     fun currentHost(): String = currentDevice?.host ?: ""
 
@@ -173,7 +176,7 @@ class ControlClient(
             }
         }
         Log.i(TAG, "start: writeFrame 前 type=0x${Integer.toHexString(Protocol.MSG_HELLO)} bodyLen=${helloBody.size}")
-        conn.writeFrame(ControlFrame(Protocol.MSG_HELLO, 0, 0, 0, helloBody))
+        conn.writeFrame(ControlFrame(Protocol.MSG_HELLO, 0, 0, 0, helloBody, Protocol.PROTO_V1))
         Log.i(TAG, "start: writeFrame 后 成功")
         Log.i(TAG, "HELLO 已发送 → ${device.host}:${device.controlPort}")
 
@@ -184,7 +187,9 @@ class ControlClient(
      * 会话恢复：新 TCP 连接上直接发 RESUME_REQ（明文，因为新 epoch 密钥尚未建立）。
      * 服务端回 RESUME_OK（明文，携带 nonceS2），随后双方按 nonceC3||nonceS2 派生新会话密钥。
      */
-    suspend fun startResume(device: DeviceInfo, token: ByteArray, nonceC3: ByteArray, videoPort: Int = localVideoPort): Boolean {
+    suspend fun startResume(device: DeviceInfo, token: ByteArray, nonceC3: ByteArray,
+                            videoPort: Int = localVideoPort,
+                            protoVersion: Int = Protocol.PROTO_V1): Boolean {
         val psk = (if (device.id.isNotEmpty() && !device.id.startsWith("manual-"))
             pinStore.loadPsk(device.id) else null) ?: pinStore.loadPsk()
         if (psk == null || token.size != 16 || nonceC3.size != 16) return false
@@ -196,7 +201,8 @@ class ControlClient(
         _connected.value = true
 
         hs = HandshakeState()
-        hs.initResume(pinStore.deviceId(), psk, nonceC3, videoPort)
+        // RESUME 沿用已保存的会话版本（默认 1）；RESUME_REQ/RESUME_OK 明文头版本与后续密钥派生都按它
+        hs.initResume(pinStore.deviceId(), psk, nonceC3, videoPort, protoVersion)
         crypto.hs = hs
         crypto.beginPairEpoch()
         crypto.beginSessionEpoch()
@@ -205,7 +211,7 @@ class ControlClient(
             Tlv.write(it, Protocol.TAG_RESUME_TOKEN, token)
             Tlv.write(it, Protocol.TAG_NONCE, nonceC3)
         }
-        conn.writeFrame(ControlFrame(Protocol.MSG_RESUME_REQ, 0, 0, 0, body))
+        conn.writeFrame(ControlFrame(Protocol.MSG_RESUME_REQ, 0, 0, 0, body, hs.protoVersion))
         Log.i(TAG, "RESUME_REQ 已发送 → ${device.host}:${device.controlPort}")
         receiveLoop()
         return true
@@ -247,6 +253,7 @@ class ControlClient(
                 val m = parsePlain(plainOf(frame))
                 val tag = m[Protocol.TAG_SESSION_TAG]?.asInt() ?: hs.sessionTag
                 _events.emit(ControlEvent.StreamStart(tag))
+                emitStreamParamsUpdate(m, tag)
             }
             Protocol.MSG_LAYOUT_UPDATE -> {
                 val m = parsePlain(plainOf(frame))
@@ -318,14 +325,37 @@ class ControlClient(
             _events.emit(ControlEvent.Error(Protocol.ERR_MALFORMED, "CONFIG_ACK 解密失败")); return
         }
         val m = parsePlain(plain)
+        val codec = m[Protocol.TAG_CODEC]?.asInt() ?: 0
+        val width = m[Protocol.TAG_WIDTH]?.asInt() ?: 0
+        val height = m[Protocol.TAG_HEIGHT]?.asInt() ?: 0
+        val fps = m[Protocol.TAG_FPS]?.asInt() ?: 0
+        val bitrate = m[Protocol.TAG_BITRATE_KBPS]?.asInt() ?: 0
+        val audio = (m[Protocol.TAG_AUDIO]?.asInt() ?: 0) != 0
         _events.emit(
             ControlEvent.StreamConfigAck(
+                codec = codec, width = width, height = height, fps = fps,
+                bitrateKbps = bitrate, audio = audio,
+            )
+        )
+        emitStreamParamsUpdate(m, hs.sessionTag)
+    }
+
+    /** 从 STREAM_CONFIG_ACK / STREAM_START 的 TLV 中提取流参数并发出 V2 StreamParamsUpdate。 */
+    private suspend fun emitStreamParamsUpdate(m: Map<Int, Tlv.Entry>, sessionTag: Int) {
+        val width = m[Protocol.TAG_WIDTH]?.asInt() ?: 0
+        val height = m[Protocol.TAG_HEIGHT]?.asInt() ?: 0
+        if (width <= 0 || height <= 0) return
+        _events.emit(
+            ControlEvent.StreamParamsUpdate(
+                sessionTag = sessionTag,
                 codec = m[Protocol.TAG_CODEC]?.asInt() ?: 0,
-                width = m[Protocol.TAG_WIDTH]?.asInt() ?: 0,
-                height = m[Protocol.TAG_HEIGHT]?.asInt() ?: 0,
+                width = width,
+                height = height,
                 fps = m[Protocol.TAG_FPS]?.asInt() ?: 0,
                 bitrateKbps = m[Protocol.TAG_BITRATE_KBPS]?.asInt() ?: 0,
                 audio = (m[Protocol.TAG_AUDIO]?.asInt() ?: 0) != 0,
+                qosAction = m[Protocol.TAG_QOS_ACTION]?.asInt() ?: 0,
+                statsIntervalMs = m[Protocol.TAG_STATS_INTERVAL_MS]?.asInt() ?: 0,
             )
         )
     }
@@ -333,8 +363,9 @@ class ControlClient(
     // ---- HELLO_ACK：验签 + 指纹比对 + 派生 PSK ----
     private suspend fun onHelloAck(frame: ControlFrame) {
         val m = parsePlain(frame.body)
-        val protoMin = m[Protocol.TAG_PROTO_MIN]?.asInt() ?: Protocol.PROTO_MIN
-        val protoMax = m[Protocol.TAG_PROTO_MAX]?.asInt() ?: Protocol.PROTO_MAX
+        // 缺省保守按 V1：旧对端/精简实现若省略 0x0002，绝不能静默协商成 V2
+        val protoMin = m[Protocol.TAG_PROTO_MIN]?.asInt() ?: Protocol.PROTO_V1
+        val protoMax = m[Protocol.TAG_PROTO_MAX]?.asInt() ?: Protocol.PROTO_V1
         if (protoMax < Protocol.PROTO_MIN || protoMin > Protocol.PROTO_MAX) {
             _events.emit(ControlEvent.Error(Protocol.ERR_UNSUPPORTED_VERSION, "协议版本不匹配"))
             return
@@ -757,7 +788,7 @@ class ControlClient(
             Tlv.write(it, Protocol.TAG_RESUME_TOKEN, token)
             Tlv.write(it, Protocol.TAG_NONCE, nonceC3)
         }
-        conn.writeFrame(ControlFrame(Protocol.MSG_RESUME_REQ, 0, 0, 0, body))
+        conn.writeFrame(ControlFrame(Protocol.MSG_RESUME_REQ, 0, 0, 0, body, hs.protoVersion))
     }
 
     /** DISCONNECT（reason 取值见 spec/tags.md；0 未定义，默认用 0x2003 网络错误） */
@@ -785,16 +816,17 @@ class ControlClient(
             Tlv.u16(it, Protocol.TAG_ERROR_CODE, code)
             Tlv.str(it, Protocol.TAG_ERROR_TEXT, text)
         }
-        conn.writeFrame(ControlFrame(Protocol.MSG_ERROR, 0, 0, code, body))
+        // HELLO/HELLO_ACK 之后所有控制帧 version = 会话协商版本（未协商时 default 1）
+        conn.writeFrame(ControlFrame(Protocol.MSG_ERROR, 0, 0, code, body, hs.protoVersion))
     }
 
     private fun sendEncrypted(type: Int, tlvBody: ByteArray, status: Int = 0) {
         writeSealed(type, crypto.encryptCtrl(type, tlvBody, status))
     }
 
-    /** 用 Sealed 中的真实 seq/flags/status 写出帧（与加密时的 AAD 完全一致）。 */
+    /** 用 Sealed 中的真实 seq/flags/status/version 写出帧（与加密时的 AAD 完全一致）。 */
     private fun writeSealed(type: Int, sealed: ControlCrypto.Sealed) {
-        conn.writeFrame(ControlFrame(type, sealed.seq, sealed.flags, sealed.status, sealed.body))
+        conn.writeFrame(ControlFrame(type, sealed.seq, sealed.flags, sealed.status, sealed.body, sealed.version))
     }
 
     // ================= 工具 =================

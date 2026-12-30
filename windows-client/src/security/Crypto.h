@@ -95,7 +95,9 @@ public:
 
 // ---------------------------------------------------------------- 会话密钥布局
 // 与架构 §7.2 一致：
-//   session = HKDF(psk, nonceC2||nonceS, "LanScreen-Session-v1", 144)
+//   V1（protoVersion=1，默认）：session = HKDF(psk, nonceC2||nonceS, "LanScreen-Session-v1", 144)
+//   V2（protoVersion>=2）：     session = HKDF(psk, nonceC2||nonceS, "LanScreen-Session-v2", 208)
+//     前 144B 布局不变；新增 [144,176) fecKey、[176,180) fecSalt（契约 §1/§6.5）。
 struct SessionKeyMaterial {
     QByteArray ctrlKeyC2S;  // 32
     QByteArray ctrlKeyS2C;  // 32
@@ -105,9 +107,12 @@ struct SessionKeyMaterial {
     QByteArray ctrlSaltS2C; // 4
     QByteArray videoSalt;   // 4
     QByteArray audioSalt;   // 4
+    QByteArray fecKey;      // 32（V2；V1 为空）
+    QByteArray fecSalt;     // 4（V2；V1 为空）
 
+    // protoVersion 默认 1：现有调用与 V1 向量逐字节不变。
     static SessionKeyMaterial derive(const QByteArray& psk, const QByteArray& nonceC2,
-                                     const QByteArray& nonceS);
+                                     const QByteArray& nonceS, quint16 protoVersion = 1);
 };
 
 // 配对密钥布局：pair = HKDF(psk, transcript, "LanScreen-Pair-v1", 72)

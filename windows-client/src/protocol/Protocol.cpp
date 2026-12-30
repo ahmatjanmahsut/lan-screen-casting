@@ -110,7 +110,7 @@ QByteArray tlvBytes(const QVector<TlvField>& fields, Tag tag) {
 QByteArray ControlFrame::encodeHeader() const {
     ByteWriter w;
     w.u16(kControlMagic);
-    w.u8(kProtocolVersion);
+    w.u8(version);
     w.u8(type);
     w.u32(quint32(body.size()));
     w.u32(seq);
@@ -131,8 +131,11 @@ bool ControlFrame::parseHeader(const QByteArray& header16, ControlFrame* out) {
     const quint8 flags = r.u8();
     r.u8();
     const quint16 status = r.u16();
-    if (!r.ok() || magic != kControlMagic || ver != kProtocolVersion) return false;
+    // 协议 V2：接受 version 1 或 2（握手早期两端都可能发 1/2；严格等于会话版本由上层校验）
+    if (!r.ok() || magic != kControlMagic ||
+        (ver != kProtocolVersion && ver != kProtocolVersionV2)) return false;
     if (bodyLen > kMaxControlBody) return false;
+    out->version = ver;
     out->type = t;
     out->seq = seq;
     out->flags = flags;
@@ -142,8 +145,9 @@ bool ControlFrame::parseHeader(const QByteArray& header16, ControlFrame* out) {
 }
 
 QByteArray buildControlFrame(MsgType type, quint32 seq, quint8 flags, quint16 status,
-                             const QByteArray& body) {
+                             const QByteArray& body, quint8 version) {
     ControlFrame f;
+    f.version = version;
     f.type = quint8(type);
     f.seq = seq;
     f.flags = flags;
@@ -158,8 +162,10 @@ QByteArray buildControlFrame(MsgType type, quint32 seq, quint8 flags, quint16 st
 QByteArray MediaHeader::encode() const {
     ByteWriter w;
     w.u16(kMediaMagic);
-    w.u8(kProtocolVersion);
-    w.u8(quint8(flags | (quint8(payloadType) << 5)));
+    w.u8(version);
+    // bits5-6 来自 payloadType；flags 保留 bit0-4 与 bit7（kFlagFec），
+    // ((flags & 0x9F) | (payloadType << 5)) 既不抹掉 FEC 位，也不让 payloadType 冲突（附录 A.4）。
+    w.u8(quint8((flags & 0x9F) | (quint8(payloadType) << 5)));
     w.u32(sessionTag);
     w.u32(packetSeq);
     w.u32(frameId);
@@ -181,9 +187,14 @@ bool MediaHeader::parse(const QByteArray& header24, MediaHeader* out) {
     const quint16 fi = r.u16();
     const quint16 fc = r.u16();
     const quint32 ts = r.u32();
-    if (!r.ok() || magic != kMediaMagic || ver != kProtocolVersion) return false;
-    out->flags = quint8(flagsByte & 0x1F);
-    out->payloadType = PayloadType(quint8((flagsByte >> 5) & 0x07));
+    if (!r.ok() || magic != kMediaMagic ||
+        (ver != kProtocolVersion && ver != kProtocolVersionV2)) return false;
+    // & 0x9F：保留 bit0-4（KEYFRAME/CONFIG/MARKER/RETRANSMIT/ENCRYPTED）与 bit7（kFlagFec）。
+    // payloadType 取 (flagsByte >> 5) & 0x03：bit7 是 kFlagFec，& 0x07 会把 FEC 位
+    // 折进 payloadType（向量的 FEC parity 包 0xA0 → (0xA0>>5)&0x03 = 1 = H264）。
+    out->version = ver;
+    out->flags = quint8(flagsByte & 0x9F);
+    out->payloadType = PayloadType(quint8((flagsByte >> 5) & 0x03));
     out->sessionTag = tag;
     out->packetSeq = pseq;
     out->frameId = fid;
@@ -213,7 +224,7 @@ MediaFragmentPlan planFragments(int frameBytes) {
 QByteArray buildFeedbackPacket(const FeedbackPacket& p) {
     ByteWriter w;
     w.u16(kFeedbackMagic);
-    w.u8(kProtocolVersion);
+    w.u8(p.version);
     w.u8(p.type);
     w.u32(p.sessionTag);
     w.u32(p.feedbackSeq);
@@ -237,9 +248,12 @@ bool parseFeedbackPacket(const QByteArray& datagram, FeedbackPacket* out) {
     const quint32 fid = r.u32();
     const quint16 bitmapLen = r.u16();
     const quint16 reason = r.u16();
-    if (!r.ok() || magic != kFeedbackMagic || ver != kProtocolVersion) return false;
+    // 协议 V2：接受 version 1 或 2（TV V2 会话的 NACK/KEYFRAME_REQ/STATS_FAST 都用 2）
+    if (!r.ok() || magic != kFeedbackMagic ||
+        (ver != kProtocolVersion && ver != kProtocolVersionV2)) return false;
     if (bitmapLen > 480) return false;
     if (r.remaining() < int(bitmapLen)) return false;
+    out->version = ver;
     out->type = type;
     out->sessionTag = tag;
     out->feedbackSeq = fseq;
@@ -367,6 +381,10 @@ QByteArray encodeStreamConfig(const StreamConfig& c) {
     t.addU8(Tag::RcMode, quint8(c.rc));
     t.addU8(Tag::Quality, c.quality);
     t.addU8(Tag::Audio, c.audio ? 1 : 0);
+    // V2 可选字段（附录 A.3）：**仅非默认值才写**，保证 V1 control_frames.json
+    // 重编码逐字节一致；未知 tag 对旧端是被跳过的，安全。
+    if (c.statsIntervalMs != 500) t.addU16(Tag::StatsIntervalMs, c.statsIntervalMs);
+    if (c.qosAction != 0) t.addU8(Tag::QosAction, c.qosAction);
     return t.take();
 }
 
@@ -382,6 +400,20 @@ bool decodeStreamConfig(const QByteArray& body, StreamConfig* out) {
     out->rc = RateControl(tlvU8(f, Tag::RcMode, 0));
     out->quality = tlvU8(f, Tag::Quality, 3);
     out->audio = tlvU8(f, Tag::Audio, 0) != 0;
+    // V2 可选：statsIntervalMs 越出 [50,2000] 取默认 500；qosAction > 3 归 0（附录 A.3）
+    out->statsIntervalMs = 500;
+    {
+        const TlvField* s = findTlv(f, Tag::StatsIntervalMs);
+        if (s && s->value.size() >= 2) {
+            const quint16 v = tlvU16(f, Tag::StatsIntervalMs, 500);
+            if (v >= 50 && v <= 2000) out->statsIntervalMs = v;
+        }
+    }
+    out->qosAction = 0;
+    {
+        const quint8 v = tlvU8(f, Tag::QosAction, 0);
+        if (v <= 3) out->qosAction = v;
+    }
     return true;
 }
 
@@ -396,6 +428,9 @@ QByteArray encodeStreamConfigAck(const StreamConfig& c, quint16 err, const QStri
     t.addU8(Tag::RcMode, quint8(c.rc));
     t.addU8(Tag::Quality, c.quality);
     t.addU8(Tag::Audio, c.audio ? 1 : 0);
+    // V2 可选字段：与 encodeStreamConfig 相同的"非默认才写"规则
+    if (c.statsIntervalMs != 500) t.addU16(Tag::StatsIntervalMs, c.statsIntervalMs);
+    if (c.qosAction != 0) t.addU8(Tag::QosAction, c.qosAction);
     if (err != 0) {
         t.addU16(Tag::ErrorCode, err);
         if (!text.isEmpty()) t.addStr(Tag::ErrorText, text);

@@ -128,7 +128,7 @@ QString UpdateChecker::currentVersion() {
 #ifdef LSC_APP_VERSION
     return QStringLiteral(LSC_APP_VERSION);
 #else
-    return QStringLiteral("1.7.1");
+    return QStringLiteral("1.8.0");
 #endif
 }
 

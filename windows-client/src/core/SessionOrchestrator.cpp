@@ -17,11 +17,13 @@
 #include <QHostInfo>
 #include <QLoggingCategory>
 #include <QMutexLocker>
+#include <QNetworkInterface>
 #include <QPair>
 #include <QRegularExpression>
 #include <QUrl>
 
 #include <algorithm>
+#include <atomic>
 
 Q_LOGGING_CATEGORY(lcOrchestrator, "lsc.core.orchestrator")
 
@@ -88,6 +90,8 @@ struct SessionOrchestrator::Group {
     QString monitorPath;
     quint32 displayId = 0;
     StreamConfig config;
+    // 用户协商的初始配置（降级阶梯的回升上限，契约 §6.4）
+    StreamConfig userBaseConfig;
     EncoderWorker* encoder = nullptr;
     QHash<quint32, StreamSender*> senders;
     QVector<ControlSession*> members;
@@ -97,6 +101,17 @@ struct SessionOrchestrator::Group {
     // KEYFRAME_REQ 节流按它自适应（低码率时 IDR 更大、必须拉大间隔）。
     quint32 currentKbps = 16000;
     quint16 idrIntervalMs = 1000;
+    // 降级阶梯（契约 §6.4）：0=无 1=已降 fps 2=已降分辨率；每次动作的时间戳
+    int degradedLevel = 0;
+    qint64 lastDegradeMs = 0;
+    qint64 lastRecoverMs = 0;
+    // 编码器实测输出统计（P0-1）：encoded 回调累计非 CONFIG 包字节，1s 桶更新
+    std::atomic<quint32> measuredEncodeKbps{0};
+    std::atomic<qint64> encodeSampleMs{0};
+    std::atomic<quint64> encodeWindowBytes{0};
+    // "码率不生效"恢复动作标记（applyQos 周期读取/写入，atomic 避免额外锁竞争）
+    std::atomic<int> bitrateRestarts{0};       // 第 1 级 setBitrate 重置次数
+    std::atomic<int> encoderRebuilds{0};       // 已重建次数（含 codec 切换）
     mutable QMutex mutex;
 };
 
@@ -233,6 +248,33 @@ bool SessionOrchestrator::init(const QString& layoutPath, QString* error) {
                         return;
                     }
                     requestKeyframeForGroup(group, reason, "udp");
+                });
+        // V2 STATS_FAST 快反馈（18B payload）→ 快速 ABR（契约 §3/§6.4）：
+        // 只允许降档，最小间隔 500ms，避免 100ms 抖动来回切。
+        connect(m_feedback.get(), &FeedbackReceiver::statsFastReceived, this,
+                [this](quint32 sessionTag, quint32 frameId, const QByteArray& payload) {
+                    ControlSession* session = nullptr;
+                    {
+                        QMutexLocker lock(&m_groupsMutex);
+                        for (Group* g : m_groups) {
+                            if (g->senders.contains(sessionTag)) {
+                                for (ControlSession* s : g->members) {
+                                    if (s && s->sessionTag() == sessionTag) {
+                                        session = s;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if (!session) return;
+                    quint32 loss = 0;
+                    qint32 trend = 0;
+                    quint32 decodeMs = 0;
+                    quint32 rttMs = 0;
+                    if (!parseStatsFastPayload(payload, &loss, &trend, &decodeMs, &rttMs)) return;
+                    applyFastQos(session, loss, trend);
                 });
     }
 
@@ -1279,6 +1321,10 @@ void SessionOrchestrator::onSessionClosed(ControlSession* session) {
     m_sessionBitrate.remove(session->sessionId());
     m_lastQosMs.remove(session->sessionId());
     m_lastStatsCounters.remove(session->sessionId());
+    m_lastSenderDroppedQueued.remove(session->sessionId());
+    m_qosWindows.remove(session->sessionId());
+    m_sessionQosState.remove(session->sessionId());
+    m_lastSenderThroughput.remove(session->sessionId());
     emit sessionStateChanged(session->sessionId(), SessionState::Closed, QString());
 }
 
@@ -1613,10 +1659,25 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
 
+    // --- 0) V2：每次 STATS 同步 sender 的网络质量输入（FEC 比例 / NACK 死线）---
+    {
+        Group* qosGroup = groupOfSession(sid);
+        if (qosGroup) {
+            QMutexLocker lock(&qosGroup->mutex);
+            if (StreamSender* s = qosGroup->senders.value(session->sessionTag(), nullptr)) {
+                s->updateNetworkQuality(stats.lossPermille, qint64(stats.rttMs),
+                                        stats.trendDelayMs);
+            }
+        }
+    }
+
     // --- 1) 累计计数 → 本区间增量 ---
     quint64 dRecv = 0;
     quint64 dLostNet = 0;
     bool haveSample = false;
+    // 2s 窗口内累计的发送端丢弃/发送量（降级阶梯与码率自愈的本地丢弃判据用窗口增量）
+    quint64 senderDroppedThisWindow = 0;
+    quint64 sentPacketsWindow = 0;
     if (stats.recvPackets + stats.lostPackets > 0) {
         const QPair<quint64, quint64> prev =
             m_lastStatsCounters.value(sid, qMakePair<quint64, quint64>(0, 0));
@@ -1630,21 +1691,62 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
         // 发送端主动丢弃的分片（队列裁剪/IDR 合并）分配了 packetSeq 却从未发出，
         // TV 按 seq 跨度会记成 lost —— 这不是网络丢包，必须扣除。
         quint64 senderDropped = 0;
+        quint64 sentPackets = 0;
         if (Group* qosGroup = groupOfSession(sid)) {
             quint64 totalDropped = 0;
+            quint64 totalPackets = 0;
             {
                 QMutexLocker lock(&qosGroup->mutex);
                 // 只取本会话的 sender（同 group 可能挂着多条会话，丢别人的账会算错）
                 if (StreamSender* s = qosGroup->senders.value(session->sessionTag(), nullptr)) {
-                    totalDropped = s->stats().droppedQueued;
+                    const StreamSender::Stats st = s->stats();
+                    totalDropped = st.droppedQueued;
+                    totalPackets = st.packets;
                 }
             }
             const quint64 prevDropped = m_lastSenderDroppedQueued.value(sid, 0);
             senderDropped = totalDropped >= prevDropped ? totalDropped - prevDropped : totalDropped;
             m_lastSenderDroppedQueued.insert(sid, totalDropped);
+            // 本窗口发送分片数（本地丢弃率分母，做差；计数回退按新值处理）
+            const QPair<quint64, quint64> prevThroughput =
+                m_lastSenderThroughput.value(sid, qMakePair<quint64, quint64>(0, 0));
+            sentPackets = qosRecvDelta(prevThroughput.first, totalPackets);
+            m_lastSenderThroughput.insert(sid, qMakePair(totalPackets, totalDropped));
         }
+        senderDroppedThisWindow += senderDropped;
+        sentPacketsWindow += sentPackets;
         dLostNet = dLost > senderDropped ? dLost - senderDropped : 0;
         haveSample = true;
+
+        // (a) 网络丢包率与本地丢弃率取较大者参与阈值判断（契约 §6.4）
+        const quint32 localDrop = qosLocalDropPermille(senderDropped, sentPackets);
+        if (localDrop >= 150) {
+            SessionQosState& st = m_sessionQosState[sid];
+            if (now - st.lastLocalDropMs >= 500) {
+                st.lastLocalDropMs = now;
+                quint32 currentFast = m_sessionBitrate.value(sid, cfg.bitrateKbps);
+                const quint32 floorKbps = bitrateFloorFor(cfg);
+                const quint32 target = std::max<quint32>(floorKbps, quint32(currentFast * 0.75));
+                if (target < currentFast) {
+                    currentFast = target;
+                    m_sessionBitrate.insert(sid, currentFast);
+                    Group* fg = groupOfSession(sid);
+                    if (fg) {
+                        // P1-6：落地取组内活跃成员目标码率最小值（与慢窗一致）
+                        const quint32 applyFast = groupTargetBitrate(fg, currentFast);
+                        {
+                            QMutexLocker lock(&fg->mutex);
+                            for (StreamSender* s : fg->senders) s->updateBitrate(applyFast);
+                            fg->currentKbps = applyFast;
+                        }
+                        if (fg->encoder) fg->encoder->setBitrate(applyFast);
+                        qCInfo(lcOrchestrator).noquote()
+                            << QStringLiteral("lsc.abr: 本地丢弃 %1‰ → 码率 %2 kbps")
+                                   .arg(localDrop).arg(applyFast);
+                    }
+                }
+            }
+        }
     }
 
     // --- 2) 2s 评估窗：500ms 单样本不足以判定，临界点上会来回跳（真机 2000↔3000） ---
@@ -1663,6 +1765,22 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
     win.lost = 0;
     win.startMs = now;
 
+    // (d) 降级后的逐级回升：干净窗（窗口 loss<=10‰ 且本地无丢帧）持续 15s 才回一档
+    Group* rg = groupOfSession(sid);
+    if (rg) {
+        if (maybeRecoverGroup(rg, lossPermille, senderDroppedThisWindow > 0, now)) {
+            // 回升改了 g->config（分辨率/fps/码率）：同步 m_sessionConfig，
+            // 否则后续窗口的地板/帧预算/上限仍按旧档位计算。
+            syncSessionConfigFromGroup(rg);
+        }
+    }
+
+    // (b) decodeMs 预算判别：解码持续超过帧间隔预算 1.2 倍时，降码率无益，
+    //     优先走降级阶梯（降 fps/分辨率）而不是继续砍码率（契约 §6.4）。
+    const double frameBudgetMs = 1000.0 / std::max(24.0, double(cfg.fps));
+    const bool decodeOveruse = stats.decodeMs > 0 &&
+                               double(stats.decodeMs) > frameBudgetMs * 1.2;
+
     quint32 current = m_sessionBitrate.value(sid, cfg.bitrateKbps);
     const quint32 before = current;
     bool down = false;
@@ -1678,7 +1796,7 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
     } else if (lossPermille >= 30) {
         current = quint32(current * 0.9);
         down = true;
-    } else if (lossPermille <= 10 && current < cfg.bitrateKbps && total >= 20) {
+    } else if (lossPermille <= 10 && current < cfg.bitrateKbps && total >= 20 && !decodeOveruse) {
         // 升档迟滞：连续 2 个干净窗口（≈4s）且距上次降档 ≥5s 才 ×1.5 回升，
         // 避免在阈值附近 2000↔3000 来回跳（真机 8 秒 4 次换挡）。
         win.cleanWindows++;
@@ -1698,13 +1816,37 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
     // 地板按分辨率：1080p 的一个 IDR 约 150-180KB（≈1.4Mbit），码率低于约 2000kbps 时
     // 单帧就会超过 TV 的大帧超时（500-1200ms）→ 关键帧永远凑不齐 → 画面永久冻结。
     // 4K IDR 可达 1-3MB：地板必须同步抬高，否则重演 1080p 的死循环。
-    const quint32 floorKbps = cfg.height >= 2160 ? 8000u
-                            : cfg.height >= 1440 ? 4000u
-                            : cfg.height >= 1080 ? 2000u
-                            : (cfg.height >= 720 ? 1200u : 800u);
+    const quint32 floorKbps = bitrateFloorFor(cfg);
     current = std::max<quint32>(floorKbps, current);
 
     Group* g = groupOfSession(sid);
+    // (c) 到达地板仍持续丢包/本地丢帧 → 触发降级阶梯（fps → 分辨率，契约 §6.4）。
+    //     降级失败（节流中/已到底）不早退：继续走本窗口正常的码率状态写入，
+    //     否则节流的 5s 内 ABR 状态（m_sessionBitrate/win.lastDownMs/IDR 间隔）全部停摆。
+    bool degradedNow = false;
+    if (g && current <= floorKbps && (lossPermille >= 150 || decodeOveruse)) {
+        degradedNow = degradeGroup(g, decodeOveruse ? 3 : 2, now);
+    }
+    if (degradedNow) {
+        // 降级改了 g->config 与组内码率：同步会话配置与目标码率（地板随新档位抬高）
+        syncSessionConfigFromGroup(g);
+        m_sessionBitrate.insert(sid, g->config.bitrateKbps);
+        win.lastDownMs = now;
+        win.cleanWindows = 0;
+        qCInfo(lcOrchestrator).noquote()
+            << QStringLiteral("lsc.abr: 降级生效，会话目标码率同步为 %1 kbps（新档 %2x%3@%4）")
+                   .arg(g->config.bitrateKbps)
+                   .arg(g->config.width).arg(g->config.height).arg(g->config.fps);
+        return;
+    }
+
+    // P0-1 编码器"码率不生效"自愈：实测输出 > 目标×1.35 且伴随丢弃/丢包时，
+    // 连续 3 个周期 → 第 1 次重新 setBitrate；再持续 3s → 重建编码器（HEVC 缺陷 MFT
+    // 忽略码率时切 H264）。注意这条检查只在有样本时进行，且降级阶梯优先。
+    checkEncoderBitrateHealth(g, sid, current, lossPermille, senderDroppedThisWindow,
+                              qosLocalDropPermille(senderDroppedThisWindow, sentPacketsWindow),
+                              now);
+
     if (g) {
         // KEYFRAME_REQ 节流与自适应 IDR 间隔都读 group->currentKbps；码率没变也要同步。
         QMutexLocker lock(&g->mutex);
@@ -1720,11 +1862,15 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
     m_sessionBitrate.insert(sid, current);
     m_lastQosMs.insert(sid, now);
     if (!g) return;
+    // (P1-6) 多会话共享 Group：落地编码器与全部 sender 的码率取组内所有活跃成员
+    // 目标码率的最小值（本次决策的 current 已插入，min() 自然包含它），
+    // 避免不同质量会话互相覆盖（低质量降到 4Mbps 后不能被另一条拉回 16Mbps）。
+    const quint32 applyKbps = groupTargetBitrate(g, current);
     {
         QMutexLocker lock(&g->mutex);
-        for (StreamSender* s : g->senders) s->updateBitrate(current);
+        for (StreamSender* s : g->senders) s->updateBitrate(applyKbps);
     }
-    g->encoder->setBitrate(current);
+    if (g->encoder) g->encoder->setBitrate(applyKbps);
 
     // 低码率下 IDR 相对带宽更贵（150KB 在 2Mbps 下要 0.6s）：拉长时间驱动 IDR，
     // 把带宽还给 P 帧；恢复高码率后再放回 1s，保证丢关键帧后的恢复速度。
@@ -1733,7 +1879,7 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
         QMutexLocker lock(&g->mutex);
         if (g->idrIntervalMs != wantIdrMs) {
             g->idrIntervalMs = wantIdrMs;
-            g->encoder->setKeyframeIntervalMs(wantIdrMs);
+            if (g->encoder) g->encoder->setKeyframeIntervalMs(wantIdrMs);
         }
     }
     qCInfo(lcOrchestrator).noquote()
@@ -1744,6 +1890,586 @@ void SessionOrchestrator::applyQos(ControlSession* session, const SessionStats& 
                .arg(current)
                .arg(cfg.bitrateKbps)
                .arg(wantIdrMs);
+}
+
+// ---------------------------------------------------------------- ABR V2 辅助
+/** 按分辨率地板码率（契约 §6.4 沿用现有档位；1080p=2000 / 1440p=4000 / 4K=8000）。 */
+quint32 SessionOrchestrator::bitrateFloorFor(const StreamConfig& cfg) {
+    return cfg.height >= 2160 ? 8000u
+         : cfg.height >= 1440 ? 4000u
+         : cfg.height >= 1080 ? 2000u
+         : (cfg.height >= 720 ? 1200u : 800u);
+}
+
+/** STATS_FAST 18B payload（小端，契约 §3）：loss u16 | lost u32 | recv u32 |
+ *  jitter u16 | trend i16 | decode u16 | buffer u16。rttMs 用 decodeMs 同字段近似无——
+ *  payload 不含 rtt，返回 rttMs=0（调用方以 sender 内部默认 10ms 兜底）。 */
+bool SessionOrchestrator::parseStatsFastPayload(const QByteArray& payload, quint32* lossPermille,
+                                                qint32* trendDelayMs, quint32* decodeMs,
+                                                quint32* rttMs) {
+    if (lossPermille) *lossPermille = 0;
+    if (trendDelayMs) *trendDelayMs = 0;
+    if (decodeMs) *decodeMs = 0;
+    if (rttMs) *rttMs = 0;
+    if (payload.size() < 18) return false;  // V1 空载荷 / 不足 18B 忽略
+    auto rd16 = [&payload](int off) {
+        return quint16(quint8(payload.at(off)) | (quint8(payload.at(off + 1)) << 8));
+    };
+    auto rd32 = [&payload](int off) {
+        return quint32(quint8(payload.at(off))) |
+               (quint32(quint8(payload.at(off + 1))) << 8) |
+               (quint32(quint8(payload.at(off + 2))) << 16) |
+               (quint32(quint8(payload.at(off + 3))) << 24);
+    };
+    if (lossPermille) *lossPermille = rd16(0);
+    Q_UNUSED(rd32)  // interval_lost/recv(2..10) 诊断用，快速 ABR 只看 lossPermille/trend
+    {
+        const qint16 trend = qint16(rd16(12));
+        if (trendDelayMs) *trendDelayMs = trend;
+    }
+    if (decodeMs) *decodeMs = rd16(14);
+    return true;
+}
+
+void SessionOrchestrator::applyFastQos(ControlSession* session, quint32 lossPermille,
+                                       qint32 trendDelayMs) {
+    if (!session) return;
+    const quint32 sid = session->sessionId();
+    const StreamConfig cfg = m_sessionConfig.value(sid);
+    if (cfg.bitrateKbps == 0) return;
+    // 只对 STREAMING/DEGRADED 且协商为 V2 的会话生效（V1 线上行为不变）。
+    // Phase 枚举 Streaming=5 之后还有 Closing/Closed（6/7），不能用 `<` 比较：
+    // Closing 的会话不再接受快速降档（复核：phase() < Streaming 漏掉 6/7 的反向问题
+    // 不存在，但显式列白名单更不易错）。
+    const ControlSession::Phase phase = session->phase();
+    if (phase != ControlSession::Phase::Streaming) return;
+    if (session->protoVersion() < proto::kProtocolVersionV2) return;
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    SessionQosState& st = m_sessionQosState[sid];
+    // 阈值（契约 §6.4）：loss >= 150‰ 或 trend >= 40ms
+    if (lossPermille < 150 && !qosIsDelayOveruse(trendDelayMs, 40)) return;
+    if (now - st.lastFastDownMs < 500) return;  // 最小间隔 500ms
+    st.lastFastDownMs = now;
+
+    quint32 current = m_sessionBitrate.value(sid, cfg.bitrateKbps);
+    const quint32 floorKbps = bitrateFloorFor(cfg);
+    const quint32 target = std::max<quint32>(floorKbps, quint32(current * 0.75));
+    if (target >= current) return;
+    current = target;
+    m_sessionBitrate.insert(sid, current);
+    m_lastQosMs.insert(sid, now);
+
+    Group* g = groupOfSession(sid);
+    if (!g) return;
+    // P1-6：落地取组内活跃成员目标码率的最小值（与慢窗一致），避免一条会话的
+    // 快速降档覆盖另一条更高/更低的目标。
+    const quint32 applyKbps = groupTargetBitrate(g, current);
+    {
+        QMutexLocker lock(&g->mutex);
+        g->currentKbps = applyKbps;
+        for (StreamSender* s : g->senders) {
+            s->updateBitrate(applyKbps);
+            s->updateNetworkQuality(lossPermille, 0, trendDelayMs);
+        }
+    }
+    if (g->encoder) g->encoder->setBitrate(applyKbps);
+    qCInfo(lcOrchestrator).noquote()
+        << QStringLiteral("lsc.abr: STATS_FAST 快速降档 loss=%1‰ trend=%2ms → 码率 %3 kbps")
+               .arg(lossPermille).arg(trendDelayMs).arg(applyKbps);
+}
+
+/** 降级阶梯（契约 §6.4）：qosAction=2 降 fps（60→30 / 30→24，最低 24）；
+ *  qosAction=3 降一档分辨率 3840→2560→1920→1280（高度同比例，16 对齐）。
+ *  fps 档：60→30→24（每触发一次降一档，允许连续降档直到 24），随后进分辨率档。
+ *  返回是否发生了降级（调用方据此同步 m_sessionConfig 等 ABR 状态）。 */
+bool SessionOrchestrator::degradeGroup(Group* g, quint8 qosAction, qint64 nowMs) {
+    if (!g) return false;
+    StreamConfig newCfg;
+    bool changed = false;
+    int newLevel = 0;
+    quint32 newBase = 0;
+    {
+        QMutexLocker lock(&g->mutex);
+        if (g->lastDegradeMs != 0 && nowMs - g->lastDegradeMs < 5000) return false;  // 降档节流 5s
+        newCfg = g->config;
+        if (qosAction == 2 && newCfg.fps > 24) {
+            // fps 档：60→30→24（每档减半/到 24 停），不受 degradedLevel 限制
+            newCfg.fps = quint8(std::max<int>(24, newCfg.fps >= 60 ? 30 : 24));
+            changed = true;
+        } else if (qosAction == 3 || newCfg.fps <= 24) {
+            // 分辨率档（fps 已最低或显式要求降分辨率）
+            static const QSize ladder[] = {{3840, 2160}, {2560, 1440}, {1920, 1080}, {1280, 720}};
+            int idx = 3;
+            for (int i = 0; i < 4; ++i) {
+                if (newCfg.width >= ladder[i].width() && newCfg.height >= ladder[i].height()) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx + 1 < 4) {
+                newCfg.width = quint16(int(ladder[idx + 1].width()) & ~15);   // 16 对齐
+                newCfg.height = quint16(int(ladder[idx + 1].height()) & ~15);
+                changed = true;
+            }
+        }
+        if (!changed) return false;
+        newCfg.qosAction = qosAction == 2 ? 2 : 3;
+        // 重建/广播用降下来的目标码率（当前 ABR 值），不是用户原始码率（契约 §6.4）
+        const quint32 currentTarget = g->currentKbps;
+        newCfg.bitrateKbps = std::max<quint32>(bitrateFloorFor(newCfg),
+                                               std::min<quint32>(currentTarget, newCfg.bitrateKbps));
+        newLevel = qosAction == 2 ? std::max(g->degradedLevel, 1) : 2;
+        newBase = std::max<quint32>(bitrateFloorFor(newCfg),
+                                    std::min<quint32>(g->baseBitrate, newCfg.bitrateKbps));
+        g->degradedLevel = newLevel;
+        g->lastDegradeMs = nowMs;
+        g->lastRecoverMs = 0;  // 降档后干净窗重新计时
+        g->config = newCfg;
+        g->baseBitrate = newBase;
+    }
+    qCInfo(lcOrchestrator).noquote()
+        << QStringLiteral("lsc.abr: 降级阶梯 qosAction=%1 → %2x%3@%4 %5kbps")
+               .arg(qosAction)
+               .arg(newCfg.width).arg(newCfg.height).arg(newCfg.fps)
+               .arg(newCfg.bitrateKbps);
+    restartGroupEncoder(g, newCfg, qosAction == 2 ? "degrade_fps" : "degrade_resolution");
+    return true;
+}
+
+/** 逐级回升（契约 §6.4）：连续 ≥15s 干净（窗口 loss<=10‰ 且本地无丢帧）先回分辨率
+ *  再回 fps（严格按 3840→2560→1920→1280 阶梯回一档 / fps×2 回一档），每次回升
+ *  间隔 ≥15s，不超过 userBaseConfig。返回是否发生了回升。 */
+bool SessionOrchestrator::maybeRecoverGroup(Group* g, quint32 windowLossPermille,
+                                            bool localDropThisWindow, qint64 nowMs) {
+    if (!g) return false;
+    StreamConfig newCfg;
+    quint8 qosAction = 0;
+    {
+        QMutexLocker lock(&g->mutex);
+        if (g->degradedLevel == 0) return false;
+        // 判据：本 2s 窗的 loss 与本地丢弃都要干净（单样本 loss 与窗口可能矛盾）
+        const bool clean = windowLossPermille <= 10 && !localDropThisWindow;
+        if (!clean) {
+            g->lastRecoverMs = 0;  // 干净窗重新计时
+            return false;
+        }
+        if (g->lastRecoverMs == 0) {
+            g->lastRecoverMs = nowMs;
+            return false;
+        }
+        if (nowMs - g->lastRecoverMs < 15000) return false;
+        if (nowMs - g->lastDegradeMs < 15000) return false;  // 每次回升间隔 ≥15s
+
+        newCfg = g->config;
+        // 先回分辨率（严格按阶梯上一档，向 userBaseConfig 方向），再回 fps
+        if (newCfg.width < g->userBaseConfig.width || newCfg.height < g->userBaseConfig.height) {
+            static const QSize ladder[] = {{3840, 2160}, {2560, 1440}, {1920, 1080}, {1280, 720}};
+            int idx = 3;
+            for (int i = 0; i < 4; ++i) {
+                if (newCfg.width >= ladder[i].width() && newCfg.height >= ladder[i].height()) {
+                    idx = i;
+                    break;
+                }
+            }
+            // 目标档：阶梯上一档，但不超过用户基准档
+            int targetIdx = idx - 1;
+            while (targetIdx > 0 &&
+                   (ladder[targetIdx].width() > g->userBaseConfig.width ||
+                    ladder[targetIdx].height() > g->userBaseConfig.height)) {
+                --targetIdx;
+            }
+            if (targetIdx >= 0 && targetIdx < idx) {
+                newCfg.width = quint16(int(ladder[targetIdx].width()) & ~15);
+                newCfg.height = quint16(int(ladder[targetIdx].height()) & ~15);
+                qosAction = 3;
+            }
+        }
+        if (qosAction == 0 && newCfg.fps < g->userBaseConfig.fps) {
+            newCfg.fps = quint8(std::min<int>(g->userBaseConfig.fps,
+                                              std::max<int>(24, int(newCfg.fps) * 2)));
+            qosAction = 2;
+        }
+        if (qosAction == 0) {
+            // 已完全回到用户配置：清降级状态（码率继续按原 ABR 上限回升）
+            g->degradedLevel = 0;
+            g->lastRecoverMs = 0;
+            return false;
+        }
+        newCfg.qosAction = qosAction;
+        newCfg.bitrateKbps = std::max<quint32>(
+            bitrateFloorFor(newCfg), std::min<quint32>(g->currentKbps, newCfg.bitrateKbps));
+        g->lastRecoverMs = nowMs;
+        g->config = newCfg;
+        if (qosAction == 3) {
+            // 分辨率已回一档；fps 可能仍是降的（保持降级态直到 fps 也回满）
+            g->degradedLevel = newCfg.fps < g->userBaseConfig.fps ? 1 : 0;
+        } else {
+            g->degradedLevel = 0;
+        }
+        // 码率上限随新档位放宽（地板抬高），后续 ABR 可按新上限回升
+        g->baseBitrate = std::max<quint32>(
+            g->baseBitrate, std::min<quint32>(g->userBaseConfig.bitrateKbps, newCfg.bitrateKbps * 2));
+        g->lastDegradeMs = nowMs;  // 复用节流：回升后 5s 内不再降
+    }
+    qCInfo(lcOrchestrator).noquote()
+        << QStringLiteral("lsc.abr: 链路干净 15s，回升 qosAction=%1 → %2x%3@%4 %5kbps")
+               .arg(qosAction).arg(newCfg.width).arg(newCfg.height).arg(newCfg.fps)
+               .arg(newCfg.bitrateKbps);
+    restartGroupEncoder(g, newCfg, "recover");
+    return true;
+}
+
+/** P0-1 "码率不生效"自愈（契约 §6.4）：实测输出 > 目标×1.35 且伴随丢包/本地丢弃，
+ *  连续 3 个 2s 周期 → 第 1 次重新 setBitrate；再持续 3s → 重建编码器
+ *  （HEVC 且**全部**成员支持 H264 时切 H264 绕开有缺陷的 HEVC MFT）。
+ *  重建上限：累计 2 次重建后不再触发（避免无限重建循环）。 */
+void SessionOrchestrator::checkEncoderBitrateHealth(Group* g, quint32 sid, quint32 targetKbps,
+                                                    quint32 lossPermille, quint64 windowDropped,
+                                                    quint32 localDropPermille, qint64 nowMs) {
+    if (!g || !g->encoder || targetKbps == 0) return;
+    if (g->encoderRebuilds.load(std::memory_order_relaxed) >= 2) return;  // 重建上限 2 次
+    const quint32 measured = g->measuredEncodeKbps.load(std::memory_order_relaxed);
+    if (measured == 0) return;
+    // 只有伴随拥塞证据时才判定"码率没生效"：静止桌面低输出不是故障。
+    // 本地丢弃用**本窗口增量**（localDropPermille 由调用方按增量计算），
+    // 累计值 >0 会把历史上的一次丢弃永久当成证据。
+    const bool congestion = lossPermille >= 80;
+    const bool localDrop = windowDropped > 0 || localDropPermille >= 80;
+    if (!(measured > targetKbps * 135 / 100 && (congestion || localDrop))) return;
+    SessionQosState& st = m_sessionQosState[sid];
+    ++st.encodeOveruseCycles;
+    if (st.encodeOveruseCycles < 3) return;
+    st.encodeOveruseCycles = 0;
+    if (st.encoderBitrateResetMs == 0 || nowMs - st.encoderBitrateResetMs > 30000) {
+        // 第 1 级：重新 setBitrate（希望编码器 MFT 只是丢了一次设置）
+        st.encoderBitrateResetMs = nowMs;
+        g->encoder->setBitrate(targetKbps);
+        const quint32 restarts = quint32(g->bitrateRestarts.fetch_add(1) + 1);
+        qCWarning(lcOrchestrator).noquote()
+            << QStringLiteral("lsc.abr: 编码器实测 %1kbps > 目标 %2kbps ×1.35，"
+                              "第 %3 次重新 setBitrate")
+                   .arg(measured).arg(targetKbps).arg(restarts);
+        return;
+    }
+    // 第 2 级：3s 后仍不生效 → 重建编码器（HEVC 缺陷 MFT 时切 H264）
+    const qint64 lastReset = st.encoderBitrateResetMs;
+    if (nowMs - lastReset < 3000) return;
+    st.encoderBitrateResetMs = 0;
+    StreamConfig newCfg;
+    bool switchCodec = false;
+    {
+        QMutexLocker lock(&g->mutex);
+        newCfg = g->config;
+        newCfg.bitrateKbps = std::max(bitrateFloorFor(newCfg), quint32(targetKbps));
+        // caps 读取不能在锁内再调 sessionSupportsH264（它也加 g->mutex）→ 自死锁；
+        // 这里复制成员列表后在锁外判断。
+        const QVector<ControlSession*> members = g->members;
+        lock.unlock();
+        switchCodec = newCfg.codec == Codec::H265 && allMembersSupportH264(members);
+        if (switchCodec) newCfg.codec = Codec::H264;
+    }
+    const quint32 rebuilds = quint32(g->encoderRebuilds.fetch_add(1) + 1);
+    qCWarning(lcOrchestrator).noquote()
+        << QStringLiteral("lsc.abr: 码率不生效（实测 %1 ≫ 目标 %2）第 %3 级恢复 → "
+                          "重建编码器%4")
+               .arg(measured).arg(targetKbps).arg(rebuilds)
+               .arg(switchCodec ? QStringLiteral(" 并切 H264") : QString());
+    restartGroupEncoder(g, newCfg, switchCodec ? "bitrate_hevc_fallback" : "bitrate_rebuild");
+}
+
+/** 全部成员支持 H264 解码（切 codec 前置检查；旧端 caps=0 视为支持）。
+ *  注意：调用方不得持有 g->mutex（本函数不加锁，members 为已复制的快照）。 */
+bool SessionOrchestrator::allMembersSupportH264(const QVector<ControlSession*>& members) const {
+    if (members.isEmpty()) return false;
+    for (ControlSession* s : members) {
+        if (!s) continue;
+        const quint64 caps = s->clientCaps();
+        if (caps == 0) continue;  // 旧端默认 H264（协议 §12：TV 恒有硬 H264）
+        if ((caps & quint64(proto::caps::kH264Dec)) == 0) return false;
+    }
+    return true;
+}
+
+/** 把 Group 的当前配置同步进组内每个成员的 m_sessionConfig（降级/回升重建后调用），
+ *  让 applyQos 的地板/帧预算/码率上限按新档位计算。码率用 g->currentKbps（降下来的目标值）。 */
+void SessionOrchestrator::syncSessionConfigFromGroup(Group* group) {
+    if (!group) return;
+    StreamConfig cfg;
+    quint32 kbps = 0;
+    {
+        QMutexLocker lock(&group->mutex);
+        cfg = group->config;
+        kbps = group->currentKbps;
+    }
+    cfg.bitrateKbps = kbps > 0 ? kbps : cfg.bitrateKbps;
+    cfg.qosAction = 0;  // 会话配置本身不带降级标志（0x0079 只在下发的 ACK/START 里）
+    const QVector<ControlSession*> members = [group]() {
+        QMutexLocker lock(&group->mutex);
+        return group->members;
+    }();
+    for (ControlSession* s : members) {
+        if (s) m_sessionConfig.insert(s->sessionId(), cfg);
+    }
+}
+
+/** Group 编码器重建（降级阶梯 / 码率不生效自愈共用）。
+ *  线程安全要点（契约 §6.4）：
+ *  - stopWorker 是阻塞 join（最坏 3s），绝不能在持 group->mutex 时调用；
+ *  - group->encoder 指针的更换必须在 m_groupsMutex 下进行：采集线程 routeFrame
+ *    在 m_groupsMutex 下读该指针并 enqueue，锁外换指针会与它竞态（读 nullptr
+ *    后解引用或对 deleteLater 对象 enqueue）；旧 destroyGroup 因先从 m_groups
+ *    摘除而安全，重建必须保持同一不变量；
+ *  - stopWorker 超时（返回时线程仍在跑）时不能 deleteLater 析构运行中的 QThread，
+ *    改为让其自然退出后自删（deleteLater 在线程 finished 后通过 finished 信号触发）。 */
+void SessionOrchestrator::restartGroupEncoder(Group* group, const StreamConfig& newCfg,
+                                              const char* reason) {
+    if (!group) return;
+
+    // 0) 同步 Group 当前配置并清空旧编码器 CONFIG 参数集缓存（防止切 HEVC→H264 后
+    //    首个 IDR 拼上旧 HEVC 的 VPS/SPS/PPS 导致接收端按错 mime 解码黑屏）。
+    {
+        QMutexLocker lock(&group->mutex);
+        group->config = newCfg;
+        group->lastConfig.clear();
+        group->baseBitrate = newCfg.bitrateKbps;
+        group->currentKbps = newCfg.bitrateKbps;
+    }
+
+    // 1) 先把采集源输出尺寸/fps 切到 newCfg（MfEncoder 输入按 m_config.width/height 读取，
+    //    采集仍输出旧尺寸会花屏/失败）。内部加锁设置 pending 参数，在采集线程安全生效，
+    //    无需停采集（避免持锁 join 采集线程的死锁）。
+    if (m_capture) {
+        m_capture->updateSourceGeometry(group->captureKey, int(newCfg.width), int(newCfg.height),
+                                        int(newCfg.fps));
+    }
+
+    EncoderWorker* oldEncoder = nullptr;
+    {
+        QMutexLocker lock(&m_groupsMutex);
+        oldEncoder = group->encoder;
+        group->encoder = nullptr;  // 采集线程立刻看不到旧指针（routeFrame 早退）
+    }
+    if (oldEncoder) {
+        disconnect(oldEncoder, nullptr, this, nullptr);
+        oldEncoder->stopWorker();
+        if (oldEncoder->isRunning()) {
+            // 3s 内未退出：不能析构运行中的 QThread（Qt 告警/崩溃风险）。
+            // 挂 QThread::finished → deleteLater，线程自然退出后在事件循环里自删；
+            // 期间它已不再被 routeFrame/enqueue 引用（指针已换）。
+            QObject::connect(oldEncoder, &QThread::finished, oldEncoder,
+                             &QObject::deleteLater);
+        } else {
+            oldEncoder->deleteLater();
+        }
+    }
+
+    // 2) 用新配置新建 EncoderWorker；码率用 newCfg（degradeGroup 已写入降下来的目标值）
+    EncoderConfig encCfg;
+    encCfg.codec = newCfg.codec == Codec::Auto ? Codec::H264 : newCfg.codec;
+    // 采集分辨率跟随 target 配置（resolveCaptureConfig 按 config 宽高缩放），直接沿用 newCfg
+    encCfg.width = newCfg.width;
+    encCfg.height = newCfg.height;
+    encCfg.fps = newCfg.fps;
+    encCfg.bitrateKbps = newCfg.bitrateKbps;
+    encCfg.gopMs = newCfg.gopMs;
+    encCfg.rc = newCfg.rc;
+    encCfg.quality = newCfg.quality;
+    {
+        bool ok = false;
+        const int overrideMs = qEnvironmentVariableIntValue("LSC_KEYFRAME_INTERVAL_MS", &ok);
+        if (ok && overrideMs >= 100 && overrideMs <= 10000) {
+            encCfg.keyframeIntervalMs = quint16(overrideMs);
+        }
+    }
+    auto* encoder = new EncoderWorker(encCfg, EncoderBackend::Auto, m_encoderManager.get(), this);
+    {
+        QMutexLocker lock(&m_groupsMutex);
+        group->encoder = encoder;  // routeFrame 从此刻起路由到新编码器
+    }
+    // 编码器复位 P0-1 采样：旧样本会在下个周期立刻再次触发（复核 M9）
+    group->encodeSampleMs.store(0, std::memory_order_relaxed);
+    group->encodeWindowBytes.store(0, std::memory_order_relaxed);
+    group->measuredEncodeKbps.store(0, std::memory_order_relaxed);
+    connectEncoderSignals(group, encoder, reason);
+    // 现有 senders 的 keyframeRequested 直接连的是旧 encoder 对象，换新编码器后必须重连
+    // （复核 M11），否则重建后 TV 的 KEYFRAME_REQ 不再触发 IDR。
+    {
+        QMutexLocker lock(&group->mutex);
+        for (auto it = group->senders.begin(); it != group->senders.end(); ++it) {
+            // sender 的旧连接指向旧 encoder（已断开），先按 receiver 断开保险再连到新 encoder，
+            // 避免旧 encoder 已退出但信号仍在时重复触发 requestKeyframe
+            QObject::disconnect(it.value(), &StreamSender::keyframeRequested, nullptr, nullptr);
+            QObject::connect(it.value(), &StreamSender::keyframeRequested, encoder,
+                             &EncoderWorker::requestKeyframe, Qt::DirectConnection);
+        }
+    }
+    encoder->start();
+
+    // 3) 广播新配置 + 请求 IDR（TV 收到新 width/height/fps/qos_action 时重建解码器）
+    broadcastStreamConfigToGroup(group, newCfg, newCfg.qosAction);
+    {
+        QMutexLocker lock(&group->mutex);
+        group->idrIntervalMs =
+            newCfg.bitrateKbps < 2500 ? quint16(3000) : (newCfg.bitrateKbps < 4500 ? quint16(2000) : quint16(1000));
+    }
+    requestKeyframeBurstForGroup(group);
+    qCInfo(lcOrchestrator).noquote()
+        << QStringLiteral("lsc.abr: 编码器已按 %1x%2@%3 %4kbps %5 重建（原因 %6）")
+               .arg(newCfg.width).arg(newCfg.height).arg(newCfg.fps)
+               .arg(newCfg.bitrateKbps).arg(toString(newCfg.codec)).arg(QString::fromLatin1(reason));
+}
+
+/** 信号连接独立出来：createGroup 与 restartGroupEncoder 共用（保持原有全部语义）。 */
+void SessionOrchestrator::connectEncoderSignals(Group* group, EncoderWorker* encoder,
+                                                const char* reason) {
+    const QString groupKey = group->key;
+    connect(encoder, &EncoderWorker::encoded, this,
+            [group](const EncodedPacket& packet) {
+                // 在编码线程直接 fan-out（StreamSender::enqueue 线程安全）
+                QMutexLocker lock(&group->mutex);
+                if (packet.configPacket) group->lastConfig = packet.config;
+                EncodedPacket cfg;
+                const bool withConfig = !packet.configPacket && packet.keyframe &&
+                                        !group->lastConfig.isEmpty();
+                if (withConfig) {
+                    cfg.data = group->lastConfig;  // fragmentAndSeal 发送 packet.data
+                    cfg.config = group->lastConfig;
+                    cfg.configPacket = true;
+                    cfg.keyframe = true;
+                    cfg.frameId = 0;  // CONFIG 保留 frameId（见 createGroup 注释）
+                    cfg.ptsUs = packet.ptsUs;
+                    cfg.width = packet.width;
+                    cfg.height = packet.height;
+                    cfg.codec = packet.codec;
+                }
+                for (StreamSender* s : group->senders) {
+                    if (withConfig) s->enqueue(cfg);
+                    s->enqueue(packet);
+                }
+            },
+            Qt::DirectConnection);
+    // P0-1 实测输出统计：与 createGroup 相同的 1s 桶逻辑
+    connect(encoder, &EncoderWorker::encoded, this,
+            [group](const EncodedPacket& packet) {
+                if (packet.configPacket) return;
+                const quint64 bytes = quint64(packet.data.size());
+                group->encodeWindowBytes.fetch_add(bytes, std::memory_order_relaxed);
+                const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+                const qint64 startMs = group->encodeSampleMs.load(std::memory_order_relaxed);
+                if (startMs == 0) {
+                    qint64 expected = 0;
+                    group->encodeSampleMs.compare_exchange_strong(expected, nowMs,
+                                                                  std::memory_order_relaxed);
+                    return;
+                }
+                if (nowMs - startMs >= 1000) {
+                    const quint64 win = group->encodeWindowBytes.exchange(0,
+                                                                          std::memory_order_relaxed);
+                    qint64 expected = startMs;
+                    if (group->encodeSampleMs.compare_exchange_strong(
+                            expected, nowMs, std::memory_order_relaxed)) {
+                        group->measuredEncodeKbps.store(
+                            quint32(win * 8 / 1000), std::memory_order_relaxed);
+                    }
+                }
+            },
+            Qt::DirectConnection);
+    connect(encoder, &EncoderWorker::opened, this,
+            [this, groupKey, reason](const EncoderInfo& info, const EncoderCapacity& capacity) {
+                Group* g = findGroup(groupKey);
+                if (!g) return;
+                m_capacity = capacity;
+                if (m_encoderManager && m_capacity.hwHevcVendor.isEmpty()) {
+                    m_capacity.hwHevcVendor =
+                        m_encoderManager->hardwareEncoderVendor(Codec::H265);
+                }
+                emit capacityChanged(m_capacity);
+                emit logMessage(QStringLiteral("编码会话就绪（%1 重建）：%2（%3）")
+                                    .arg(QString::fromLatin1(reason), info.backend, info.name));
+            });
+    connect(encoder, &EncoderWorker::openFailed, this,
+            [this, groupKey](quint16 code, const QString& text) {
+                Group* g = findGroup(groupKey);
+                if (!g) return;
+                for (ControlSession* s : g->members) {
+                    if (s) s->sendError(code, text);
+                }
+                emit logMessage(QStringLiteral("编码器打开失败：%1").arg(text));
+            });
+}
+
+/** requestKeyframeForGroup 的免节流变体：降级/重建后 TV 立刻需要 IDR 重建参考链。 */
+void SessionOrchestrator::requestKeyframeBurstForGroup(Group* group) {
+    if (!group || !group->encoder) return;
+    m_lastKeyframeReqMs.insert(group->key, QDateTime::currentMSecsSinceEpoch());
+    group->encoder->requestKeyframeBurst();
+    if (auto cfg = group->encoder->configData(); !cfg.isEmpty()) {
+        QMutexLocker lock(&group->mutex);
+        for (auto it = group->senders.begin(); it != group->senders.end(); ++it) {
+            it.value()->resendConfig(cfg);
+        }
+    }
+}
+
+/** 把新 StreamConfig 广播给组内全部成员：STREAM_CONFIG_ACK + STREAM_START（sessionTag +
+ *  新 config）。V2 会话写 statsIntervalMs=200（0x0076）与 qosAction（0x0079）；
+ *  V1 会话不写 0x0079（契约 §2：V1 会话无 qos_action，TV 不因它触发重建）、
+ *  也不写 0x0076。网络/加密工作在组锁外执行（复核：持组锁做 AES+socket write
+ *  会把 IO 放进临界区，回调重入时阻塞）。 */
+void SessionOrchestrator::broadcastStreamConfigToGroup(Group* group, const StreamConfig& newCfg,
+                                                       quint8 qosAction) {
+    if (!group || !m_control) return;
+    struct Outgoing {
+        ControlSession* session = nullptr;
+        QByteArray startBody;
+        QByteArray ackBody;
+    };
+    QVector<Outgoing> outgoing;
+    {
+        QMutexLocker lock(&group->mutex);
+        for (ControlSession* s : group->members) {
+            if (!s) continue;
+            const bool isV2 = s->protoVersion() >= proto::kProtocolVersionV2;
+            StreamConfig perSession = newCfg;
+            perSession.qosAction = isV2 ? qosAction : 0;  // V1 不写 0x0079
+            perSession.statsIntervalMs = isV2 ? 200 : 500;
+            Outgoing o;
+            o.session = s;
+            {
+                proto::TlvWriter w;
+                w.addU32(proto::Tag::SessionTag, s->sessionTag());
+                o.startBody = w.take();
+            }
+            o.startBody.append(proto::encodeStreamConfig(perSession));
+            o.ackBody = proto::encodeStreamConfigAck(perSession, 0, QString());
+            outgoing.append(o);
+        }
+    }
+    // 锁外逐个发送（sealControl 含 AES + socket write）
+    for (const Outgoing& o : outgoing) {
+        if (!o.session) continue;
+        o.session->sendControl(proto::MsgType::StreamStart, o.startBody);
+        o.session->sendControl(proto::MsgType::StreamConfigAck, o.ackBody);
+    }
+}
+
+/** 多会话共享 Group（P1-6）：落地码率取组内所有活跃成员目标码率的最小值，
+ *  避免不同质量的会话互相覆盖（低质量会话降到 4Mbps 后不能被高质量会话拉回 16Mbps）。 */
+quint32 SessionOrchestrator::groupTargetBitrate(Group* group, quint32 fallbackKbps) const {
+    if (!group) return fallbackKbps;
+    quint32 minKbps = 0;
+    {
+        QMutexLocker lock(&group->mutex);
+        for (ControlSession* s : group->members) {
+            if (!s) continue;
+            const quint32 sid = s->sessionId();
+            const quint32 target = m_sessionBitrate.value(
+                sid, m_sessionConfig.value(sid).bitrateKbps);
+            if (target > 0 && (minKbps == 0 || target < minKbps)) minKbps = target;
+        }
+    }
+    return minKbps > 0 ? minKbps : fallbackKbps;
 }
 
 void SessionOrchestrator::requestKeyframeForGroup(Group* group, quint8 reason, const char* via) {
@@ -1846,6 +2572,7 @@ SessionOrchestrator::Group* SessionOrchestrator::createGroup(const ScreenTarget&
     group->monitorPath = cfg.monitorPath;
     group->displayId = cfg.displayId;
     group->config = target.config;
+    group->userBaseConfig = target.config;  // 降级阶梯的回升上限（契约 §6.4）
     group->baseBitrate = target.config.bitrateKbps;
 
     EncoderConfig encCfg;
@@ -1883,6 +2610,7 @@ SessionOrchestrator::Group* SessionOrchestrator::createGroup(const ScreenTarget&
                 const bool withConfig = !packet.configPacket && packet.keyframe &&
                                         !group->lastConfig.isEmpty();
                 if (withConfig) {
+                    cfg.data = group->lastConfig;  // fragmentAndSeal 发送 packet.data
                     cfg.config = group->lastConfig;
                     cfg.configPacket = true;
                     cfg.keyframe = true;
@@ -1899,6 +2627,35 @@ SessionOrchestrator::Group* SessionOrchestrator::createGroup(const ScreenTarget&
                 for (StreamSender* s : group->senders) {
                     if (withConfig) s->enqueue(cfg);
                     s->enqueue(packet);
+                }
+            },
+            Qt::DirectConnection);
+    // P0-1 编码器实测输出：非 CONFIG 包字节按 1s 桶累计 → measuredEncodeKbps（atomic）。
+    // encoded 是 DirectConnection（编码线程），回调本身无锁：Group 内三个 atomic 独立更新，
+    // 读取端最多读到旧一拍的样本，对"码率不生效"判据（1.35× 容差）足够。
+    connect(group->encoder, &EncoderWorker::encoded, this,
+            [group](const EncodedPacket& packet) {
+                if (packet.configPacket) return;
+                const quint64 bytes = quint64(packet.data.size());
+                group->encodeWindowBytes.fetch_add(bytes, std::memory_order_relaxed);
+                const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+                const qint64 startMs = group->encodeSampleMs.load(std::memory_order_relaxed);
+                if (startMs == 0) {
+                    qint64 expected = 0;
+                    group->encodeSampleMs.compare_exchange_strong(expected, nowMs,
+                                                                  std::memory_order_relaxed);
+                    return;
+                }
+                if (nowMs - startMs >= 1000) {
+                    const quint64 win = group->encodeWindowBytes.exchange(0,
+                                                                          std::memory_order_relaxed);
+                    qint64 expected = startMs;
+                    // 抢窗口：并发时只有一个线程结算这一拍
+                    if (group->encodeSampleMs.compare_exchange_strong(
+                            expected, nowMs, std::memory_order_relaxed)) {
+                        group->measuredEncodeKbps.store(
+                            quint32(win * 8 / 1000), std::memory_order_relaxed);
+                    }
                 }
             },
             Qt::DirectConnection);
@@ -2027,6 +2784,35 @@ void SessionOrchestrator::attachSession(Group* group, ControlSession* session) {
     cfg.keys = session->keys();
     cfg.bitrateKbps = group->baseBitrate;
     cfg.payloadType = payloadFor(group->config.codec);
+    // 协议 V2（契约 §9 冻结对接）：协商版本 >= 2 即启用 V2 媒体头 + FEC parity。
+    // V1 会话强制 protoVersion=1 / fecEnabled=false，线上字节与现状完全一致。
+    cfg.protoVersion = session->protoVersion() >= proto::kProtocolVersionV2
+                           ? proto::kProtocolVersionV2
+                           : proto::kProtocolVersion;
+    cfg.fecEnabled = session->protoVersion() >= proto::kProtocolVersionV2;
+    // P1-8 出口绑定：与会话 TCP 相同的本机地址（拿不到时留空走默认路由）
+    {
+        const QHostAddress peer = session->peerAddress();
+        if (peer.protocol() == QAbstractSocket::IPv4Protocol && !peer.isNull()) {
+            for (const QNetworkInterface& iface : QNetworkInterface::allInterfaces()) {
+                if (!(iface.flags() & QNetworkInterface::IsUp) ||
+                    (iface.flags() & QNetworkInterface::IsLoopBack)) continue;
+                for (const QNetworkAddressEntry& entry : iface.addressEntries()) {
+                    const QHostAddress local = entry.ip();
+                    if (local.protocol() != QAbstractSocket::IPv4Protocol || local.isLoopback())
+                        continue;
+                    // 同网段（/24）近似判定：本机地址与对端同属一个子网则绑定该地址
+                    const quint32 a = local.toIPv4Address();
+                    const quint32 b = peer.toIPv4Address();
+                    if ((a & 0xFFFFFF00u) == (b & 0xFFFFFF00u)) {
+                        cfg.localAddress = local;
+                        break;
+                    }
+                }
+                if (!cfg.localAddress.isNull()) break;
+            }
+        }
+    }
     // 4K / ≥30Mbps 会话关闭媒体加密（用户拍板：画质/帧率/流畅度优先）：
     // 控制通道仍加密+认证，媒体包不带加密标志，TV 端按标志直通。
     // LSC_ENCRYPT_MEDIA=1/0 可强制覆盖（测试用）。
@@ -2038,6 +2824,14 @@ void SessionOrchestrator::attachSession(Group* group, ControlSession* session) {
         qCInfo(lcOrchestrator).noquote()
             << QStringLiteral("lsc.tx: 高码率会话媒体明文传输（%1x%2 %3kbps，控制通道仍加密）")
                    .arg(group->config.width).arg(group->config.height).arg(group->baseBitrate);
+    }
+    if (cfg.protoVersion >= proto::kProtocolVersionV2) {
+        qCInfo(lcOrchestrator).noquote()
+            << QStringLiteral("lsc.tx: 会话 %1 协议 V2：媒体头 version=2 + FEC parity 开启%2")
+                   .arg(session->sessionId())
+                   .arg(cfg.localAddress.isNull()
+                            ? QString()
+                            : QStringLiteral("（出口绑定 %1）").arg(cfg.localAddress.toString()));
     }
 
     auto* sender = new StreamSender(cfg, this);
@@ -2080,6 +2874,13 @@ void SessionOrchestrator::attachSession(Group* group, ControlSession* session) {
 void SessionOrchestrator::detachSession(ControlSession* session) {
     if (!session) return;
     stopAudioForSession(session->sessionTag());
+    // 会话级 ABR/快速反馈状态随会话清掉：防跨 RESUME 残留（契约 §6.4 RESUME/detach）
+    const quint32 detachSid = session->sessionId();
+    m_lastStatsCounters.remove(detachSid);
+    m_lastSenderDroppedQueued.remove(detachSid);
+    m_qosWindows.remove(detachSid);
+    m_sessionQosState.remove(detachSid);
+    m_lastSenderThroughput.remove(detachSid);
     Group* group = nullptr;
     {
         QMutexLocker lock(&m_groupsMutex);
@@ -2208,6 +3009,14 @@ void SessionOrchestrator::routeFrame(const CapturedFrame& frame) {
     }
     Group* group = m_groupsByCaptureKey.value(frame.sourceKey, nullptr);
     if (!group || !group->encoder) return;
+    // 尺寸切换瞬间丢弃尚未完成缩放的旧尺寸残余帧：编码器输入按 m_config.width/height 读取
+    if (frame.width > 0 && frame.height > 0) {
+        const quint16 ew = group->config.width;
+        const quint16 eh = group->config.height;
+        if (ew > 0 && eh > 0 && (frame.width != int(ew) || frame.height != int(eh))) {
+            return;
+        }
+    }
     group->encoder->enqueue(frame);
 }
 

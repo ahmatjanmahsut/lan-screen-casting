@@ -33,7 +33,8 @@ Result<MediaHeader> MediaHeader::decode(ByteView data) {
     MediaHeader header;
     if (!reader.readU16(magic) || magic != kMediaMagic) return Status::BadMagic;
     if (!reader.readU8(header.version)) return Status::Truncated;
-    if (header.version != kProtocolVersion) return Status::BadVersion;
+    if (header.version != kProtocolVersion && header.version != kProtocolVersionV2)
+        return Status::BadVersion;
     if (!reader.readU8(header.flags)) return Status::Truncated;
     if (!reader.readU32(header.sessionTag)) return Status::Truncated;
     if (!reader.readU32(header.packetSeq)) return Status::Truncated;
@@ -55,8 +56,10 @@ Result<std::vector<MediaFragment>> fragmentFrame(std::uint32_t sessionTag,
                                                  std::uint32_t firstPacketSeq,
                                                  std::uint32_t frameId, PayloadType type,
                                                  std::uint8_t extraFlags, ByteView frame,
-                                                 std::uint32_t sendTsUs) {
+                                                 std::uint32_t sendTsUs, std::uint8_t version) {
     if (!isValidPayloadType(type)) return Status::BadType;
+    if (version != kProtocolVersion && version != kProtocolVersionV2)
+        return Status::BadVersion;
     if (frame.empty() || frame.size() > kMaxFrameBytes) return Status::OutOfRange;
     if ((extraFlags & ~(kMediaKeyframe | kMediaConfig)) != 0) return Status::OutOfRange;
 
@@ -72,7 +75,7 @@ Result<std::vector<MediaFragment>> fragmentFrame(std::uint32_t sessionTag,
         const std::size_t offset = i * kMaxFragmentPayload;
         const std::size_t length = std::min(kMaxFragmentPayload, frame.size() - offset);
         MediaFragment fragment;
-        fragment.header.version = kProtocolVersion;
+        fragment.header.version = version;
         fragment.header.flags = mediaFlagsWithPayloadType(
             static_cast<std::uint8_t>(extraFlags |
                                       (i + 1 == fragCount ? kMediaMarker : 0)),
@@ -92,11 +95,14 @@ Result<std::vector<MediaFragment>> fragmentFrame(std::uint32_t sessionTag,
 
 Result<MediaFragment> makeConfigPacket(std::uint32_t sessionTag, std::uint32_t packetSeq,
                                        std::uint32_t frameId, PayloadType type,
-                                       ByteView config, std::uint32_t sendTsUs) {
+                                       ByteView config, std::uint32_t sendTsUs,
+                                       std::uint8_t version) {
     if (!isValidPayloadType(type)) return Status::BadType;
+    if (version != kProtocolVersion && version != kProtocolVersionV2)
+        return Status::BadVersion;
     if (config.empty() || config.size() > kMaxFragmentPayload) return Status::OutOfRange;
     MediaFragment fragment;
-    fragment.header.version = kProtocolVersion;
+    fragment.header.version = version;
     fragment.header.flags =
         mediaFlagsWithPayloadType(kMediaConfig | kMediaKeyframe | kMediaMarker, type);
     fragment.header.sessionTag = sessionTag;
@@ -127,8 +133,13 @@ Result<Bytes> sealMediaPacket(const MediaHeader &header, ByteView plaintext, Byt
     sealed.flags = static_cast<std::uint8_t>(sealed.flags | kMediaEncrypted);
     const Bytes headerBytes = sealed.encode();
     const Bytes nonce = makeMediaNonce(salt4, sealed.packetSeq);
+    Bytes aad = headerBytes;
+    if (sealed.version >= 2) {
+        // V2：GCM AAD 掩掉 RETRANSMIT 位（线头仍保留真实 RETRANSMIT 位）。
+        aad[3] = static_cast<std::uint8_t>(aad[3] & ~static_cast<std::uint8_t>(kMediaRetransmit));
+    }
 
-    auto aead = crypto::aesGcmEncrypt(key, nonce, headerBytes, plaintext);
+    auto aead = crypto::aesGcmEncrypt(key, nonce, aad, plaintext);
     if (!aead.ok()) return aead.status();
 
     Bytes out;
@@ -152,7 +163,10 @@ Result<Bytes> openMediaPacket(ByteView datagram, ByteView key, ByteView salt4,
                                                 datagram.size() - kMediaHeaderSize - kGcmTagSize);
     const ByteView tag = datagram.subspan(datagram.size() - kGcmTagSize);
     const Bytes nonce = makeMediaNonce(salt4, header.value().packetSeq);
-    const ByteView aad = datagram.first(kMediaHeaderSize);
+    Bytes aad(datagram.begin(), datagram.begin() + static_cast<std::ptrdiff_t>(kMediaHeaderSize));
+    if (header.value().version >= 2) {
+        aad[3] = static_cast<std::uint8_t>(aad[3] & ~static_cast<std::uint8_t>(kMediaRetransmit));
+    }
 
     auto plaintext = crypto::aesGcmDecrypt(key, nonce, aad, ciphertext, tag);
     if (!plaintext.ok()) return plaintext.status();

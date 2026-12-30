@@ -18,6 +18,9 @@ inline constexpr std::uint16_t kFeedbackMagic = 0x4C46;     // "LF"
 inline constexpr std::uint32_t kDiscoveryMagic = 0x4C534431;  // "LSD1"
 
 inline constexpr std::uint8_t kProtocolVersion = 1;
+inline constexpr std::uint8_t kProtocolVersionV2 = 2;
+inline constexpr std::uint8_t kProtocolVersionMin = 1;
+inline constexpr std::uint8_t kProtocolVersionMax = 2;
 
 // 协议默认端口（实际端口以发现通告为准，见 spec/ports.md）。
 inline constexpr std::uint16_t kDefaultControlPort = 47821;
@@ -190,6 +193,9 @@ enum class Tag : std::uint16_t {
     T1Us = 0x0073,
     T2Us = 0x0074,
     ClipboardMode = 0x0075,
+    StatsIntervalMs = 0x0076,
+    EncoderOutKbps = 0x0077,
+    QosAction = 0x0079,
 };
 
 // ---------- 枚举 ----------
@@ -270,6 +276,7 @@ inline constexpr std::uint64_t kCapMultiTarget = 1ull << 13;
 inline constexpr std::uint64_t kCapHdr10 = 1ull << 14;
 inline constexpr std::uint64_t kCap10BitDec = 1ull << 15;
 inline constexpr std::uint64_t kCapPinPairing = 1ull << 16;
+inline constexpr std::uint64_t kCapV2Features = 1ull << 17;
 
 // ---------- 消息结构 ----------
 
@@ -353,6 +360,8 @@ struct StreamConfig {
     bool audio = false;
     ScaleMode scale = ScaleMode::Fit;
     std::uint16_t rotation = 0;
+    std::uint16_t statsIntervalMs = 500;
+    std::uint8_t qosAction = 0;
 };
 
 struct StreamConfigAck {
@@ -405,6 +414,7 @@ struct StatsSnapshot {
     std::uint16_t queueMs = 0;
     std::uint16_t rttMs = 0;
     std::uint32_t lostPackets = 0;
+    std::uint32_t encoderOutKbps = 0;
 };
 
 struct InputEvent {

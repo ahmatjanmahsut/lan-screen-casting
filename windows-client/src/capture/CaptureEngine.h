@@ -51,6 +51,8 @@ public:
     Backend backendFor(const QString& sourceKey) const;
 
     bool startMonitor(const DxgiDisplaySource::Config& cfg);
+    // 动态调整运行中采集源的输出尺寸/帧率（不重启采集线程；更新 entry->cfg 使后端回退也沿用新尺寸）
+    bool updateSourceGeometry(const QString& sourceKey, int outWidth, int outHeight, int fps);
     void stopMonitor(const QString& sourceKey);
     void stopMonitorPath(const QString& monitorPath);  // 停止该显示器的所有采集源
     void stopAll();

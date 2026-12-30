@@ -445,6 +445,28 @@ bool CaptureEngine::startMonitor(const DxgiDisplaySource::Config& cfg) {
     return true;
 }
 
+bool CaptureEngine::updateSourceGeometry(const QString& sourceKey, int outWidth, int outHeight, int fps) {
+    auto it = m_entries.find(sourceKey);
+    if (it == m_entries.end() || !it.value()) return false;
+    SourceEntry* entry = it.value();
+    const int w = std::max(16, outWidth & ~1);
+    const int h = std::max(16, outHeight & ~1);
+    const int f = std::max(1, std::min(120, fps));
+    entry->cfg.outWidth = w;
+    entry->cfg.outHeight = h;
+    entry->cfg.fps = f;
+    if (entry->dxgi) {
+        entry->dxgi->setOutputSize(w, h);
+        entry->dxgi->setFps(f);
+    }
+    if (entry->gdi) {
+        entry->gdi->setOutputSize(w, h);
+        entry->gdi->setFps(f);
+    }
+    qCInfo(lcCapture) << "动态调整采集输出尺寸" << sourceKey << "→" << w << "x" << h << "@" << f;
+    return true;
+}
+
 void CaptureEngine::stopMonitor(const QString& sourceKey) {
     auto it = m_entries.find(sourceKey);
     if (it == m_entries.end()) return;

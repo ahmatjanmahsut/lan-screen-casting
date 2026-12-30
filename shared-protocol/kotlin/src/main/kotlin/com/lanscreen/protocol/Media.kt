@@ -8,6 +8,7 @@ object MediaFlag {
     const val RETRANSMIT = 0x08
     const val ENCRYPTED = 0x10
     const val PAYLOAD_TYPE_SHIFT = 5
+    const val FEC = 0x80
 }
 
 enum class PayloadType(val code: Int) {
@@ -29,10 +30,10 @@ object Media {
     const val FRAME_ASSEMBLER_WINDOW = 64
 
     fun withPayloadType(flags: Int, type: PayloadType): Int =
-        (flags and 0x1F) or (type.code shl MediaFlag.PAYLOAD_TYPE_SHIFT)
+        (flags and 0x9F) or (type.code shl MediaFlag.PAYLOAD_TYPE_SHIFT)
 
     fun payloadType(flags: Int): PayloadType? =
-        PayloadType.fromCode((flags shr MediaFlag.PAYLOAD_TYPE_SHIFT) and 0x07)
+        PayloadType.fromCode((flags shr MediaFlag.PAYLOAD_TYPE_SHIFT) and 0x03)
 }
 
 data class MediaHeader(
@@ -50,6 +51,7 @@ data class MediaHeader(
     val marker: Boolean get() = (flags and MediaFlag.MARKER) != 0
     val retransmit: Boolean get() = (flags and MediaFlag.RETRANSMIT) != 0
     val encrypted: Boolean get() = (flags and MediaFlag.ENCRYPTED) != 0
+    val fec: Boolean get() = (flags and MediaFlag.FEC) != 0
     val payloadType: PayloadType? get() = Media.payloadType(flags)
 
     fun encode(): ByteArray {
@@ -72,7 +74,9 @@ data class MediaHeader(
             val reader = ByteReader(data)
             if (reader.u16() != Protocol.MEDIA_MAGIC) fail(Status.BAD_MAGIC)
             val version = reader.u8()
-            if (version != Protocol.VERSION) fail(Status.BAD_VERSION)
+            if (version != Protocol.PROTO_V1 && version != Protocol.PROTO_V2) {
+                fail(Status.BAD_VERSION)
+            }
             val flags = reader.u8()
             val header = MediaHeader(
                 flags = flags,
@@ -104,9 +108,11 @@ fun fragmentFrame(
     extraFlags: Int,
     frame: ByteArray,
     sendTsUs: Long,
+    version: Int = Protocol.VERSION,
 ): List<MediaFragment> {
     if (frame.isEmpty() || frame.size > Media.MAX_FRAME_BYTES) fail(Status.OUT_OF_RANGE)
     if (extraFlags and (MediaFlag.KEYFRAME or MediaFlag.CONFIG).inv() != 0) fail(Status.OUT_OF_RANGE)
+    if (version != Protocol.PROTO_V1 && version != Protocol.PROTO_V2) fail(Status.BAD_VERSION)
 
     val fragCount = (frame.size + Media.MAX_FRAGMENT_PAYLOAD - 1) / Media.MAX_FRAGMENT_PAYLOAD
     if (fragCount == 0 || fragCount > Media.MAX_FRAG_COUNT) fail(Status.OUT_OF_RANGE)
@@ -130,6 +136,7 @@ fun fragmentFrame(
                     fragIndex = index,
                     fragCount = fragCount,
                     sendTsUs = sendTsUs,
+                    version = version,
                 ),
                 frame.copyOfRange(offset, offset + length),
             ),
@@ -146,16 +153,21 @@ fun makeConfigPacket(
     type: PayloadType,
     config: ByteArray,
     sendTsUs: Long,
+    version: Int = Protocol.VERSION,
 ): MediaFragment {
     if (config.isEmpty() || config.size > Media.MAX_FRAGMENT_PAYLOAD) fail(Status.OUT_OF_RANGE)
+    if (version != Protocol.PROTO_V1 && version != Protocol.PROTO_V2) fail(Status.BAD_VERSION)
     val flags = Media.withPayloadType(MediaFlag.CONFIG or MediaFlag.KEYFRAME or MediaFlag.MARKER, type)
     return MediaFragment(
-        MediaHeader(flags, sessionTag, packetSeq, frameId, 0, 1, sendTsUs),
+        MediaHeader(flags, sessionTag, packetSeq, frameId, 0, 1, sendTsUs, version),
         config.copyOf(),
     )
 }
 
-/** 加密封装：24B 头 || 密文 || 16B tag；nonce = salt || u64(packetSeq)。 */
+/**
+ * 加密封装：24B 头 || 密文 || 16B tag；nonce = salt || u64(packetSeq)。
+ * version >= 2 时 AAD 副本的 flags 字节清除 bit3 RETRANSMIT（线头仍保留该位）。
+ */
 fun sealMediaPacket(
     header: MediaHeader,
     plaintext: ByteArray,
@@ -166,13 +178,17 @@ fun sealMediaPacket(
     val sealedHeader = header.copy(flags = header.flags or MediaFlag.ENCRYPTED)
     val headerBytes = sealedHeader.encode()
     val nonce = concat(salt, u64(sealedHeader.packetSeq))
-    val aead = Crypto.aesGcmEncrypt(key, nonce, headerBytes, plaintext)
+    val aad = headerBytes.copyOf()
+    if (sealedHeader.version >= 2) {
+        aad[3] = (aad[3].toInt() and 0xF7).toByte()
+    }
+    val aead = Crypto.aesGcmEncrypt(key, nonce, aad, plaintext)
     val datagram = concat(headerBytes, aead.ciphertext, aead.tag)
     if (datagram.size > Media.MAX_DATAGRAM) fail(Status.OUT_OF_RANGE)
     return datagram
 }
 
-/** 解封：返回 (头, 明文)；解密失败抛 AUTH_FAILED。 */
+/** 解封：返回 (头, 明文)；解密失败抛 AUTH_FAILED。version >= 2 时 AAD 掩掉 RETRANSMIT 位。 */
 fun openMediaPacket(
     datagram: ByteArray,
     key: ByteArray,
@@ -187,6 +203,9 @@ fun openMediaPacket(
     val tag = datagram.copyOfRange(datagram.size - Protocol.GCM_TAG_SIZE, datagram.size)
     val nonce = concat(salt, u64(header.packetSeq))
     val aad = datagram.copyOfRange(0, Media.HEADER_SIZE)
+    if (header.version >= 2) {
+        aad[3] = (aad[3].toInt() and 0xF7).toByte()
+    }
     val plaintext = Crypto.aesGcmDecrypt(key, nonce, aad, ciphertext, tag)
     return header to plaintext
 }

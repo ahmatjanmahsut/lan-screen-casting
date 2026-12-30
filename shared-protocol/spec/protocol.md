@@ -405,3 +405,97 @@ java -cp out VerifyVectors vectors      # 独立 JCA 复核 transcript / PSK / p
 - 默认只接受 RFC1918/链路本地源地址（可配置）。
 - DPAPI CurrentUser 只防其他用户/离线读取，不防同一用户下的恶意软件；被攻陷的 TV 应用可以伪造本地 UI，但无法伪造 Windows 端人工确认或 server 身份签名。
 - 残余风险：LAN 内 DoS 无法完全消除；DRM/安全桌面黑屏；HEVC 专利需商业评估；47820-47824 未在 IANA 注册，可能与既有服务冲突（启动检测）。
+
+---
+
+## 17. 协议 V2（向后兼容扩展）
+
+> 本章为 V2 新增规则。**协商版本为 1 时，§1–§16 的 V1 行为与线上字节完全不变**（`kProtocolVersion = 1` 仍是默认版本常量）。V2 向量位于 `vectors/v2/*.json`，V1 向量保持不变。
+
+### 17.1 版本协商与帧头 version
+
+- 常量：`PROTO_V1 = 1`、`PROTO_V2 = 2`、`PROTO_MIN = 1`、`PROTO_MAX = 2`。新增能力位 **bit17 `V2_FEATURES`**（`1ULL << 17` / `1L shl 17`），声明支持 FEC、STATS_FAST 快反馈、V2 RETRANSMIT 掩码 AAD。
+- `negotiatedVersion = min(client.protoMax, server.protoMax)`（`protoMin` 用于交集检查）。
+- **HELLO 与 HELLO_ACK 的帧头 version 固定写 `1`**（保证旧端一定能解析），协商版本通过 TLV `0x0001 proto_min = 1` / `0x0002 proto_max = 2` 传递。旧端只看到 `proto_max = 1` 时协商结果为 1。
+- HELLO/HELLO_ACK 之后的所有控制帧、媒体帧、反馈帧的帧头 `version` 字节 = 本会话协商版本（1 或 2）。
+- 解析接受范围：控制/媒体/反馈帧头接受 `version ∈ {1, 2}`（拒绝 0 与 >2）。会话层在协商后可按会话版本严格校验。
+- transcript 前缀仍是 `"LanScreen/1"`（11 B 不变）；`u16(proto)` 字段填**协商版本**（V2 会话为 2），不是写死 1。
+- V2 启用条件（协议库层面）：媒体头 `version >= 2`（即协商版本 2）时启用 AAD 掩码；`version == 1` 保持 V1 行为。
+
+### 17.2 会话密钥 HKDF（V2）
+
+- 协商版本 1：`HKDF(ikm=psk, salt=nonceC||nonceS, info="LanScreen-Session-v1", L=144)`，与 V1 逐字节一致。
+- 协商版本 2：`HKDF(ikm=psk, salt=nonceC||nonceS, info="LanScreen-Session-v2", L=208)`：
+  - `[0,144)` 前 144 B 切分布局与 V1 完全相同（ctrlKeyC2S/ctrlKeyS2C/videoKey/audioKey 与 4 个 4B salt）。
+  - `[144,176)` `fecKey`（32 B）；`[176,180)` `fecSalt`（4 B）；`[180,184)` 保留 4 B；`[184,208)` 保留 24 B。
+- 配对密钥 `pair`、PSK `pairing_secret` / `combine`、proofC/proofS/proofAuth 的 HKDF info 与 HMAC 标签完全不变。
+
+### 17.3 控制面（V2）
+
+- `ControlHeader.version` 默认 1，编码写自身 `version` 字段；HELLO/HELLO_ACK 明文帧恒为 1；加密控制帧写会话协商版本（V2 为 2）。
+- 控制帧 GCM AAD 仍是 16 B 完整控制头（**不做任何掩码**），nonce 与重放规则不变。
+- V2 新增 TLV（详见 `spec/tags.md`）：
+  - `0x0076 stats_interval_ms`（u16，2B，默认 500，合法 `[50,2000]`）：出现在 `STREAM_CONFIG` / `STREAM_CONFIG_ACK` / `STREAM_START`。
+  - `0x0077 encoder_out_kbps`（u32，4B，默认 0）：`STATS_SNAPSHOT` 可选诊断字段。
+  - `0x0079 qos_action`（u8，1B，默认 0，合法 `0..3`）：`STREAM_START` / `STREAM_CONFIG_ACK` 可选流内动态降级标志。
+  - **编码规则：所有新增 TLV 仅在值非默认值时写出**（`stats_interval_ms != 500`、`qos_action != 0`、`encoder_out_kbps != 0`），保证 V1 `control_frames.json` 默认 `StreamConfig` 重编码逐字节一致。解码时越界值按默认值处理（`stats_interval_ms` 落回 500，`qos_action` 落回 0）。
+
+### 17.4 媒体头 V2 与 GCM AAD 掩码
+
+- 24 B 定长头不变；`version` 字节 = 会话协商版本（1 或 2）。
+- flags：bit0 KEYFRAME、bit1 CONFIG、bit2 MARKER、bit3 RETRANSMIT、bit4 ENCRYPTED 不变；bits5-6 `payloadType`（H264=1/H265=2/Opus=3）；**bit7 `0x80 = FEC`**（表示 FEC parity 包，载荷不是媒体分片）。`payloadType` 解析应忽略 bit7（`(flags >> 5) & 0x03`）。
+- **AAD 掩码唯一判据：媒体头 `version >= 2`**：
+  - 加密/解密时 AAD 使用 24 B 头的副本，**flags 字节（index 3）清除 bit3 RETRANSMIT（`aad[3] &= 0xF7`）**；线上头仍保留真实 RETRANSMIT 位。
+  - `version == 1` 时 AAD = 原 24 B 头（与 V1 逐字节一致）。
+  - 因此 V2 重传包与原包密文+tag 逐字节相同，仅线头 flags bit3 不同；V1 下重传仍按 V1 原样参与 AAD。
+- `fragmentFrame` / `makeConfigPacket` 输出头的 `version` 默认 1，可按会话版本传 2。
+
+### 17.5 FEC（RS(255,k)，GF(256)，Cauchy 矩阵）
+
+- 线格式：parity 包复用 24 B 媒体头（`flags` 置 bit7 FEC，**ENCRYPTED 恒不置位**，即 parity 恒明文；`payloadType` 与所属视频相同；`packetSeq` 填所属组首数据分片的 `packetSeq`；`fragIndex = p`（0..m-1）；`fragCount = totalFragCount`；相对数据 `packetSeq` 连续无空洞）。
+- parity payload = **12 B 前缀** + `shardLen` 字节 parity：
+  - `[0] u8 fecVersion = 1`
+  - `[1] u8 k`（1..127），`[2] u8 m`（0..100），`[3] u8 reserved = 0`
+  - `[4..6] u16 baseFrag`（LE，组内首个数据分片 `fragIndex`）
+  - `[6..8] u16 totalFragCount`（LE，本帧数据总分片数）
+  - `[8..10] u16 shardLen`（LE，补齐后的分片长度，≤1160）
+  - `[10..12] u16 lastShardLen`（LE，组内最后一个数据分片有效长度）
+  - `[12..12+shardLen)` parity 字节
+- 编码参数：本原多项式 `0x11D`，生成元 `α = 2`；`k ∈ [1,127]`、`m ∈ [0,100]`。
+- Cauchy 系数：`c(p, j) = gfInv(p XOR (128 + j))`，`p ∈ [0,m)`，`j ∈ [0,k)`；生成矩阵前 k 行为单位阵，第 `k+p` 行为 Cauchy 行 `c(p,0..k-1)`。
+- parity：`P_p[t] = XOR_{j=0}^{k-1} gfMul(c(p,j), D_j[t])`；短分片右侧补 0 到 `shardLen`（组尾分片真实长度 `lastShardLen`）。
+- 恢复：给定 `k+m` 个分片中任意 k 个不同行号（数据行 `0..k-1`，parity 行 `k+p`），构造 k×k 子矩阵并用 GF(256) 高斯-约当求逆恢复全部 k 个数据分片；不足 k 个不同合法行号则拒绝。组尾分片按 `lastShardLen` 截断。
+- 可选自适应比例：`fecParityPercentForLoss(lossPermille, isKeyframe)`：`≤10‰→5`，`≤30→10`，`≤80→15`，`≤150→20`，`>150→25`；关键帧至少 15；上限 30。
+
+### 17.6 反馈通道 V2（UDP 47824）
+
+- 20 B 定长头不变，`version ∈ {1,2}`；HMAC 范围仍为 `header || bitmap`（header 含 version）。
+- `type=1 NACK`：bitmap 必须非空（沿用 V1）。
+- `type=2 KEYFRAME_REQ`：bitmap 必须为空（沿用 V1）。
+- `type=3 STATS_FAST`：bitmap（即扩展 payload）允许为空（V1 行为）或**恰好 18 B**；其它长度返回 `BadLength`。
+- STATS_FAST 18 B payload 布局（全部小端）：
+
+| 偏移 | 字段 | 类型 | 说明 |
+|---|---|---|---|
+| 0..2 | `loss_permille` | u16 | 统计间隔丢包率 ‰（0–1000） |
+| 2..6 | `interval_lost` | u32 | 本间隔丢失包数 |
+| 6..10 | `interval_recv` | u32 | 本间隔唯一接收包数 |
+| 10..12 | `arrival_jitter_us` | u16 | 到达间隔抖动（单位 0.1 ms，值/10 = ms，封顶 65535） |
+| 12..14 | `trend_delay_ms` | **i16** | 到达延迟趋势（有符号，LE；正=拥塞排队上升，负=排空） |
+| 14..16 | `decode_ms_avg` | u16 | 近窗平均解码耗时 ms |
+| 16..18 | `buffer_frames` | u16 | 当前 jitter 缓冲帧数 |
+
+- V2 会话 STATS_FAST 包总长 = 20 + 18 + 8 = 46 B，`frameId` 填 TV 当前最高帧号，`reason` 填 0，`feedbackSeq` 会话内严格递增。
+
+### 17.7 V2 参考向量
+
+`vectors/v2/`：
+
+| 文件 | 内容 |
+|---|---|
+| `handshake_v2.json` | proto=2 的 transcript、pair keys、208 B session material、fecKey/fecSalt、proofC/proofS/proofAuth |
+| `control_frames_v2.json` | HELLO/HELLO_ACK（帧头 v1）+ V2 加密控制帧（帧头 v2，含 stats_interval_ms / qos_action） |
+| `media_packets_v2.json` | version=2 分片、V2 加密包与原包/重传包密文一致性、FEC parity 包头示例 |
+| `feedback_packets_v2.json` | V2 NACK/KEYFRAME_REQ/STATS_FAST（18 B）与 V1 空 STATS_FAST |
+| `fec_cases.json` | GF(256) 用例、Cauchy 系数、编码与恢复用例 |
+| `timestamp_wrap.json` | 32 位 sendTsUs 回绕单调展开样例 |

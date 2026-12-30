@@ -103,12 +103,28 @@ object Handshake {
         val ctrlSaltS2C: ByteArray,
         val videoSalt: ByteArray,
         val audioSalt: ByteArray,
+        val fecKey: ByteArray = ByteArray(0),
+        val fecSalt: ByteArray = ByteArray(0),
     )
 
-    /** salt = nonceC || nonceS（AUTH: nonceC2||nonceS；RESUME: nonceC3||nonceS2）。 */
-    fun deriveSessionKeys(psk: ByteArray, nonceC: ByteArray, nonceS: ByteArray): SessionKeys {
+    /**
+     * salt = nonceC || nonceS（AUTH: nonceC2||nonceS；RESUME: nonceC3||nonceS2）。
+     * protoVersion >= 2 时用 "LanScreen-Session-v2" 派生 208B（前 144B 布局同 V1）。
+     */
+    fun deriveSessionKeys(
+        psk: ByteArray,
+        nonceC: ByteArray,
+        nonceS: ByteArray,
+        protoVersion: Int = Protocol.VERSION,
+    ): SessionKeys {
         if (psk.size != 32 || nonceC.size != 16 || nonceS.size != 16) fail(Status.OUT_OF_RANGE)
-        val material = derive(psk, concat(nonceC, nonceS), "LanScreen-Session-v1", 144)
+        if (protoVersion == 0) fail(Status.OUT_OF_RANGE)
+        val v2 = protoVersion >= 2
+        val material = if (v2) {
+            derive(psk, concat(nonceC, nonceS), "LanScreen-Session-v2", 208)
+        } else {
+            derive(psk, concat(nonceC, nonceS), "LanScreen-Session-v1", 144)
+        }
         return SessionKeys(
             ctrlKeyC2S = material.copyOfRange(0, 32),
             ctrlKeyS2C = material.copyOfRange(32, 64),
@@ -118,6 +134,8 @@ object Handshake {
             ctrlSaltS2C = material.copyOfRange(132, 136),
             videoSalt = material.copyOfRange(136, 140),
             audioSalt = material.copyOfRange(140, 144),
+            fecKey = if (v2) material.copyOfRange(144, 176) else ByteArray(0),
+            fecSalt = if (v2) material.copyOfRange(176, 180) else ByteArray(0),
         )
     }
 
@@ -175,6 +193,8 @@ object Handshake {
 /** 控制面发送封装：维护 seq（每个密钥 epoch 从 1 开始）。 */
 class ControlSealer(private var key: ByteArray = ByteArray(0), private var salt: ByteArray = ByteArray(0)) {
     private var seq: Long = 1
+    var version: Int = Protocol.VERSION
+        private set
 
     init {
         if (key.isNotEmpty()) {
@@ -182,6 +202,11 @@ class ControlSealer(private var key: ByteArray = ByteArray(0), private var salt:
             key = key.copyOf()
             salt = salt.copyOf()
         }
+    }
+
+    /** 控制帧头 version（默认 1；V2 会话设为 2）。HELLO/HELLO_ACK 明文帧恒为 1。 */
+    fun setVersion(value: Int) {
+        if (value == Protocol.PROTO_V1 || value == Protocol.PROTO_V2) version = value
     }
 
     fun resetEpoch(key: ByteArray, salt: ByteArray) {
@@ -214,6 +239,7 @@ class ControlSealer(private var key: ByteArray = ByteArray(0), private var salt:
             seq = seq,
             flags = ControlFlag.ENCRYPTED or (extraFlags and ControlFlag.ENCRYPTED.inv()),
             status = status,
+            version = version,
         )
         val headerBytes = header.encode()
         val nonce = concat(salt, u64(seq))
@@ -228,12 +254,19 @@ class ControlSealer(private var key: ByteArray = ByteArray(0), private var salt:
         status: Int = 0,
         flags: Int = 0,
     ): ByteArray {
+        // HELLO/HELLO_ACK 帧头版本必须恒为 1，旧端才能解析（版本通过 TLV 协商）。
+        val headerVersion = if (type == MessageType.HELLO || type == MessageType.HELLO_ACK) {
+            Protocol.PROTO_V1
+        } else {
+            version
+        }
         val header = ControlHeader(
             type = type,
             bodyLen = body.size,
             seq = 0,
             flags = flags and ControlFlag.ENCRYPTED.inv(),
             status = status,
+            version = headerVersion,
         )
         return concat(header.encode(), body)
     }
